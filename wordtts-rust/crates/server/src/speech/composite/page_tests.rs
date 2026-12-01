@@ -2,8 +2,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -131,6 +131,7 @@ struct Fixture {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     mp3: Vec<u8>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fixture {
@@ -142,6 +143,8 @@ impl Fixture {
         let serving = stop.clone();
         let audio = Arc::new(mp3.clone());
         let audio_served = audio.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded_requests = requests.clone();
         let origin = format!("http://{address}");
         let thread_origin = origin.clone();
         let thread = std::thread::spawn(move || {
@@ -160,6 +163,11 @@ impl Fixture {
                 let mut request = [0_u8; 8192];
                 let read = stream.read(&mut request).unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]);
+                if let Some(line) = request.lines().next()
+                    && let Ok(mut requests) = recorded_requests.lock()
+                {
+                    requests.push(line.to_owned());
+                }
                 let path = request
                     .lines()
                     .next()
@@ -212,6 +220,7 @@ impl Fixture {
             stop,
             thread: Some(thread),
             mp3,
+            requests,
         })
     }
 }
@@ -303,8 +312,20 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
         &|| Ok(true),
         &fixture.url,
         |page| {
-            works_id =
-                page::prepare_and_submit(page, &work, &|| Ok(true), |_| Ok(()), &mut |_, _| {})?;
+            works_id = page::prepare_and_submit(
+                page,
+                &work,
+                &|| Ok(true),
+                |_| Ok(()),
+                &mut |_, _| {},
+            )
+            .map_err(|error| {
+                let state = page
+                    .eval("({report: window.__report || null, mp3: document.querySelector('#mp3')?.checked, modal: document.querySelector('.ant-modal')?.style.display})")
+                    .unwrap_or_default();
+                let requests = fixture.requests.lock().map(|items| items.clone()).unwrap_or_default();
+                anyhow::anyhow!("{error:#}; fixture state: {state}; requests: {requests:?}")
+            })?;
             let report = page.eval("window.__report")?;
             assert_eq!(
                 report.get("rows").and_then(serde_json::Value::as_u64),
