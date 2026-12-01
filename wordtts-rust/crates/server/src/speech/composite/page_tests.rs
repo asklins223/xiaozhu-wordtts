@@ -195,7 +195,12 @@ fn serve_connection(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut request = [0_u8; 8192];
-    let read = stream.read(&mut request).unwrap_or(0);
+    let Ok(read) = stream.read(&mut request) else {
+        return;
+    };
+    if read == 0 {
+        return;
+    }
     let request = String::from_utf8_lossy(&request[..read]);
     if let Some(line) = request.lines().next()
         && let Ok(mut requests) = recorded_requests.lock()
@@ -254,13 +259,15 @@ fn idle_connections_do_not_block_fixture_requests() -> Result<()> {
         .url
         .trim_start_matches("http://")
         .trim_end_matches('/');
-    let _idle = TcpStream::connect(address)?;
+    let mut idle = TcpStream::connect(address)?;
     let mut request = TcpStream::connect(address)?;
     request.set_read_timeout(Some(Duration::from_secs(1)))?;
     request.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
     let mut response = String::new();
     request.read_to_string(&mut response)?;
     assert!(response.starts_with("HTTP/1.1 200 OK"));
+    idle.set_read_timeout(Some(Duration::from_secs(3)))?;
+    assert_eq!(idle.read(&mut [0; 1])?, 0);
     Ok(())
 }
 
