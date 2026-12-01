@@ -90,16 +90,24 @@ impl StartupCheck {
         let build_policy: ReleasePolicy =
             serde_json::from_str(BUILD_RELEASE_POLICY).context("安装包的更新策略无效")?;
         let bundled = available_update(build_policy, &installed)?;
-        let policy = self.read_json::<ReleasePolicy>(
-            &format!(
-                "{}/wordtts-rust/release/rust-update.json",
-                self.repository_files
-            ),
-            MAX_POLICY_BYTES,
-        );
+        let policy = self
+            .read_json::<ReleasePolicy>(
+                &format!(
+                    "{}/wordtts-rust/release/rust-update.json",
+                    self.repository_files
+                ),
+                MAX_POLICY_BYTES,
+            )
+            .and_then(|policy| {
+                policy
+                    .map(|policy| {
+                        let decision = available_update(policy.clone(), &installed)?;
+                        Ok((policy, decision))
+                    })
+                    .transpose()
+            });
         let policy = match policy {
-            Ok(Some(policy)) => {
-                let decision = available_update(policy.clone(), &installed)?;
+            Ok(Some((policy, decision))) => {
                 if let Err(error) = self.save_policy(&policy) {
                     eprintln!("无法缓存更新策略：{error:#}");
                 }
@@ -302,6 +310,13 @@ mod tests {
     use serde_json::json;
 
     fn check_responses(responses: Vec<(&'static str, String)>) -> Result<Option<UpdateNotice>> {
+        check_responses_cached(responses, None)
+    }
+
+    fn check_responses_cached(
+        responses: Vec<(&'static str, String)>,
+        cache: Option<PathBuf>,
+    ) -> Result<Option<UpdateNotice>> {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -329,7 +344,7 @@ mod tests {
             .new_agent();
         check.repository_files = format!("http://{address}");
         check.release_api = format!("http://{address}/releases");
-        check.policy_cache = None;
+        check.policy_cache = cache;
         let result = check.check_update();
         server.join().expect("测试服务器异常")?;
         result
@@ -432,6 +447,29 @@ mod tests {
             ..policy
         })?;
         assert!(check.cached_required(&Version::new(0, 1, 0)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_online_policy_does_not_bypass_a_cached_forced_update() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cache = directory.path().join("policy.json");
+        std::fs::write(
+            &cache,
+            json!({"version": "0.3.0", "mode": "force", "minimumSupportedVersion": null})
+                .to_string(),
+        )?;
+        let update = check_responses_cached(
+            vec![(
+                "200 OK",
+                json!({"version": "invalid", "mode": "force", "minimumSupportedVersion": null})
+                    .to_string(),
+            )],
+            Some(cache),
+        )?
+        .expect("无效策略不能绕过已缓存的强制更新");
+        assert!(update.required);
+        assert_eq!(update.version, Version::new(0, 3, 0));
         Ok(())
     }
 
