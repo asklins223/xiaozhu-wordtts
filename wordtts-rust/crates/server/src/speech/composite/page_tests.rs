@@ -1,7 +1,7 @@
 //! 多人配音页面操作的 Chromium 模拟页回归。
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -142,77 +142,31 @@ impl Fixture {
         let stop = Arc::new(AtomicBool::new(false));
         let serving = stop.clone();
         let audio = Arc::new(mp3.clone());
-        let audio_served = audio.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded_requests = requests.clone();
         let origin = format!("http://{address}");
         let thread_origin = origin.clone();
         let thread = std::thread::spawn(move || {
             let origin = thread_origin;
+            let mut clients = Vec::new();
             while !serving.load(Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
+                let (stream, _) = match listener.accept() {
                     Ok(stream) => stream,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     }
-                    Err(_) => return,
+                    Err(_) => break,
                 };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut request = [0_u8; 8192];
-                let read = stream.read(&mut request).unwrap_or(0);
-                let request = String::from_utf8_lossy(&request[..read]);
-                if let Some(line) = request.lines().next()
-                    && let Ok(mut requests) = recorded_requests.lock()
-                {
-                    requests.push(line.to_owned());
-                }
-                let path = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (content_type, body) = if request
-                    .starts_with("POST /video-api/synth/get_work_sign_url")
-                {
-                    (
-                        "application/json",
-                        String::from(r#"{"code":"200","data":{}}"#),
-                    )
-                } else if request.starts_with("POST /video-api/synth/makeMultipleSpeakerWork") {
-                    (
-                        "application/json",
-                        r#"{"retCode":200,"worksId":"mock-1"}"#.to_owned(),
-                    )
-                } else if request.starts_with("GET /video-api/synth/qry_works_synth_list")
-                    || request.starts_with("POST /video-api/synth/qry_works_synth_list")
-                {
-                    (
-                        "application/json",
-                        format!(
-                            r#"{{"code":"200","data":{{"userWorksList":[{{"id":"mock-1","audioUrl":"{origin}/merged.mp3"}}]}}}}"#
-                        ),
-                    )
-                } else if path == "/merged.mp3" {
-                    ("audio/mpeg", String::new())
-                } else {
-                    ("text/html; charset=utf-8", HTML.to_owned())
-                };
-                if path == "/merged.mp3" {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        audio_served.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&audio_served);
-                } else {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
+                let audio = audio.clone();
+                let requests = recorded_requests.clone();
+                let origin = origin.clone();
+                clients.push(std::thread::spawn(move || {
+                    serve_connection(stream, &audio, &requests, &origin);
+                }));
+            }
+            for client in clients {
+                let _ = client.join();
             }
         });
         Ok(Self {
@@ -223,6 +177,84 @@ impl Fixture {
             requests,
         })
     }
+}
+
+fn serve_connection(
+    mut stream: TcpStream,
+    audio: &[u8],
+    recorded_requests: &Mutex<Vec<String>>,
+    origin: &str,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut request = [0_u8; 8192];
+    let read = stream.read(&mut request).unwrap_or(0);
+    let request = String::from_utf8_lossy(&request[..read]);
+    if let Some(line) = request.lines().next()
+        && let Ok(mut requests) = recorded_requests.lock()
+    {
+        requests.push(line.to_owned());
+    }
+    let path = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let (content_type, body) = if request.starts_with("POST /video-api/synth/get_work_sign_url") {
+        (
+            "application/json",
+            String::from(r#"{"code":"200","data":{}}"#),
+        )
+    } else if request.starts_with("POST /video-api/synth/makeMultipleSpeakerWork") {
+        (
+            "application/json",
+            r#"{"retCode":200,"worksId":"mock-1"}"#.to_owned(),
+        )
+    } else if request.starts_with("GET /video-api/synth/qry_works_synth_list")
+        || request.starts_with("POST /video-api/synth/qry_works_synth_list")
+    {
+        (
+            "application/json",
+            format!(
+                r#"{{"code":"200","data":{{"userWorksList":[{{"id":"mock-1","audioUrl":"{origin}/merged.mp3"}}]}}}}"#
+            ),
+        )
+    } else if path == "/merged.mp3" {
+        ("audio/mpeg", String::new())
+    } else {
+        ("text/html; charset=utf-8", HTML.to_owned())
+    };
+    if path == "/merged.mp3" {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            audio.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(audio);
+    } else {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+}
+
+#[test]
+fn idle_connections_do_not_block_fixture_requests() -> Result<()> {
+    let fixture = Fixture::start(Vec::new())?;
+    let address = fixture
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let _idle = TcpStream::connect(address)?;
+    let mut request = TcpStream::connect(address)?;
+    request.set_read_timeout(Some(Duration::from_secs(1)))?;
+    request.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    request.read_to_string(&mut response)?;
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    Ok(())
 }
 
 impl Drop for Fixture {
