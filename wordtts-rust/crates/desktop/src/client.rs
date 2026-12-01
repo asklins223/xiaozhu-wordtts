@@ -1,0 +1,830 @@
+use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use ureq::Agent;
+use ureq::http::{Response, header};
+use uuid::Uuid;
+use wordtts_protocol::{
+    API_VERSION, ApiError, AudioClip, AutomationAssessment, CatalogSync, ENDPOINT_FILE, Endpoint,
+    EntryLookup, EntryLookupRequest, GenerateRequest, Health, Job, JobPage, JobProgress,
+    JobSummary, MAX_JSON_RESPONSE_BYTES, MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog,
+    ReconcileRequest, RecordingImport, ReviewImageFormat, SystemInputRequest, SystemInputState,
+    TextbookCatalog, TextbookInputDraft, VersionRequest, Voice, VoiceAssetKind,
+    VoiceSettingsRequest, data_dir,
+};
+
+#[derive(Clone)]
+pub struct Client {
+    endpoint: Arc<RwLock<Endpoint>>,
+    root: PathBuf,
+    agent: Agent,
+}
+
+#[derive(Debug)]
+struct OlderBackend;
+
+impl std::fmt::Display for OlderBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("检测到旧版本的 WordTTS 后端正在运行，请退出后重试")
+    }
+}
+
+impl std::error::Error for OlderBackend {}
+
+impl Client {
+    pub fn connect() -> Result<Self> {
+        Self::connect_at(&data_dir()?)
+    }
+
+    fn connect_at(root: &Path) -> Result<Self> {
+        match Self::discover(root) {
+            Ok(client) => return Ok(client),
+            Err(error) if error.is::<OlderBackend>() => return Err(error),
+            Err(_) => {}
+        }
+        let executable =
+            match std::env::var_os("WORDTTS_SERVER_PATH").filter(|path| !path.is_empty()) {
+                Some(path) => PathBuf::from(path),
+                None => std::env::current_exe()?.with_file_name(if cfg!(windows) {
+                    "wordtts-server.exe"
+                } else {
+                    "wordtts-server"
+                }),
+            };
+        let mut command = Command::new(executable);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .context("无法启动后端，请检查安装目录")?;
+        // An independently launched service might win the server lock during startup.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < deadline {
+            match Self::discover(root) {
+                Ok(client) => return Ok(client),
+                Err(error) if error.is::<OlderBackend>() => return Err(error),
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        bail!("后端尚未连接")
+    }
+
+    fn discover(root: &Path) -> Result<Self> {
+        let file = File::open(root.join(ENDPOINT_FILE))?;
+        ensure!(file.metadata()?.len() <= 1024, "后端地址无效");
+        let endpoint: Endpoint = serde_json::from_reader(BufReader::new(file))?;
+        ensure!(
+            endpoint.address.ip().is_loopback()
+                && endpoint.token.len() == 64
+                && endpoint.token.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "后端地址无效"
+        );
+        if endpoint.version != API_VERSION {
+            let reachable =
+                std::net::TcpStream::connect_timeout(&endpoint.address, Duration::from_millis(300))
+                    .is_ok();
+            if !reachable {
+                let _ = std::fs::remove_file(root.join(ENDPOINT_FILE));
+                anyhow::bail!("后端发现文件已过期");
+            }
+            return Err(OlderBackend.into());
+        }
+        let agent = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(1)))
+            .timeout_global(Some(Duration::from_secs(150)))
+            .build()
+            .new_agent();
+        let client = Self {
+            endpoint: Arc::new(RwLock::new(endpoint)),
+            root: root.to_owned(),
+            agent,
+        };
+        let health: Health = read_json(client.send_get("/health")?)?;
+        if health.version != API_VERSION {
+            return Err(OlderBackend.into());
+        }
+        Ok(client)
+    }
+
+    pub fn voices(&self) -> Result<Vec<Voice>> {
+        self.get("/voices")
+    }
+
+    pub fn refresh_voices(&self) -> Result<Vec<Voice>> {
+        let (url, authorization) = self.target("/voices/refresh");
+        let response = self
+            .agent
+            .post(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(42)))
+            .build()
+            .header(header::AUTHORIZATION, authorization)
+            .send_json(())
+            .context("讯飞音色暂时无法同步")?;
+        read_json(response)
+    }
+
+    fn voice_asset(
+        &self,
+        id: &str,
+        kind: VoiceAssetKind,
+        job: Option<Uuid>,
+    ) -> Result<Response<ureq::Body>> {
+        ensure!(
+            id.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b":-_".contains(&byte)),
+            "音色标识无效"
+        );
+        let query = job.map_or_else(String::new, |id| format!("?job={id}"));
+        self.get_response(&format!("/voices/{id}/{}{query}", kind.as_str()))
+    }
+
+    pub fn voice_avatar(&self, id: &str, job: Option<Uuid>) -> Result<image::RgbaImage> {
+        let mut response = success(self.voice_asset(id, VoiceAssetKind::Avatar, job)?)?;
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_vec()?;
+        let mut reader = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        // Some provider JPEG portraits are 3750 × 3750, even in the voice list.
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(96 * 1024 * 1024);
+        reader.limits(limits);
+        Ok(reader.decode()?.thumbnail(144, 144).into_rgba8())
+    }
+
+    pub fn voice_sample(&self, voice: &Voice, job: Option<Uuid>) -> Result<PathBuf> {
+        let directory = self.root.join("desktop-cache").join("voice-samples");
+        fs::create_dir_all(&directory)?;
+        let mut fingerprint = DefaultHasher::new();
+        voice.id.hash(&mut fingerprint);
+        voice.sample_url.hash(&mut fingerprint);
+        let path = directory.join(format!("{:016x}.mp3", fingerprint.finish()));
+        if path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            return Ok(path);
+        }
+        let response = success(self.voice_asset(&voice.id, VoiceAssetKind::Sample, job)?)?;
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|value| value == "audio/mpeg"),
+            "音色样音格式异常"
+        );
+        write_response(response, &path, None)?;
+        Ok(path)
+    }
+
+    pub fn extensions(&self) -> Result<wordtts_protocol::ExtensionsStatus> {
+        self.get("/extensions")
+    }
+
+    pub fn install_asr_extension(&self) -> Result<wordtts_protocol::ExtensionsStatus> {
+        self.post("/extensions/asr/install", &())
+    }
+
+    /// 清掉本机样音缓存；音色目录刷新后 URL 可能变化，旧样音必须一并丢弃。
+    pub fn clear_local_voice_samples(&self) -> Result<()> {
+        let directory = self.root.join("desktop-cache").join("voice-samples");
+        if directory.is_dir() {
+            std::fs::remove_dir_all(&directory)
+                .with_context(|| format!("清理本机样音缓存失败：{}", directory.display()))?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_voice_cache(&self) -> Result<wordtts_protocol::ExtensionsStatus> {
+        self.post("/extensions/voice-cache/clear", &())
+    }
+
+    pub fn collection_status(&self) -> Result<wordtts_protocol::CollectionStatus> {
+        self.get("/collection/status")
+    }
+
+    pub fn export_collection(&self, target: &Path) -> Result<()> {
+        let record: wordtts_protocol::CollectionExport = self.post("/collection/export", &())?;
+        let response = self.get_response(&format!("/collection/exports/{}", record.id))?;
+        write_response(response, target, Some((record.bytes, Some(&record.sha256))))
+    }
+
+    pub fn recent(&self) -> Result<Vec<JobSummary>> {
+        let page: JobPage = self.get("/jobs")?;
+        Ok(page.jobs)
+    }
+
+    pub fn recent_archived(&self, archived: bool, before: Option<Uuid>) -> Result<JobPage> {
+        match before {
+            Some(cursor) => self.get(&format!("/jobs?archived={archived}&before={cursor}")),
+            None => self.get(&format!("/jobs?archived={archived}")),
+        }
+    }
+
+    pub fn archive_job(&self, id: Uuid, expected_version: u64, archived: bool) -> Result<()> {
+        self.post::<Job>(
+            &format!("/jobs/{id}/archive"),
+            &serde_json::json!({"expected_version": expected_version, "archived": archived}),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_job(&self, id: Uuid, version: u64) -> Result<()> {
+        let (url, authorization) = self.target(&format!("/jobs/{id}?version={version}"));
+        let response = self
+            .agent
+            .delete(url)
+            .header(header::AUTHORIZATION, authorization)
+            .call()
+            .context("无法连接后端")?;
+        // 服务端会拒绝 409（版本不符/任务不可删），必须把状态当失败。
+        success(response)?;
+        Ok(())
+    }
+
+    pub fn job(&self, id: Uuid) -> Result<Job> {
+        self.get(&format!("/jobs/{id}"))
+    }
+
+    pub fn progress(&self, id: Uuid) -> Result<JobProgress> {
+        self.get(&format!("/jobs/{id}/progress"))
+    }
+
+    pub fn import(&self, path: &Path) -> Result<Job> {
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("文件名无法读取")?;
+        let file = File::open(path).context("无法打开文档")?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "请选择一个 DOCX 或 XLSX 文件");
+        let bytes = metadata.len();
+        ensure!(bytes <= MAX_UPLOAD_BYTES, "文件超过 300 MB");
+        let (url, authorization) = self.target("/jobs");
+        let response = self
+            .agent
+            .post(url)
+            .query("filename", filename)
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, bytes.to_string())
+            .send(&file)
+            .context("无法连接后端")?;
+        read_json(response)
+    }
+
+    pub fn generate(&self, id: Uuid, request: &GenerateRequest) -> Result<Job> {
+        self.post(&format!("/jobs/{id}/generate"), request)
+    }
+
+    pub fn save_voice_settings(&self, id: Uuid, request: &VoiceSettingsRequest) -> Result<Job> {
+        let (url, authorization) = self.target(&format!("/jobs/{id}/voice-settings"));
+        let response = self
+            .agent
+            .put(url)
+            .header(header::AUTHORIZATION, authorization)
+            .send_json(request)
+            .context("无法保存朗读设置")?;
+        read_json(response)
+    }
+
+    pub fn pause(&self, id: Uuid, expected_version: u64) -> Result<Job> {
+        self.post(
+            &format!("/jobs/{id}/pause"),
+            &VersionRequest { expected_version },
+        )
+    }
+
+    pub fn resume(&self, id: Uuid, expected_version: u64) -> Result<Job> {
+        self.post(
+            &format!("/jobs/{id}/resume"),
+            &VersionRequest { expected_version },
+        )
+    }
+
+    pub fn stop(&self, id: Uuid, expected_version: u64) -> Result<Job> {
+        self.post(
+            &format!("/jobs/{id}/stop"),
+            &VersionRequest { expected_version },
+        )
+    }
+
+    pub fn start_audio_import(
+        &self,
+        id: Uuid,
+        expected_version: u64,
+        paths: &[PathBuf],
+    ) -> Result<RecordingImport> {
+        let files = crate::local::collect_audio_files(paths)?;
+        let is_zip = |path: &Path| {
+            path.extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
+        };
+        let archive;
+        let mut temporary;
+        if files.len() == 1 && is_zip(&files[0]) {
+            archive = File::open(&files[0]).context("无法读取音频 ZIP")?;
+        } else {
+            ensure!(!files.iter().any(|path| is_zip(path)), "请单独选择音频 ZIP");
+            temporary = tempfile::NamedTempFile::new()?;
+            let mut zip = zip::ZipWriter::new(BufWriter::new(temporary.as_file_mut()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .large_file(true);
+            let mut total = 0_u64;
+            for (index, source) in files.iter().enumerate() {
+                let name = source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("音频文件名无法读取")?;
+                let file = File::open(source)?;
+                let bytes = file.metadata()?.len();
+                ensure!(
+                    bytes <= wordtts_protocol::MAX_RECORDING_FILE_BYTES,
+                    "「{name}」超过 512 MB"
+                );
+                total += bytes;
+                ensure!(
+                    total <= wordtts_protocol::MAX_RECORDING_TOTAL_BYTES,
+                    "音频总大小超过 4 GB"
+                );
+                zip.start_file(format!("{index}/{name}"), options)?;
+                io::copy(&mut BufReader::new(file), &mut zip)?;
+            }
+            zip.finish()?.flush()?;
+            archive = temporary.reopen()?;
+        }
+        let (url, authorization) = self.target(&format!("/jobs/{id}/audio-import"));
+        let response = self
+            .agent
+            .post(url)
+            .query("expected_version", &expected_version.to_string())
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::CONTENT_TYPE, "application/zip")
+            .send(archive)
+            .context("无法上传录音")?;
+        read_json(response)
+    }
+
+    pub fn audio_import_progress(&self, job: Uuid, batch: Uuid) -> Result<RecordingImport> {
+        self.get(&format!("/jobs/{job}/audio-import/{batch}"))
+    }
+
+    pub fn close_audio_import(&self, job: Uuid, batch: Uuid) -> Result<()> {
+        let (url, authorization) = self.target(&format!("/jobs/{job}/audio-import/{batch}"));
+        let response = self
+            .agent
+            .delete(url)
+            .header(header::AUTHORIZATION, authorization)
+            .call()?;
+        success(response).map(|_| ())
+    }
+
+    pub fn system_input(&self, id: Uuid) -> Result<Option<SystemInputState>> {
+        self.get(&format!("/jobs/{id}/system-input"))
+    }
+
+    pub(crate) fn automation(&self, id: Uuid) -> Result<AutomationAssessment> {
+        self.get(&format!("/jobs/{id}/automation"))
+    }
+
+    pub fn textbook_input_draft(&self, id: Uuid) -> Result<TextbookInputDraft> {
+        self.get(&format!("/jobs/{id}/system-input/textbook-draft"))
+    }
+
+    pub(crate) fn textbook_catalog(
+        &self,
+        start: bool,
+    ) -> Result<(CatalogSync, Option<TextbookCatalog>)> {
+        self.catalog("/system-input/textbook-catalog", start)
+    }
+
+    pub(crate) fn paper_options(&self) -> Result<PaperOptions> {
+        self.get("/system-input/paper-options")
+    }
+
+    pub(crate) fn paper_templates(
+        &self,
+        start: bool,
+    ) -> Result<(CatalogSync, Option<PaperTemplateCatalog>)> {
+        self.catalog("/system-input/paper-templates", start)
+    }
+
+    fn catalog<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        start: bool,
+    ) -> Result<(CatalogSync, Option<T>)> {
+        let sync_path = format!("{path}/sync");
+        let state = if start {
+            self.post(&sync_path, &())?
+        } else {
+            self.get(&sync_path)?
+        };
+        let data = if state == CatalogSync::Running {
+            None
+        } else {
+            self.get(path)?
+        };
+        Ok((state, data))
+    }
+
+    pub fn start_system_input(
+        &self,
+        id: Uuid,
+        request: &SystemInputRequest,
+    ) -> Result<SystemInputState> {
+        self.post(&format!("/jobs/{id}/system-input"), request)
+    }
+
+    pub fn run_system_input(&self, id: Uuid, expected_version: u64) -> Result<SystemInputState> {
+        self.post(
+            &format!("/jobs/{id}/system-input/run"),
+            &VersionRequest { expected_version },
+        )
+    }
+
+    pub fn cancel_system_input(&self, id: Uuid, expected_version: u64) -> Result<SystemInputState> {
+        self.post(
+            &format!("/jobs/{id}/system-input/cancel"),
+            &VersionRequest { expected_version },
+        )
+    }
+
+    pub fn reconcile_system_input(
+        &self,
+        id: Uuid,
+        request: &ReconcileRequest,
+    ) -> Result<SystemInputState> {
+        self.post(&format!("/jobs/{id}/system-input/reconcile"), request)
+    }
+
+    pub fn lookup_system_input(
+        &self,
+        id: Uuid,
+        request: &EntryLookupRequest,
+    ) -> Result<EntryLookup> {
+        self.post(&format!("/jobs/{id}/system-input/lookup"), request)
+    }
+
+    pub fn accept(&self, id: Uuid, expected_version: u64) -> Result<Job> {
+        self.post(
+            &format!("/jobs/{id}/accept"),
+            &VersionRequest { expected_version },
+        )
+    }
+
+    pub fn review_image(
+        &self,
+        id: Uuid,
+        figure: u32,
+        format: ReviewImageFormat,
+    ) -> Result<image::RgbaImage> {
+        let response = success(self.get_response(&format!("/jobs/{id}/review-images/{figure}"))?)?;
+        let bytes = response
+            .into_body()
+            .into_with_config()
+            .limit(12 * 1024 * 1024)
+            .read_to_vec()?;
+        let codec = match format {
+            ReviewImageFormat::Png => image::ImageFormat::Png,
+            ReviewImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        };
+        let mut decoder = image::ImageReader::with_format(io::Cursor::new(bytes), codec);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(6_000);
+        limits.max_image_height = Some(6_000);
+        limits.max_alloc = Some(80 * 1024 * 1024);
+        decoder.limits(limits);
+        let image = decoder.decode().context("无法读取配图")?;
+        Ok(if image.width() > 1100 || image.height() > 900 {
+            image.thumbnail(1100, 900).into_rgba8()
+        } else {
+            image.into_rgba8()
+        })
+    }
+
+    pub fn review_page(&self, id: Uuid, page: u32) -> Result<image::RgbaImage> {
+        let response = success(self.get_response(&format!("/jobs/{id}/review-pages/{page}"))?)?;
+        let bytes = response
+            .into_body()
+            .into_with_config()
+            .limit(12 * 1024 * 1024)
+            .read_to_vec()?;
+        let mut decoder =
+            image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(6_000);
+        limits.max_image_height = Some(6_000);
+        limits.max_alloc = Some(80 * 1024 * 1024);
+        decoder.limits(limits);
+        let image = decoder.decode().context("无法读取原文页面")?;
+        Ok(image.into_rgba8())
+    }
+
+    pub fn audio(&self, id: Uuid, generation: u64, clip: &AudioClip) -> Result<PathBuf> {
+        let directory = self.root.join("desktop-cache").join(id.to_string());
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(format!(
+            "{generation}-{}-preview.{}",
+            clip.segment_id,
+            clip.format.extension()
+        ));
+        if path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            return Ok(path);
+        }
+        let response = self.get_response(&format!(
+            "/jobs/{id}/audio/{}?preview=true",
+            clip.segment_id
+        ))?;
+        write_response(response, &path, None)?;
+        Ok(path)
+    }
+
+    pub fn save_audio(&self, id: Uuid, clip: &AudioClip, target: &Path) -> Result<PathBuf> {
+        let response = self.get_response(&format!("/jobs/{id}/audio/{}", clip.segment_id))?;
+        write_response(response, target, Some((clip.bytes, clip.sha256.as_deref())))?;
+        Ok(target.to_owned())
+    }
+
+    pub fn export(&self, id: Uuid, target: &Path) -> Result<PathBuf> {
+        let response = self.get_response(&format!("/jobs/{id}/export"))?;
+        write_response(response, target, None)?;
+        Ok(target.to_owned())
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        read_json(self.get_response(path)?)
+    }
+
+    fn get_response(&self, path: &str) -> Result<Response<ureq::Body>> {
+        match self.send_get(path) {
+            Err(_) => {
+                let client = Self::connect_at(&self.root)?;
+                let endpoint = client.endpoint.read().unwrap().clone();
+                *self.endpoint.write().unwrap() = endpoint;
+                self.send_get(path)
+            }
+            response => response,
+        }
+    }
+
+    fn send_get(&self, path: &str) -> Result<Response<ureq::Body>> {
+        let (url, authorization) = self.target(path);
+        self.agent
+            .get(url)
+            .header(header::AUTHORIZATION, authorization)
+            .call()
+            .context("无法连接后端")
+    }
+
+    fn post<T: DeserializeOwned>(&self, path: &str, request: &impl Serialize) -> Result<T> {
+        let (url, authorization) = self.target(path);
+        let response = self
+            .agent
+            .post(url)
+            .header(header::AUTHORIZATION, authorization)
+            .send_json(request)
+            .context("无法连接后端")?;
+        read_json(response)
+    }
+
+    fn target(&self, path: &str) -> (String, String) {
+        let endpoint = self.endpoint.read().unwrap();
+        (
+            format!("http://{}/api/v1{path}", endpoint.address),
+            format!("Bearer {}", endpoint.token),
+        )
+    }
+}
+
+fn success(response: Response<ureq::Body>) -> Result<Response<ureq::Body>> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    if let Ok(error) = response
+        .into_body()
+        .into_with_config()
+        .limit(16 * 1024)
+        .read_json::<ApiError>()
+    {
+        bail!("{}", error.message)
+    }
+    bail!("操作未完成（{}）", status.as_u16())
+}
+
+fn read_json<T: DeserializeOwned>(response: Response<ureq::Body>) -> Result<T> {
+    success(response)?
+        .into_body()
+        .into_with_config()
+        .limit(MAX_JSON_RESPONSE_BYTES)
+        .read_json()
+        .context("后端响应无效")
+}
+
+fn write_response(
+    response: Response<ureq::Body>,
+    path: &Path,
+    expected: Option<(u64, Option<&str>)>,
+) -> Result<()> {
+    let response = success(response)?;
+    let reported = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .context("文件长度缺失")?;
+    ensure!(
+        reported > 0 && expected.is_none_or(|(bytes, _)| bytes == reported),
+        "文件长度有误"
+    );
+    let reader = response
+        .into_body()
+        .into_with_config()
+        .limit(reported.saturating_add(1))
+        .reader();
+    let sha256 = expected.and_then(|(_, sha256)| sha256);
+    save_response_body(reader, path, reported, sha256)
+}
+
+fn save_response_body(
+    mut reader: impl Read,
+    destination: &Path,
+    reported: u64,
+    sha256: Option<&str>,
+) -> Result<()> {
+    let directory = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .context("保存路径没有文件夹")?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut output = BufWriter::new(staged.as_file_mut());
+        let bytes = if let Some(expected) = sha256 {
+            let mut digest = Sha256::new();
+            let mut buffer = vec![0; 64 * 1024];
+            let mut bytes = 0_u64;
+            loop {
+                let count = reader.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                bytes += count as u64;
+                ensure!(bytes <= reported, "文件传输长度有误");
+                digest.update(&buffer[..count]);
+                output.write_all(&buffer[..count])?;
+            }
+            let actual = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            ensure!(
+                actual.eq_ignore_ascii_case(expected),
+                "下载的音频校验失败，请重新下载"
+            );
+            bytes
+        } else {
+            io::copy(&mut reader, &mut output)?
+        };
+        ensure!(bytes == reported, "文件传输不完整");
+        output.flush()?;
+    }
+    staged.as_file().sync_all()?;
+    staged.persist(destination).context("无法保存到所选位置")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve(
+        responses: &[(&'static str, &str)],
+    ) -> Result<(std::net::SocketAddr, std::thread::JoinHandle<()>)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let responses: Vec<_> = responses
+            .iter()
+            .map(|&(path, body)| (path, body.to_owned()))
+            .collect();
+        let handle = std::thread::spawn(move || {
+            for (path, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        Ok((address, handle))
+    }
+
+    #[test]
+    fn reads_recover_after_backend_endpoint_changes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let token = "a".repeat(64);
+        let health = serde_json::to_string(&Health {
+            version: API_VERSION,
+        })?;
+        let (old_address, old_server) = serve(&[("/api/v1/health", &health)])?;
+        fs::write(
+            root.join(ENDPOINT_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "version": API_VERSION,
+                "address": old_address,
+                "token": token,
+            }))?,
+        )?;
+        let client = Client::connect_at(root)?;
+        let clone = client.clone();
+        old_server.join().unwrap();
+
+        let (new_address, new_server) = serve(&[
+            ("/api/v1/health", &health),
+            (
+                "/api/v1/jobs?archived=false",
+                r#"{"jobs":[{"id":"01a22ca3-8d19-72ea-96f1-12f47e3013c9","title":"新后端任务","filename":"课文.docx","stage":"draft","created_at":1,"version":1,"archived":false}]}"#,
+            ),
+        ])?;
+        fs::write(
+            root.join(ENDPOINT_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "version": API_VERSION,
+                "address": new_address,
+                "token": token,
+            }))?,
+        )?;
+
+        let page = clone.recent_archived(false, None)?;
+        assert_eq!(page.jobs.len(), 1);
+        assert_eq!(page.jobs[0].title, "新后端任务");
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(client.endpoint.read().unwrap().address, new_address);
+        new_server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_download_never_replaces_the_existing_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("voice.mp3");
+        fs::write(&target, b"previous")?;
+        let correct = b"good";
+        let expected = Sha256::digest(correct)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(save_response_body(&b"bad!"[..], &target, 4, Some(&expected)).is_err());
+        assert_eq!(fs::read(&target)?, b"previous");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        save_response_body(&correct[..], &target, 4, Some(&expected))?;
+        assert_eq!(fs::read(&target)?, correct);
+        Ok(())
+    }
+}

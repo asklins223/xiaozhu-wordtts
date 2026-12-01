@@ -1,0 +1,239 @@
+name: Build and Release WordTTS Rust
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    tags:
+      - 'rust-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wordtts-rust-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            artifact: macos-arm64
+            os: macos-15
+            script: bash scripts/bundle-macos.sh
+            rustflags: ''
+          - platform: macos
+            artifact: macos-intel
+            os: macos-15-intel
+            script: bash scripts/bundle-macos.sh
+            rustflags: ''
+          - platform: windows
+            artifact: windows-x64
+            os: windows-2022
+            script: powershell -File scripts/bundle-windows.ps1
+            rustflags: '-C target-feature=+crt-static'
+          - platform: linux
+            artifact: linux-x64
+            os: ubuntu-24.04
+            script: bash scripts/bundle-linux.sh
+            rustflags: ''
+    runs-on: ${{ matrix.os }}
+    env:
+      # sherpa-onnx 的 Windows 预编译静态库固定使用 /MT，Rust 侧必须同样静态链接 CRT。
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: wordtts-rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Verify release tag
+        if: startsWith(github.ref, 'refs/tags/rust-v')
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(cargo pkgid -p wordtts-desktop)
+          version=${version##*@}
+          test "$RELEASE_TAG" = "rust-v$version"
+
+      - name: Locate DirectX shader compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) { throw '未找到 Windows SDK 的 fxc.exe' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev pkg-config xvfb
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Test workspace
+        if: runner.os != 'Windows'
+        run: cargo test --locked --workspace
+
+      - name: Test workspace with static CRT
+        if: runner.os == 'Windows'
+        run: cargo test --locked --workspace --release
+
+      - name: Test browser automation fixtures
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --locked -p wordtts-server --bin wordtts-server -- --ignored --test-threads=1
+
+      - name: Free test build space
+        if: runner.os != 'Windows'
+        run: cargo clean
+
+      - name: Build platform bundle
+        shell: bash
+        run: ${{ matrix.script }}
+
+      - name: Verify bundle and write checksum
+        shell: bash
+        env:
+          BUNDLE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          archive=$(find target/release -maxdepth 1 -type f \( -name 'wordtts-rust-*.zip' -o -name 'wordtts-rust-*.tar.gz' \) -print -quit)
+          test -n "$archive" && test -s "$archive"
+          python_cmd=python
+          command -v "$python_cmd" >/dev/null 2>&1 || python_cmd=python3
+          "$python_cmd" - "$BUNDLE_PLATFORM" "$archive" <<'PY'
+          import hashlib
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          platform, path = sys.argv[1], Path(sys.argv[2])
+          if f"-{platform}-" not in path.name:
+              raise SystemExit(f"安装包文件名与平台不符：{path.name}")
+          if path.suffix == ".zip":
+              with zipfile.ZipFile(path) as archive:
+                  names = archive.namelist()
+          else:
+              with tarfile.open(path) as archive:
+                  names = archive.getnames()
+          names = {name.replace("\\", "/") for name in names}
+          if platform == "macos":
+              prefixes = {
+                  name.split("/Contents/MacOS/")[0]
+                  for name in names
+                  if name.endswith("/Contents/MacOS/wordtts-desktop")
+              }
+              if len(prefixes) != 1:
+                  raise SystemExit(f"macOS 包内缺少唯一的桌面可执行文件：{sorted(names)}")
+              app = next(iter(prefixes))
+              required = {
+                  f"{app}/Contents/Info.plist",
+                  f"{app}/Contents/MacOS/wordtts-desktop",
+                  f"{app}/Contents/MacOS/wordtts-server",
+                  f"{app}/Contents/Resources/LICENSE.txt",
+                  f"{app}/Contents/Resources/WordTTS.icns",
+              }
+          elif platform == "windows":
+              required = {
+                  "wordtts-desktop.exe",
+                  "wordtts-server.exe",
+                  "wordtts.png",
+                  "LICENSE.txt",
+              }
+          else:
+              required = {
+                  "wordtts-rust-linux/LICENSE.txt",
+                  "wordtts-rust-linux/install-linux.sh",
+                  "wordtts-rust-linux/wordtts-desktop",
+                  "wordtts-rust-linux/wordtts-server",
+                  "wordtts-rust-linux/wordtts.desktop",
+                  "wordtts-rust-linux/wordtts.png",
+              }
+          missing = required - names
+          if missing:
+              raise SystemExit(f"安装包缺少文件：{sorted(missing)}")
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          checksum = path.with_name(path.name + ".sha256")
+          checksum.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
+          print(checksum.read_text(encoding="utf-8").strip())
+          PY
+
+      - name: Smoke-test Linux installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(find target/release -maxdepth 1 -type f -name 'wordtts-rust-*-linux-*.tar.gz' -print -quit)
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          tar -xzf "$archive" -C "$work"
+          XDG_DATA_HOME="$work/data" sh "$work/wordtts-rust-linux/install-linux.sh"
+          test -x "$work/data/wordtts-rust/wordtts-desktop"
+          test -f "$work/data/applications/wordtts.desktop"
+          grep -Fq "Exec=\"$work/data/wordtts-rust/wordtts-desktop\"" "$work/data/applications/wordtts.desktop"
+
+      - name: Upload release candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: wordtts-rust-${{ matrix.artifact }}
+          path: |
+            wordtts-rust/target/release/wordtts-rust-*.zip
+            wordtts-rust/target/release/wordtts-rust-*.zip.sha256
+            wordtts-rust/target/release/wordtts-rust-*.tar.gz
+            wordtts-rust/target/release/wordtts-rust-*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/rust-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wordtts-rust-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify bundle checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          count=$(find . -maxdepth 1 -type f \( -name 'wordtts-rust-*.zip' -o -name 'wordtts-rust-*.tar.gz' \) | wc -l)
+          test "$count" -eq 4
+          sha256sum -c ./*.sha256
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes=$(mktemp)
+          cat > "$notes" <<'EOF'
+          Rust + GPUI 桌面版。提供 macOS Apple Silicon、macOS Intel、Windows x64 和 Linux x64 安装包及 SHA-256 校验文件。
+
+          macOS 包使用临时签名，尚未经过 Apple 公证。Windows 包尚未签名。Windows 和 Linux 的实际桌面环境仍需验收。
+          EOF
+          gh release create "$RELEASE_TAG" dist/wordtts-rust-* \
+            --verify-tag \
+            --title "小猪 WordTTS ${RELEASE_TAG#rust-v}" \
+            --notes-file "$notes"

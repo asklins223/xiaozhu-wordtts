@@ -1,0 +1,307 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use anyhow::{Context, Result, ensure};
+use wordtts_protocol::{
+    EntryKind, EntryUnit, Job, ManuscriptReview, ReviewEntry, ReviewGroup, ReviewKind,
+    SystemInputConfig, SystemInputPlan, SystemInputRequest, TextbookInputDraft,
+};
+
+use super::hash_bytes;
+
+mod textbook;
+
+pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInputPlan> {
+    let review = job.manuscript.review.as_ref().context("此文稿只支持音频")?;
+    ensure!(
+        review.kind.entry_kind().as_ref() == Some(&request.kind),
+        "文稿与录入类型不匹配"
+    );
+    let units = included_units(job, review)?;
+    let config = match (request.kind, request.config) {
+        (EntryKind::Textbook, SystemInputConfig::Textbook(config)) => {
+            SystemInputConfig::Textbook(textbook::resolve(&job.manuscript, review, &units, config)?)
+        }
+        (EntryKind::Paper, SystemInputConfig::Paper(config)) => {
+            validate_paper(&config)?;
+            SystemInputConfig::Paper(config)
+        }
+        _ => anyhow::bail!("录入类型与配置不一致"),
+    };
+    let audio_revision = job.generation;
+    let payload = serde_json::to_vec(&(request.kind, &config, &units, audio_revision))?;
+    Ok(SystemInputPlan {
+        kind: request.kind,
+        config,
+        units,
+        audio_revision,
+        payload_hash: hash_bytes(&payload),
+    })
+}
+
+pub(super) fn textbook_draft(job: &Job) -> Result<TextbookInputDraft> {
+    let review = job.manuscript.review.as_ref().context("文稿缺少核对结构")?;
+    ensure!(review.kind == ReviewKind::Textbook, "此文稿不支持课文录入");
+    textbook::draft(&job.manuscript, review, included_units(job, review)?)
+}
+
+fn included_units(job: &Job, review: &ManuscriptReview) -> Result<Vec<EntryUnit>> {
+    let included: HashSet<_> = job
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+        .map(|segment| segment.id)
+        .collect();
+    let audio: HashSet<_> = job.audio.iter().map(|clip| clip.segment_id).collect();
+    let mut units = units(review);
+    for unit in &mut units {
+        unit.segment_ids.retain(|id| included.contains(id));
+        ensure!(
+            unit.segment_ids.iter().all(|id| audio.contains(id)),
+            "条目 {} 的音频尚未生成",
+            unit.title
+        );
+    }
+    units.retain(|unit| !unit.segment_ids.is_empty());
+    ensure!(!units.is_empty(), "文稿没有可录入的条目");
+    Ok(units)
+}
+
+pub(super) fn units(review: &ManuscriptReview) -> Vec<EntryUnit> {
+    let mut units = Vec::new();
+    match review.kind {
+        ReviewKind::Vocabulary => {}
+        ReviewKind::Textbook => collect_textbook_units(&review.groups, &[], "", &mut units),
+        ReviewKind::Paper => {
+            for (suite_index, suite) in review.groups.iter().enumerate() {
+                if let [major] = suite.groups.as_slice()
+                    && major.is_imitation()
+                    && !major.entries.is_empty()
+                    && major.entries.iter().all(|entry| {
+                        entry.number.is_none()
+                            && ["外网", "教材"]
+                                .iter()
+                                .any(|label| entry.prompt.starts_with(label))
+                    })
+                {
+                    for entry in &major.entries {
+                        let title = format!("{} · {}", suite.title, entry.prompt);
+                        units.push(make_unit(major, vec![suite_index, 0], title, Some(entry)));
+                    }
+                } else {
+                    units.push(make_unit(
+                        suite,
+                        vec![suite_index],
+                        suite.title.clone(),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    units
+}
+
+fn collect_textbook_units(
+    groups: &[ReviewGroup],
+    path: &[usize],
+    prefix: &str,
+    units: &mut Vec<EntryUnit>,
+) {
+    for (index, group) in groups.iter().enumerate() {
+        let mut next = path.to_vec();
+        next.push(index);
+        let title = if prefix.is_empty() {
+            group.title.clone()
+        } else {
+            format!("{prefix} / {}", group.title)
+        };
+        if group.entries.is_empty() {
+            collect_textbook_units(&group.groups, &next, &title, units);
+        } else {
+            units.push(make_unit(group, next, title, None));
+        }
+    }
+}
+
+fn make_unit(
+    group: &ReviewGroup,
+    group_path: Vec<usize>,
+    title: String,
+    question: Option<&ReviewEntry>,
+) -> EntryUnit {
+    let question_id = question.map(|entry| entry.id);
+    let mut id = group_path
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut segment_ids = Vec::new();
+    if let Some(question) = question {
+        id.push_str(&format!("#{}", question.id));
+        segment_ids.extend(
+            question
+                .materials
+                .iter()
+                .map(|material| material.segment_id),
+        );
+    } else {
+        collect_group_segments(group, &mut segment_ids);
+    }
+    let mut seen = HashSet::new();
+    segment_ids.retain(|id| seen.insert(*id));
+    EntryUnit {
+        id,
+        title,
+        group_path,
+        question_id,
+        segment_ids,
+    }
+}
+
+fn collect_group_segments(group: &ReviewGroup, ids: &mut Vec<u32>) {
+    for entry in &group.entries {
+        ids.extend(entry.materials.iter().map(|material| material.segment_id));
+    }
+    for child in &group.groups {
+        collect_group_segments(child, ids);
+    }
+}
+
+pub(super) fn group_at_path<'a>(
+    groups: &'a [ReviewGroup],
+    path: &[usize],
+) -> Option<&'a ReviewGroup> {
+    let (first, rest) = path.split_first()?;
+    let group = groups.get(*first)?;
+    if rest.is_empty() {
+        Some(group)
+    } else {
+        group_at_path(&group.groups, rest)
+    }
+}
+
+pub(super) fn group_for_unit<'a>(job: &'a Job, unit: &EntryUnit) -> Result<Cow<'a, ReviewGroup>> {
+    let review = job.manuscript.review.as_ref().context("文稿缺少核对结构")?;
+    let group = group_at_path(&review.groups, &unit.group_path).context("找不到录入条目")?;
+    let Some(id) = unit.question_id else {
+        return Ok(Cow::Borrowed(group));
+    };
+    let question = group
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .context("找不到录入条目中的指定稿件")?;
+    let mut selected = ReviewGroup::named(&group.title, question.source);
+    selected.entries.push(question.clone());
+    Ok(Cow::Owned(selected))
+}
+
+/// 按段集合从整份核对结构里裁剪出录入内容，保留原分组层级和标题。
+pub(super) fn filtered_group(
+    review: &ManuscriptReview,
+    segment_ids: &[u32],
+    title: &str,
+) -> ReviewGroup {
+    let selected: HashSet<u32> = segment_ids.iter().copied().collect();
+    fn filter(groups: &[ReviewGroup], selected: &HashSet<u32>) -> Vec<ReviewGroup> {
+        groups
+            .iter()
+            .filter_map(|group| {
+                let entries = group
+                    .entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let materials = entry
+                            .materials
+                            .iter()
+                            .filter(|material| selected.contains(&material.segment_id))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        (!materials.is_empty()).then(|| ReviewEntry {
+                            materials,
+                            ..entry.clone()
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let children = filter(&group.groups, selected);
+                (!entries.is_empty() || !children.is_empty()).then(|| ReviewGroup {
+                    entries,
+                    groups: children,
+                    ..group.clone()
+                })
+            })
+            .collect()
+    }
+    ReviewGroup {
+        title: title.to_owned(),
+        groups: filter(&review.groups, &selected),
+        ..Default::default()
+    }
+}
+
+fn validate_paper(config: &wordtts_protocol::PaperConfig) -> Result<()> {
+    config.validate_name().map_err(anyhow::Error::msg)?;
+    config.validate_year().map_err(anyhow::Error::msg)?;
+    config.validate_duration().map_err(anyhow::Error::msg)?;
+    config.validate_template().map_err(anyhow::Error::msg)?;
+    config.validate_region().map_err(anyhow::Error::msg)?;
+    config.validate_stage_grade().map_err(anyhow::Error::msg)?;
+    ensure!(
+        config.district_ids.len() == config.district_labels.len(),
+        "区/县编号与显示名称数量不一致"
+    );
+    ensure!(
+        config.district_ids.iter().all(|id| !id.is_empty())
+            && config
+                .district_labels
+                .iter()
+                .all(|label| !label.trim().is_empty()),
+        "区/县不能为空"
+    );
+    if config.category == wordtts_protocol::PaperCategory::ListeningExam {
+        ensure!(
+            config.paper_type_id.is_some() && config.paper_type_label.is_some(),
+            "听说考试需要考试类型"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_group_keeps_only_selected_materials() {
+        let material = |segment_id: u32| wordtts_protocol::ReviewMaterial {
+            segment_id,
+            source: None,
+            plays: None,
+            part: None,
+            sheet_column: None,
+            role: None,
+            question_prompt: false,
+        };
+        let entry = |id: u32, segments: &[u32]| ReviewEntry {
+            id,
+            materials: segments.iter().copied().map(material).collect(),
+            ..Default::default()
+        };
+        let review = ManuscriptReview::new(
+            ReviewKind::Textbook,
+            vec![ReviewGroup {
+                title: "课文".into(),
+                entries: vec![entry(1, &[1, 2]), entry(2, &[3])],
+                ..Default::default()
+            }],
+        );
+        let group = filtered_group(&review, &[2], "第二段");
+        let entries = &group.groups[0].entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 1);
+        assert_eq!(entries[0].materials.len(), 1);
+        assert_eq!(entries[0].materials[0].segment_id, 2);
+    }
+}

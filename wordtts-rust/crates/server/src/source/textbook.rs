@@ -1,0 +1,879 @@
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use anyhow::Result;
+use regex::Regex;
+use wordtts_protocol::{
+    GROUP_DISCOURSE_READING, GROUP_SENTENCE_READING, ManuscriptReview, ReviewEntry, ReviewGroup,
+    ReviewKind, ReviewReading, SourceSpan, speaker_key,
+};
+
+use super::Segments;
+use super::docx::Paragraph;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Sentence,
+    Paragraph,
+    Discourse,
+    Dialogue,
+}
+
+impl Reading {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Sentence => GROUP_SENTENCE_READING,
+            Self::Paragraph => "段落跟读",
+            Self::Discourse => GROUP_DISCOURSE_READING,
+            Self::Dialogue => "对话跟读",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sentence => "句子",
+            Self::Paragraph => "段落",
+            Self::Discourse => "语篇",
+            Self::Dialogue => "对话",
+        }
+    }
+}
+
+static NUMBERED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]+)\s*[.．、）)]\s*(.+)").unwrap());
+static ARTICLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^语篇\s*([0-9]+)\s*[:：]?\s*$").unwrap());
+static CONVERSATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^conversation\s*([0-9]+)\s*[:：.]?$").unwrap());
+static SECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^section\s+([ab]|[0-9]+)(?:\b|\s|$)").unwrap());
+static UNIT_HEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:(?:starter\s*)?unit|u)\s*0*(\d+)\b").unwrap());
+static UNIT_RANGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:unit|u)\s*\d{1,2}\s*(?:[-–—~～至、+＋和及与&]|and)\s*(?:(?:starter\s*)?(?:unit|u)\s*)?\d{1,2}(?:[^0-9]|$)")
+        .unwrap()
+});
+static CHINESE_UNIT_HEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^第\s*(\d+)\s*单元").unwrap());
+static NUMBERED_SECTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^section\s*[0-9]+\s*(?:[a-z][a-z'-]{0,30})?\s*[.：:]?$").unwrap()
+});
+static ROLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)^([A-Za-z\p{Han}][A-Za-z\p{Han} .'’-]{0,28})[ \t]*[:：]\s*(.+)$").unwrap()
+});
+
+pub(super) fn parse(
+    paragraphs: &[Paragraph],
+    title: &str,
+    segments: &mut Segments,
+) -> Result<Option<ManuscriptReview>> {
+    if !paragraphs.iter().any(|p| reading(&p.text).is_some()) {
+        return Ok(None);
+    }
+    let mut sections: Vec<(String, &[Paragraph])> = Vec::new();
+    let mut first = usize::from(paragraphs.first().is_some_and(|p| {
+        p.text == title && !is_section(p) && !is_unit_heading(p) && reading(&p.text).is_none()
+    }));
+    let mut name = "课文".to_owned();
+    let mut current_unit: Option<&str> = None;
+    for (index, p) in paragraphs.iter().enumerate().skip(first) {
+        if is_unit_heading(p) {
+            if index > first {
+                sections.push((name.clone(), &paragraphs[first..index]));
+            }
+            current_unit = Some(&p.text);
+            name = format!("{} / 课文", p.text);
+            first = index + 1;
+            continue;
+        }
+        // A section label inside an article can be the article's own title.
+        // A chapter starts a new set of reading categories.
+        if is_section(p)
+            && paragraphs[index + 1..]
+                .iter()
+                .take_while(|next| !is_section(next) && !is_unit_heading(next))
+                .any(|next| reading(&next.text).is_some())
+        {
+            if index > first {
+                sections.push((name.clone(), &paragraphs[first..index]));
+            }
+            name = match current_unit {
+                Some(unit) => format!("{unit} / {}", p.text),
+                None => p.text.clone(),
+            };
+            first = index;
+        }
+    }
+    sections.push((name, &paragraphs[first..]));
+    let mut chapters = Vec::new();
+    let mut next_id = 0;
+    for (name, content) in sections {
+        let Some(source) = span(content) else {
+            continue;
+        };
+        let mut chapter = ReviewGroup::named(&name, Some(source));
+        let chapter_name = name.rsplit(" / ").next().unwrap_or(&name);
+        let prefix = match chapter_name.to_ascii_lowercase().as_str() {
+            "understanding idea" => "U",
+            "reading for writing" => "R",
+            "section a" => "SA",
+            "section b" => "SB",
+            "reading plus" => "RP",
+            _ => chapter_name,
+        };
+        let sections: Vec<_> = content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, p)| Some((index, reading(&p.text)?)))
+            .collect();
+        for (index, (start, kind)) in sections.iter().copied().enumerate() {
+            let end = sections
+                .get(index + 1)
+                .map_or(content.len(), |(index, _)| *index);
+            let mut group = ReviewGroup::named(kind.title(), span(&content[start..end]));
+            let block = &content[start + 1..end];
+            if matches!(kind, Reading::Discourse | Reading::Dialogue)
+                || block
+                    .iter()
+                    .any(|paragraph| CONVERSATION.is_match(&paragraph.text))
+            {
+                let mut base = 0;
+                let mut article_start = 0;
+                let mut article_name = format!("{} 1", kind.label());
+                for (index, paragraph) in block.iter().enumerate() {
+                    let Some((name, has_heading)) = article_boundary(paragraph, kind) else {
+                        continue;
+                    };
+                    if index > article_start {
+                        group.groups.push(reading_scope(
+                            &article_name,
+                            &block[article_start..index],
+                            kind,
+                            prefix,
+                            group.groups.len() + 1,
+                            &mut base,
+                            &mut next_id,
+                            segments,
+                        )?);
+                    }
+                    article_name = name;
+                    article_start = index + usize::from(!has_heading);
+                }
+                if article_start < block.len() {
+                    group.groups.push(reading_scope(
+                        &article_name,
+                        &block[article_start..],
+                        kind,
+                        prefix,
+                        group.groups.len() + 1,
+                        &mut base,
+                        &mut next_id,
+                        segments,
+                    )?);
+                }
+                group.groups.retain(|article| !article.entries.is_empty());
+            } else {
+                let mut base = 0;
+                group.entries = entries(
+                    block,
+                    kind,
+                    "",
+                    prefix,
+                    0,
+                    &mut base,
+                    &mut next_id,
+                    segments,
+                )?;
+            }
+            if !group.entries.is_empty() || !group.groups.is_empty() {
+                chapter.groups.push(group);
+            }
+        }
+        if !chapter.groups.is_empty() {
+            chapters.push(chapter);
+        }
+    }
+    Ok((!chapters.is_empty()).then(|| ManuscriptReview::new(ReviewKind::Textbook, chapters)))
+}
+
+fn article_boundary(paragraph: &Paragraph, kind: Reading) -> Option<(String, bool)> {
+    if let Some(conversation) = CONVERSATION.captures(&paragraph.text) {
+        return Some((format!("Conversation {}", &conversation[1]), false));
+    }
+    if let Some(article) = ARTICLE.captures(&paragraph.text) {
+        return Some((format!("语篇 {}", &article[1]), false));
+    }
+    numbered_article_heading(paragraph, kind).then(|| (paragraph.text.clone(), true))
+}
+
+fn numbered_article_heading(paragraph: &Paragraph, kind: Reading) -> bool {
+    kind == Reading::Discourse
+        && paragraph.heading_format
+        && NUMBERED_SECTION.is_match(&paragraph.text)
+}
+
+fn paragraph_heading(paragraph: &Paragraph, kind: Reading) -> bool {
+    if numbered_article_heading(paragraph, kind) {
+        return true;
+    }
+    let text = &paragraph.text;
+    let format_heading = kind == Reading::Paragraph
+        && paragraph.heading_format
+        && !NUMBERED.is_match(text)
+        && role(text).is_none()
+        && !text.contains([
+            '\n', '.', '!', '?', ',', ';', ':', '。', '！', '？', '，', '；', '：',
+        ]);
+    (paragraph.heading || format_heading)
+        && text.chars().count() <= 65
+        && !text.ends_with(['.', '!', '?', '。', '！', '？'])
+}
+
+fn reading_scope(
+    name: &str,
+    paragraphs: &[Paragraph],
+    kind: Reading,
+    prefix: &str,
+    number: usize,
+    base: &mut usize,
+    id: &mut u32,
+    segments: &mut Segments,
+) -> Result<ReviewGroup> {
+    let mut group = ReviewGroup::named(name, span(paragraphs));
+    group.entries = entries(paragraphs, kind, name, prefix, number, base, id, segments)?;
+    Ok(group)
+}
+
+fn span(paragraphs: &[Paragraph]) -> Option<SourceSpan> {
+    Some(SourceSpan {
+        first: paragraphs.first()?.number,
+        last: paragraphs.last()?.number,
+    })
+}
+
+fn reading(text: &str) -> Option<Reading> {
+    match text.trim_end_matches(['：', ':']).trim() {
+        GROUP_SENTENCE_READING => Some(Reading::Sentence),
+        "段落跟读" => Some(Reading::Paragraph),
+        GROUP_DISCOURSE_READING | "整篇跟读" => Some(Reading::Discourse),
+        "对话跟读" => Some(Reading::Dialogue),
+        _ => None,
+    }
+}
+
+fn is_unit_heading(paragraph: &Paragraph) -> bool {
+    let text = paragraph.text.trim();
+    (UNIT_HEADING.is_match(text) || CHINESE_UNIT_HEADING.is_match(text))
+        && !mentions_unit_range(text)
+        && (paragraph.heading
+            || (text.chars().count() <= 80 && !text.ends_with(['.', '!', '?', '。', '！', '？'])))
+}
+
+pub(crate) fn mentions_unit_range(text: &str) -> bool {
+    UNIT_RANGE.is_match(text)
+}
+
+fn is_section(paragraph: &Paragraph) -> bool {
+    let name = paragraph.text.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "understanding idea"
+            | "reading for writing"
+            | "developing idea"
+            | "developing ideas"
+            | "reading plus"
+    ) || (paragraph.text.chars().count() <= 60
+        && SECTION.is_match(&name)
+        && (paragraph.heading || !name.ends_with(['.', '?', '!'])))
+}
+
+fn translation(text: &str) -> Option<&str> {
+    let (prefix, content) = text.split_once(['：', ':'])?;
+    // 旧版只认「中文：」，避免普通冒号句被当译文。
+    matches!(prefix.trim(), "中文").then(|| content.trim())
+}
+
+struct ReadingParagraph<'a> {
+    number: Option<u16>,
+    title: Option<&'a str>,
+    text: String,
+    translation: Option<&'a str>,
+    source: SourceSpan,
+    standalone_heading: bool,
+}
+
+fn entries(
+    paragraphs: &[Paragraph],
+    kind: Reading,
+    scope: &str,
+    prefix: &str,
+    article: usize,
+    base: &mut usize,
+    id: &mut u32,
+    segments: &mut Segments,
+) -> Result<Vec<ReviewEntry>> {
+    let mut content = Vec::<ReadingParagraph>::new();
+    let mut heading = None;
+    for paragraph in paragraphs {
+        if let Some(reference) = translation(&paragraph.text) {
+            if let Some(last) = content.last_mut() {
+                last.translation = Some(reference);
+                last.source.last = paragraph.number;
+            }
+            continue;
+        }
+        if paragraph_heading(paragraph, kind) {
+            heading = Some(paragraph);
+            continue;
+        }
+        let mut lines = paragraph.text.lines();
+        let Some(first) = lines
+            .next()
+            .filter(|text| text.chars().any(|c| c.is_ascii_alphabetic()))
+        else {
+            continue;
+        };
+        let numbered = NUMBERED.captures(first);
+        let first = numbered
+            .as_ref()
+            .and_then(|m| m.get(2))
+            .map_or(first, |m| m.as_str());
+        let mut text = first.to_owned();
+        let mut note = None;
+        for line in lines {
+            if let Some(value) = translation(line) {
+                note = Some(value);
+            } else {
+                text.push('\n');
+                text.push_str(line);
+            }
+        }
+        let number = (kind == Reading::Sentence).then(|| {
+            numbered
+                .as_ref()
+                .and_then(|m| m[1].parse().ok())
+                .unwrap_or(content.len() as u16 + 1)
+        });
+        let heading = heading.take();
+        let standalone_heading = kind == Reading::Discourse
+            && numbered.is_none()
+            && !text.contains('\n')
+            && text.chars().count() <= 95
+            && text.split_whitespace().count() <= 12
+            && role_name(&text).is_none()
+            && !text.ends_with(['.', '!', '?', ';', ':', '。', '！', '？', '：']);
+        content.push(ReadingParagraph {
+            number,
+            title: heading.map(|heading| heading.text.as_str()),
+            text,
+            translation: note,
+            source: SourceSpan {
+                first: heading.map_or(paragraph.number, |heading| heading.number),
+                last: paragraph.number,
+            },
+            standalone_heading,
+        });
+    }
+    if kind == Reading::Sentence {
+        content.sort_by_key(|part| part.number);
+    }
+    let whole_turns = kind == Reading::Dialogue || CONVERSATION.is_match(scope);
+    let section_format = matches!(prefix, "SA" | "SB" | "RP");
+    let named_turns = whole_turns
+        || content
+            .iter()
+            .flat_map(|item| item.text.lines())
+            .filter_map(role_name)
+            .map(|role| speaker_key(&role))
+            .collect::<HashSet<_>>()
+            .len()
+            >= 2;
+    let mut result = Vec::new();
+    let mut track = 0;
+    for (index, item) in content.into_iter().enumerate() {
+        let mut materials = Vec::new();
+        let parts = if section_format && item.standalone_heading {
+            Vec::new()
+        } else if kind == Reading::Sentence {
+            vec![(without_role(&item.text).to_owned(), role_name(&item.text))]
+        } else if whole_turns
+            || item
+                .text
+                .lines()
+                .filter(|line| role(line).is_some())
+                .count()
+                >= 2
+        {
+            dialogue_turns(&item.text)
+        } else {
+            let (role, text) = role(&item.text)
+                .filter(|_| named_turns)
+                .map_or((None, item.text.as_str()), |(role, text)| {
+                    (Some(role.to_owned()), text)
+                });
+            if section_format && role.is_some() {
+                vec![(text.to_owned(), role)]
+            } else {
+                sentences(text)
+                    .into_iter()
+                    .map(|text| (text, role.clone()))
+                    .collect()
+            }
+        };
+        for (text, role) in parts {
+            track += 1;
+            // 旧版 Section A/B/Reading Plus 一律顺序编号且不带分隔符（SA句子1、RP语篇1），
+            // Understanding Idea/Reading for writing 才按篇章分组（U-语篇1-1）。
+            let stem = if section_format {
+                *base += 1;
+                format!("{prefix}{}{base}", kind.label())
+            } else {
+                let suffix = if article > 0 {
+                    format!("{}{article}-{track}", kind.label())
+                } else {
+                    format!("{}{}", kind.label(), item.number.map_or(track, usize::from))
+                };
+                format!("{prefix}-{suffix}")
+            };
+            if let Some(mut material) = segments.material(&text, item.source, stem, None)? {
+                material.role = role;
+                materials.push(material);
+            }
+        }
+        if materials.is_empty() && !item.standalone_heading {
+            continue;
+        }
+        *id += 1;
+        result.push(ReviewEntry {
+            id: *id,
+            number: item.number,
+            prompt: item.title.map(str::to_owned).unwrap_or_else(|| {
+                if kind == Reading::Sentence {
+                    without_role(&item.text).to_owned()
+                } else {
+                    format!("第 {} 段", index + 1)
+                }
+            }),
+            source: Some(item.source),
+            materials,
+            translation: item.translation.map(str::to_owned),
+            reading: Some(ReviewReading {
+                text: item.text,
+                heading: item.title.map(str::to_owned),
+                standalone_heading: item.standalone_heading,
+            }),
+            ..Default::default()
+        });
+    }
+    Ok(result)
+}
+
+fn without_role(text: &str) -> &str {
+    role(text).map_or(text, |(_, speech)| speech)
+}
+
+fn role_name(text: &str) -> Option<String> {
+    role(text).map(|(name, _)| name.to_owned())
+}
+
+fn role(text: &str) -> Option<(&str, &str)> {
+    let captures = ROLE.captures(text.trim())?;
+    let name = captures.get(1)?.as_str().trim();
+    let speech = captures.get(2)?.as_str().trim();
+    if !valid_role_label(name)
+        || speech.starts_with("//")
+        || matches!(
+            speaker_key(name).as_str(),
+            "note"
+                | "example"
+                | "question"
+                | "answer"
+                | "translation"
+                | "title"
+                | "中文"
+                | "翻译"
+                | "译文"
+                | "提示"
+                | "说明"
+                | "答案"
+        )
+    {
+        return None;
+    }
+    Some((name, speech))
+}
+
+fn valid_role_label(name: &str) -> bool {
+    if name.is_empty()
+        || name.chars().count() > 48
+        || name.split_whitespace().count() > 4
+        || name.starts_with(|character: char| character.is_ascii_digit())
+        || name.contains("://")
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return false;
+    }
+    // 头衔里的句号不否定角色名（Mr. Yan），其余标点说明它是正文。
+    let stripped = {
+        let lowered = name.to_ascii_lowercase();
+        ["mr.", "mrs.", "ms.", "miss.", "dr.", "prof."]
+            .iter()
+            .find(|prefix| lowered.starts_with(*prefix))
+            .map_or(name, |prefix| name[prefix.len()..].trim_start())
+    };
+    !stripped.chars().any(|character| {
+        matches!(
+            character,
+            '.' | '!' | '?' | '。' | '！' | '？' | '；' | ';' | '，' | ','
+        )
+    })
+}
+
+fn dialogue_turns(text: &str) -> Vec<(String, Option<String>)> {
+    let mut turns = Vec::<(String, Option<String>)>::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some((name, speech)) = role(line) {
+            turns.push((speech.to_owned(), Some(name.to_owned())));
+        } else if let Some((speech, _)) = turns.last_mut() {
+            speech.push('\n');
+            speech.push_str(line);
+        } else {
+            turns.push((line.to_owned(), None));
+        }
+    }
+    turns
+}
+
+fn sentences(text: &str) -> Vec<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<_> = text.char_indices().collect();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut previous = ' ';
+    let mut index = 0;
+    while let Some((byte, ch)) = chars.get(index).copied() {
+        let closed_quote = quote == Some(ch) && matches!(ch, '”' | '"');
+        let mut end = index + 1;
+        if closed_quote {
+            quote = None;
+        } else if ch == '“' {
+            quote = Some('”');
+        } else if ch == '"' {
+            quote = Some('"');
+        }
+        let stops = if closed_quote {
+            matches!(previous, '.' | '?' | '!')
+        } else {
+            quote.is_none()
+                && matches!(ch, '.' | '?' | '!')
+                && (ch != '.' || !abbreviation(&text[start..=byte], &chars, index))
+        };
+        if stops {
+            while chars.get(end).is_some_and(|(_, c)| matches!(c, ')' | ']')) {
+                end += 1;
+            }
+            let stop = chars.get(end).map_or(text.len(), |(offset, _)| *offset);
+            while chars.get(end).is_some_and(|(_, c)| c.is_whitespace()) {
+                end += 1;
+            }
+            if chars
+                .get(end)
+                .is_some_and(|(_, c)| c.is_uppercase() || (!closed_quote && matches!(c, '“' | '"')))
+            {
+                parts.push(text[start..stop].trim().to_owned());
+                start = chars[end].0;
+            }
+        }
+        previous = ch;
+        index += 1;
+    }
+    if start < text.len() {
+        parts.push(text[start..].trim().to_owned());
+    }
+    parts
+}
+
+fn abbreviation(text: &str, chars: &[(usize, char)], index: usize) -> bool {
+    let token = text
+        .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '.')
+        .next()
+        .unwrap_or("");
+    if matches!(
+        token.to_ascii_lowercase().as_str(),
+        "mr."
+            | "mrs."
+            | "ms."
+            | "dr."
+            | "prof."
+            | "sr."
+            | "jr."
+            | "st."
+            | "vs."
+            | "etc."
+            | "e.g."
+            | "i.e."
+            | "no."
+            | "fig."
+            | "inc."
+            | "p.s."
+    ) {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    let dotted = bytes.len() >= 4
+        && bytes.len().is_multiple_of(2)
+        && bytes
+            .chunks_exact(2)
+            .all(|part| part[0].is_ascii_alphabetic() && part[1] == b'.');
+    dotted
+        || (chars
+            .get(index + 1)
+            .is_some_and(|(_, ch)| ch.is_alphabetic())
+            && chars.get(index + 2).is_some_and(|(_, ch)| *ch == '.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paragraph(number: u32, text: &str, heading: bool) -> Paragraph {
+        Paragraph {
+            number,
+            text: text.to_owned(),
+            heading,
+            heading_format: heading,
+            centered: false,
+            table: false,
+            automatic_number: false,
+            numbering_number: None,
+            marked_red: Vec::new(),
+            source_path: None,
+        }
+    }
+
+    #[test]
+    fn unit_headings_keep_each_units_chapters_and_audio_prefix() -> Result<()> {
+        let paragraphs = vec![
+            paragraph(1, "课文跟读-7上U5-U6", false),
+            paragraph(2, "Unit 5", true),
+            paragraph(3, "Understanding Idea", true),
+            paragraph(4, "句子跟读", true),
+            paragraph(5, "Hello from Unit 5.", false),
+            paragraph(6, "Unit 6", true),
+            paragraph(7, "Understanding Idea", true),
+            paragraph(8, "句子跟读", true),
+            paragraph(9, "Hello from Unit 6.", false),
+        ];
+        let mut segments = Segments {
+            items: Vec::new(),
+            chars: 0,
+        };
+        let review = parse(&paragraphs, "课文跟读-7上U5-U6", &mut segments)?.unwrap();
+        assert_eq!(
+            review
+                .groups
+                .iter()
+                .map(|group| group.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Unit 5 / Understanding Idea", "Unit 6 / Understanding Idea"]
+        );
+        assert_eq!(segments.items.len(), 2);
+        assert_eq!(segments.items[0].filename_stem.as_deref(), Some("U-句子1"));
+        assert_eq!(segments.items[1].filename_stem.as_deref(), Some("U-句子1"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_unit_without_a_chapter_does_not_inherit_the_previous_chapter() -> Result<()> {
+        let paragraphs = [
+            paragraph(1, "课文跟读-7上U5-U6", false),
+            paragraph(2, "Unit 5", true),
+            paragraph(3, "Understanding Idea", true),
+            paragraph(4, "句子跟读", true),
+            paragraph(5, "He goes to school.", false),
+            paragraph(6, "第 6 单元", true),
+            paragraph(7, "句子跟读", true),
+            paragraph(8, "She reads in the library.", false),
+        ];
+        let mut segments = Segments {
+            items: Vec::new(),
+            chars: 0,
+        };
+        let review = parse(&paragraphs, "课文跟读-7上U5-U6", &mut segments)?.unwrap();
+        assert_eq!(review.groups[0].title, "Unit 5 / Understanding Idea");
+        assert_eq!(review.groups[1].title, "第 6 单元 / 课文");
+        assert_eq!(review.groups[1].groups[0].entries.len(), 1);
+        assert_eq!(segments.items.len(), 2);
+        Ok(())
+    }
+
+    // 基线：旧版 question_types 解析器 2026-12-01 对同一文档实跑计数，
+    // 两版对课文跟读的结构切分必须一致。
+    #[test]
+    fn real_textbook_samples_match_the_legacy_parser_counts() -> Result<()> {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/documents");
+        let counts = |file: &str| -> Result<Vec<(String, String, usize, Vec<String>)>> {
+            let parsed = crate::source::parse(
+                &directory.join(file),
+                file.to_owned(),
+                wordtts_protocol::SourceFormat::Docx,
+            )?;
+            let review = parsed
+                .manuscript
+                .review
+                .ok_or_else(|| anyhow::anyhow!("{file} 未生成课文结构"))?;
+            let stems = |group: &ReviewGroup| -> Vec<String> {
+                group
+                    .entries
+                    .iter()
+                    .chain(
+                        group
+                            .groups
+                            .iter()
+                            .flat_map(|article| article.entries.iter()),
+                    )
+                    .flat_map(|entry| entry.materials.iter())
+                    .filter_map(|material| {
+                        parsed
+                            .manuscript
+                            .segments
+                            .iter()
+                            .find(|segment| segment.id == material.segment_id)
+                    })
+                    .filter_map(|segment| segment.filename_stem.clone())
+                    .collect()
+            };
+            let mut rows = Vec::new();
+            for chapter in &review.groups {
+                for group in &chapter.groups {
+                    let stems = stems(group);
+                    rows.push((
+                        chapter.title.clone(),
+                        group.title.clone(),
+                        stems.len(),
+                        stems,
+                    ));
+                }
+            }
+            Ok(rows)
+        };
+        let row = |chapter: &str, group: &str, count: usize, stems: &[&str]| {
+            (
+                chapter.to_owned(),
+                group.to_owned(),
+                count,
+                stems
+                    .iter()
+                    .map(|stem| (*stem).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let counts = |file: &str| -> Result<Vec<(String, String, usize, Vec<String>)>> {
+            counts(file).map(|rows| {
+                rows.into_iter()
+                    .map(|(chapter, group, count, stems)| {
+                        (chapter, group, count, stems.into_iter().take(2).collect())
+                    })
+                    .collect()
+            })
+        };
+        assert_eq!(
+            counts("课文跟读-G7-1.docx")?,
+            vec![
+                row(
+                    "Understanding Idea",
+                    "句子跟读",
+                    14,
+                    &["U-句子1", "U-句子2"]
+                ),
+                row("Understanding Idea", "段落跟读", 8, &["U-段落1", "U-段落2"]),
+                row(
+                    "Understanding Idea",
+                    "语篇跟读",
+                    21,
+                    &["U-语篇1-1", "U-语篇1-2"]
+                ),
+                row(
+                    "Reading for writing",
+                    "句子跟读",
+                    15,
+                    &["R-句子1", "R-句子2"]
+                ),
+                row(
+                    "Reading for writing",
+                    "段落跟读",
+                    9,
+                    &["R-段落1", "R-段落2"]
+                ),
+                row(
+                    "Reading for writing",
+                    "语篇跟读",
+                    15,
+                    &["R-语篇1-1", "R-语篇1-2"]
+                ),
+            ]
+        );
+        assert_eq!(
+            counts("课文跟读人教九上U1.docx")?,
+            vec![
+                row("Section A", "句子跟读", 10, &["SA句子1", "SA句子2"]),
+                row("Section A", "段落跟读", 9, &["SA段落1", "SA段落2"]),
+                row("Section B", "句子跟读", 10, &["SB句子1", "SB句子2"]),
+                row("Section B", "语篇跟读", 13, &["SB语篇1", "SB语篇2"]),
+                row("Reading Plus", "语篇跟读", 26, &["RP语篇1", "RP语篇2"]),
+            ]
+        );
+        Ok(())
+    }
+}
+
+// 基线：旧版 question_types 解析器实跑输出（examples/baselines）。
+#[test]
+fn real_textbook_u2_sample_matches_the_legacy_baseline() -> Result<()> {
+    use anyhow::Context;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
+    let baseline: serde_json::Value =
+        serde_json::from_str(
+            &std::fs::read_to_string(root.join(
+                "baselines/parse/20260830-listening-choice-questions/docs/课文跟读-7上U2.json",
+            ))
+            .context("读取课文 U2 基线失败")?,
+        )?;
+    let legacy = &baseline["parse_results"][0];
+    let mut expected: std::collections::BTreeMap<String, usize> = Default::default();
+    for item in legacy["items"].as_array().context("基线缺少条目")? {
+        *expected
+            .entry(item["category"].as_str().unwrap_or_default().to_owned())
+            .or_default() += 1;
+    }
+
+    let file = "课文跟读-7上U2.docx";
+    let parsed = crate::source::parse(
+        &root.join("documents").join(file),
+        file.to_owned(),
+        wordtts_protocol::SourceFormat::Docx,
+    )?;
+    let review = parsed
+        .manuscript
+        .review
+        .ok_or_else(|| anyhow::anyhow!("{file} 未生成课文结构"))?;
+    fn count_materials(group: &ReviewGroup) -> usize {
+        group
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.materials)
+            .count()
+            + group.groups.iter().map(count_materials).sum::<usize>()
+    }
+    let mut actual: std::collections::BTreeMap<String, usize> = Default::default();
+    for chapter in &review.groups {
+        for group in &chapter.groups {
+            *actual.entry(group.title.clone()).or_default() += count_materials(group);
+        }
+    }
+    assert_eq!(actual, expected);
+    Ok(())
+}

@@ -1,0 +1,478 @@
+use std::time::Instant;
+
+use gpui::{AnyElement, Context, Div, MouseButton, Stateful, Window, div, point, prelude::*, px};
+use wordtts_protocol::{EntryKind, Stage};
+
+use crate::components::material::{Surface, surface};
+use crate::components::motion::translated;
+use crate::components::segmented::Segmented;
+use crate::components::{Icon, Palette, Tone, icon, title};
+use crate::{Desktop, Overlay, Theme};
+
+mod audio_import;
+mod history;
+mod presentation;
+mod settings;
+mod speech_login;
+mod system_input;
+
+use presentation::LayerFrame;
+pub(super) use presentation::OverlayMotion;
+
+impl Desktop {
+    pub(crate) fn present(&mut self, layer: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        self.return_to_settings =
+            self.overlay == Some(Overlay::ReadingSettings) && matches!(layer, Overlay::Voices(_));
+        self.overlay = Some(layer);
+        if let Overlay::Voices(target) = layer {
+            self.begin_voice_picker(target, cx);
+            window.focus(&self.focus_item("voice-search", cx), cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::SpeechLogin) {
+            self.dismiss_speech_login(cx);
+            return;
+        }
+        if self.overlay == Some(Overlay::AudioImport) && self.cancel_recording_import(cx) {
+            return;
+        }
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        let id = match overlay {
+            Overlay::History => "history",
+            Overlay::Settings if self.audio_model_settings_requested() => {
+                self.close_recording_review(cx);
+                "import-existing-audio"
+            }
+            Overlay::Settings => "settings",
+            Overlay::Appearance => "appearance",
+            Overlay::Flow => "flow",
+            Overlay::ReadingSettings => {
+                self.save_reading_settings(cx);
+                "reading-settings"
+            }
+            Overlay::Voices(target) => {
+                self.stop_voice_preview();
+                if std::mem::take(&mut self.return_to_settings) {
+                    self.overlay = Some(Overlay::ReadingSettings);
+                }
+                window.focus(&self.focus_item(&target.focus_id(), cx), cx);
+                cx.notify();
+                return;
+            }
+            Overlay::AudioImport => {
+                self.close_recording_review(cx);
+                "import-existing-audio"
+            }
+            Overlay::SystemInputBatch => {
+                self.system_input.close_editor();
+                self.overlay = Some(Overlay::SystemInput);
+                "overlay-close"
+            }
+            Overlay::SystemInputReconcile(_) => {
+                self.system_input.close_editor();
+                self.system_input.error = None;
+                "review-mode-entry"
+            }
+            Overlay::SystemInput => {
+                self.system_input.close_editor();
+                self.system_input.expanded_catalog = None;
+                self.system_input.paper_picker = None;
+                "system-input"
+            }
+            Overlay::SpeechLogin => unreachable!(),
+        };
+        window.focus(&self.focus_item(id, cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn overlay_view(
+        &mut self,
+        overlay: Overlay,
+        frame: LayerFrame,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let heading: String = match overlay {
+            Overlay::History => "历史任务".into(),
+            Overlay::Settings => "设置".into(),
+            Overlay::Appearance => "外观".into(),
+            Overlay::Flow => "当前流程".into(),
+            Overlay::ReadingSettings => "朗读设置".into(),
+            Overlay::Voices(target) => format!("为{}选择音色", target.label(&self.speakers())),
+            Overlay::AudioImport => "导入已有音频".into(),
+            Overlay::SystemInput => match self.system_input.kind {
+                EntryKind::Paper => "录入试卷",
+                EntryKind::Textbook => "录入课文",
+            }
+            .into(),
+            Overlay::SystemInputReconcile(_) => "核对平台记录".into(),
+            Overlay::SystemInputBatch => "批量修改".into(),
+            Overlay::SpeechLogin => "登录讯飞配音".into(),
+        };
+        let body = match overlay {
+            Overlay::History => self.history_panel(palette, window, cx),
+            Overlay::Settings => self.settings_panel(palette, window, cx),
+            Overlay::Appearance => self.appearance_panel(palette, cx),
+            Overlay::Flow => self.flow_panel(palette, cx),
+            Overlay::ReadingSettings => self.reading_settings(palette, cx),
+            Overlay::Voices(target) => self.voices_panel(target, palette, cx),
+            Overlay::AudioImport => self.audio_import_panel(palette, window, cx),
+            Overlay::SystemInput => self.system_input_panel(
+                window.viewport_size().width >= px(700.),
+                palette,
+                window,
+                cx,
+            ),
+            Overlay::SystemInputReconcile(index) => {
+                self.input_reconciliation_panel(index, palette, cx)
+            }
+            Overlay::SystemInputBatch => {
+                self.textbook_batch_panel(window.viewport_size().width >= px(760.), palette, cx)
+            }
+            Overlay::SpeechLogin => self.speech_login_panel(palette, cx),
+        };
+        let page = match overlay {
+            Overlay::ReadingSettings => Some(("reading-settings", 0, 0)),
+            Overlay::Voices(_) => Some(("reading-settings", 1, 1)),
+            Overlay::History => Some((
+                "history",
+                u64::from(self.history.archived),
+                u8::from(self.history.archived),
+            )),
+            _ => None,
+        };
+        let body = if let Some((scope, key, order)) = page {
+            let frame = self.view_motion.overlay_page.sample(
+                scope,
+                key,
+                order,
+                !self.appearance.reduced_motion && !self.keyboard_focus,
+                Instant::now(),
+            );
+            if frame.moving {
+                window.request_animation_frame();
+            }
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .opacity(frame.opacity)
+                .child(translated(body, point(px(frame.offset), px(0.))))
+        } else {
+            body
+        };
+        let wide = overlay.modal();
+        let width = window.viewport_size().width;
+        let comparing = !self.review.entry_open && self.review.source_open;
+        let content_width = if comparing { 1240. } else { 952. };
+        let inset = if self.review.model.is_none() {
+            25.
+        } else if width < px(800.) {
+            12.
+        } else {
+            28.
+        };
+        let right = ((width - px(content_width)) / 2.).max(px(inset));
+        let stable_height = matches!(
+            overlay,
+            Overlay::Settings
+                | Overlay::ReadingSettings
+                | Overlay::Voices(_)
+                | Overlay::SystemInput
+                | Overlay::SystemInputReconcile(_)
+                | Overlay::SystemInputBatch
+        );
+        let paper_setup = overlay == Overlay::SystemInput
+            && self.system_input.kind == EntryKind::Paper
+            && self.system_input.state.is_none();
+        let entry_catalog_missing = overlay == Overlay::SystemInput
+            && self.system_input.state.is_none()
+            && match self.system_input.kind {
+                EntryKind::Textbook => !self.system_input.catalog.has_data(),
+                EntryKind::Paper => !self.system_input.paper_setup.templates.has_data(),
+            };
+        let preferred_height = match overlay {
+            Overlay::Settings => 330.,
+            Overlay::ReadingSettings | Overlay::Voices(_) => 428.,
+            Overlay::SystemInputReconcile(_) => 252.,
+            Overlay::SystemInput
+                if self
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.stage == Stage::Ready) =>
+            {
+                208.
+            }
+            Overlay::SystemInput if entry_catalog_missing => 336.,
+            Overlay::SystemInput if paper_setup => 545.,
+            Overlay::SystemInput => 520.,
+            _ => 552.,
+        };
+        let back = matches!(
+            overlay,
+            Overlay::SystemInputReconcile(_) | Overlay::SystemInputBatch
+        ) || (matches!(overlay, Overlay::Voices(_)) && self.return_to_settings);
+        let header_filter = (overlay == Overlay::History).then(|| self.history_filter(palette, cx));
+        div()
+            .id("overlay")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .p(px(24.))
+            .flex()
+            .when(wide, |layer| {
+                layer.items_center().justify_center().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(palette.scrim)
+                        .opacity(frame.scrim),
+                )
+            })
+            .when(!wide, |layer| {
+                let (top, right) = match overlay {
+                    Overlay::Appearance => (px(45.), px(14.)),
+                    Overlay::Flow => (px(91.), right),
+                    _ => (px(24.), px(14.)),
+                };
+                layer.items_start().justify_end().pt(top).pr(right)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !matches!(this.overlay, Some(Overlay::AudioImport)) {
+                    this.close_overlay_panel(window, cx);
+                }
+            }))
+            .child(translated(
+                surface(
+                    if wide {
+                        Surface::Sheet
+                    } else {
+                        Surface::Popover
+                    },
+                    palette,
+                )
+                .id("sheet")
+                .tab_group()
+                .w_full()
+                .when(stable_height, |sheet| sheet.h(px(preferred_height)))
+                .min_h_0()
+                .max_w(px(if overlay == Overlay::SpeechLogin {
+                    428.
+                } else if overlay == Overlay::AudioImport {
+                    616.
+                } else if overlay == Overlay::SystemInput && preferred_height < 260. {
+                    464.
+                } else if paper_setup {
+                    672.
+                } else if overlay == Overlay::SystemInput {
+                    704.
+                } else if overlay == Overlay::Settings {
+                    620.
+                } else if matches!(overlay, Overlay::SystemInputReconcile(_)) {
+                    516.
+                } else if overlay == Overlay::History {
+                    580.
+                } else if overlay == Overlay::SystemInputBatch {
+                    760.
+                } else if wide {
+                    640.
+                } else {
+                    286.
+                }))
+                .max_h_full()
+                .flex()
+                .flex_col()
+                .gap(px(if wide { 12. } else { 4. }))
+                .p(px(if wide { 20. } else { 10. }))
+                .opacity(frame.opacity)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.resume_overlay_panel(cx)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if overlay == Overlay::History {
+                        this.close_history_menu(window, cx);
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .children(back.then(|| self.overlay_back(true, palette, cx)))
+                                .child(title(heading, if wide { 21. } else { 15. }).truncate()),
+                        )
+                        .children(header_filter)
+                        .children((!back).then(|| self.overlay_back(false, palette, cx))),
+                )
+                .child(
+                    div()
+                        .when(stable_height, |body| {
+                            body.flex().flex_col().flex_1().min_h_0()
+                        })
+                        .child(body),
+                ),
+                point(px(0.), px(frame.lift)),
+            ))
+            .into_any_element()
+    }
+
+    fn overlay_back(
+        &mut self,
+        back: bool,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.control(
+            "overlay-close",
+            icon(
+                if back { Icon::ChevronLeft } else { Icon::Close },
+                palette.muted,
+                16.,
+            ),
+            Tone::Neutral,
+            true,
+            palette,
+            cx,
+            |this, window, cx| this.close_overlay_panel(window, cx),
+        )
+        .w(px(34.))
+        .px_0()
+    }
+
+    fn sheet_tab(
+        &mut self,
+        rail: &crate::components::segmented::Segmented,
+        id: &'static str,
+        label: &'static str,
+        palette: Palette,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        rail.item(
+            id,
+            self.control(id, label, Tone::Quiet, true, palette, cx, action),
+        )
+    }
+
+    fn appearance_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let themes = self.theme_picker(palette, cx);
+        let transparency = self.control(
+            "solid",
+            toggle_label("降低透明度", self.appearance.solid, palette),
+            Tone::Quiet,
+            true,
+            palette,
+            cx,
+            |this, _, cx| {
+                this.appearance.solid = !this.appearance.solid;
+                this.save_appearance(cx);
+            },
+        );
+        let reduced = self.control(
+            "motion",
+            toggle_label("减少动态", self.appearance.reduced_motion, palette),
+            Tone::Quiet,
+            true,
+            palette,
+            cx,
+            |this, _, cx| {
+                this.appearance.reduced_motion = !this.appearance.reduced_motion;
+                this.save_appearance(cx);
+            },
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(themes)
+            .child(transparency)
+            .child(reduced)
+    }
+
+    fn theme_picker(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let rail = Segmented::new(
+            self.appearance.theme.label(),
+            self.view_motion.theme.clone(),
+            palette,
+            !self.appearance.reduced_motion && !self.keyboard_focus,
+        );
+        rail.track()
+            .w_full()
+            .children([Theme::System, Theme::Light, Theme::Dark].map(|theme| {
+                self.sheet_tab(
+                    &rail,
+                    theme.label(),
+                    theme.label(),
+                    palette,
+                    cx,
+                    move |this, _, cx| this.set_theme(theme, cx),
+                )
+                .flex_1()
+                .px(px(5.))
+            }))
+    }
+}
+
+fn toggle_label(label: &'static str, active: bool, palette: Palette) -> Div {
+    let track = div()
+        .w(px(33.))
+        .h(px(19.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .px(px(2.))
+        .bg(if active {
+            palette.action
+        } else {
+            palette.track
+        })
+        .when(active, |track| track.justify_end())
+        .child(div().size(px(15.)).rounded_full().bg(gpui::white()));
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_color(palette.ink)
+        .child(label)
+        .child(track)
+}
+
+fn ago(created_at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(created_at);
+    let delta = now.saturating_sub(created_at);
+    if delta < 60 {
+        "刚刚".into()
+    } else if delta < 3_600 {
+        format!("{} 分钟前", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前", delta / 3_600)
+    } else {
+        format!("{} 天前", delta / 86_400)
+    }
+}

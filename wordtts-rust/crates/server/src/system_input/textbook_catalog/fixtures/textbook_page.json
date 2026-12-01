@@ -1,0 +1,43 @@
+{
+  "code": 200,
+  "data": {
+    "list": [
+      {
+        "textbookId": 1001,
+        "name": "人教版",
+        "textBookNameId": 90,
+        "stageName": "初中",
+        "gradeName": "七年级",
+        "volumeName": "上册",
+        "units": [
+          {
+            "id": 11,
+            "name": "Unit 1",
+            "classHours": [
+              { "id": 111, "name": "Section A" },
+              { "id": 112, "name": "Section B" }
+            ]
+          },
+          {
+            "id": 12,
+            "name": "Unit 2",
+            "classHours": [{ "id": 121, "name": "Section A" }]
+          }
+        ]
+      },
+      {
+        "id": "2002",
+        "versionName": "外研版",
+        "versionId": 91,
+        "stageName": "初中",
+        "gradeName": "七年级",
+        "volumeName": "上册",
+        "unitName": "Starter",
+        "lessonName": "Hello"
+      }
+    ],
+    "total": 2,
+    "pageNo": 1,
+    "pageSize": 10
+  }
+}

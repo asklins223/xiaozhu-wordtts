@@ -1,0 +1,648 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, canvas, div, prelude::*,
+    px, relative,
+};
+use wordtts_protocol::{Stage, VoiceParams, VoiceSettings, VoiceSettingsRequest, VoiceSlot};
+
+use super::{Speaker, VoiceTarget};
+use crate::components::{Icon, Palette, Tone, caption, icon, title, with_tip};
+use crate::{Desktop, Overlay};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Parameter {
+    Rate,
+    Pitch,
+    Volume,
+}
+
+impl Parameter {
+    const ALL: [Self; 3] = [Self::Rate, Self::Pitch, Self::Volume];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rate => "语速",
+            Self::Pitch => "语调",
+            Self::Volume => "音量",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Rate => "rate",
+            Self::Pitch => "pitch",
+            Self::Volume => "volume",
+        }
+    }
+
+    fn get(self, params: VoiceParams) -> u16 {
+        match self {
+            Self::Rate => params.rate,
+            Self::Pitch => params.pitch,
+            Self::Volume => params.volume,
+        }
+    }
+
+    fn set(self, params: &mut VoiceParams, value: u16) {
+        *match self {
+            Self::Rate => &mut params.rate,
+            Self::Pitch => &mut params.pitch,
+            Self::Volume => &mut params.volume,
+        } = value;
+    }
+}
+
+impl Desktop {
+    pub(crate) fn reading_settings(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let Some(job) = self.job.as_ref() else {
+            return div();
+        };
+        let mut extra_slots = Vec::new();
+        let mut selected = 0;
+        for segment in &job.manuscript.segments {
+            selected += usize::from(segment.included);
+            for utterance in segment.utterances() {
+                let slot = job.settings.fallback_slot(utterance.slot);
+                if matches!(
+                    slot,
+                    VoiceSlot::Chinese | VoiceSlot::English | VoiceSlot::QuestionStem
+                ) && !extra_slots.contains(&slot)
+                {
+                    extra_slots.push(slot);
+                }
+            }
+        }
+        let failed = job.stage == Stage::Failed;
+        let error = job.error.clone();
+        let idle = self.busy.is_none();
+        let speakers = self.speakers();
+        let targets = [VoiceSlot::EnglishFemale, VoiceSlot::EnglishMale]
+            .into_iter()
+            .chain(extra_slots)
+            .map(VoiceTarget::Slot)
+            .chain((0..speakers.len()).map(VoiceTarget::Speaker))
+            .collect::<Vec<_>>();
+        let active = if targets.contains(&self.voice_ui.active) {
+            self.voice_ui.active
+        } else {
+            targets[0]
+        };
+        let roles = targets
+            .into_iter()
+            .map(|target| {
+                let voice = self
+                    .voice_for_target(target, &speakers)
+                    .map_or_else(|| "选择音色".to_owned(), |voice| voice.name.clone());
+                let selected = active == target;
+                let child = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(div().truncate().child(target.label(&speakers)))
+                    .child(
+                        caption(
+                            voice,
+                            if selected {
+                                palette.selected_text
+                            } else {
+                                palette.muted
+                            },
+                        )
+                        .truncate(),
+                    );
+                self.selectable_control(
+                    &target.focus_id(),
+                    child,
+                    selected,
+                    idle,
+                    palette,
+                    cx,
+                    move |this, _, cx| {
+                        this.voice_ui.active = target;
+                        this.voice_ui.param_input = None;
+                        this.stop_voice_preview();
+                        cx.notify();
+                    },
+                )
+                .justify_start()
+                .h(px(49.))
+                .flex()
+                .items_center()
+                .w_full()
+                .rounded(px(11.))
+            })
+            .collect::<Vec<_>>();
+        let detail = self.voice_detail(active, &speakers, palette, cx);
+        let generate = self
+            .control(
+                "voice-generate",
+                if failed {
+                    "继续生成"
+                } else {
+                    "生成音频"
+                },
+                Tone::Primary,
+                idle && selected != 0,
+                palette,
+                cx,
+                |this, window, cx| {
+                    this.overlay = None;
+                    this.stop_voice_preview();
+                    this.voice_ui.param_input = None;
+                    window.focus(&this.focus, cx);
+                    this.generate(cx);
+                },
+            )
+            .h(px(40.))
+            .px(px(19.))
+            .rounded_full();
+
+        div()
+            .flex()
+            .flex_col()
+            .h_full()
+            .min_h_0()
+            .gap(px(15.))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_stretch()
+                    .min_h_0()
+                    .gap(px(19.))
+                    .child(
+                        div()
+                            .id("voice-roles")
+                            .w(px(146.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .overflow_y_scroll()
+                            .children(roles),
+                    )
+                    .child(
+                        div()
+                            .id("reading-voice-detail-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .child(detail),
+                    ),
+            )
+            .children(
+                error
+                    .as_deref()
+                    .map(|error| caption(error.to_owned(), palette.error)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .pt(px(3.))
+                    .child(caption(format!("将生成 {selected} 段音频"), palette.muted).flex_1())
+                    .child(generate),
+            )
+    }
+
+    fn voice_detail(
+        &mut self,
+        target: VoiceTarget,
+        speakers: &[Speaker],
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let voice = self.voice_for_target(target, speakers).cloned();
+        let name = voice
+            .as_ref()
+            .map_or_else(|| "选择音色".to_owned(), |voice| voice.name.clone());
+        let avatar = voice
+            .as_ref()
+            .map(|voice| self.voice_face(voice, None, 48., palette, cx));
+        let preview = voice
+            .filter(|voice| voice.sample_url.is_some())
+            .map(|voice| {
+                let is_playing = self.voice_ui.preview_id.as_deref() == Some(voice.id.as_str());
+                let symbol = if is_playing { Icon::Pause } else { Icon::Play };
+                let label = if is_playing {
+                    "停止试听样音"
+                } else {
+                    "试听样音"
+                };
+                with_tip(
+                    self.control(
+                        "settings-sample",
+                        icon(symbol, palette.blue, 14.),
+                        Tone::Secondary,
+                        true,
+                        palette,
+                        cx,
+                        move |this, _, cx| this.toggle_voice_preview(voice.clone(), None, cx),
+                    )
+                    .size(px(33.))
+                    .px_0()
+                    .rounded_full(),
+                    label,
+                    palette,
+                )
+            });
+        let change = self
+            .control(
+                "settings-change-voice",
+                "更换音色",
+                Tone::Secondary,
+                true,
+                palette,
+                cx,
+                move |this, window, cx| this.present(Overlay::Voices(target), window, cx),
+            )
+            .h(px(33.))
+            .rounded_full();
+        let (params, defaults) = self.job.as_ref().map_or_else(Default::default, |job| {
+            (
+                target.params(&job.settings, speakers),
+                target.default_params(),
+            )
+        });
+        let controls = Parameter::ALL
+            .into_iter()
+            .map(|param| {
+                self.param_row(
+                    target,
+                    param,
+                    param.get(params),
+                    param.get(defaults),
+                    palette,
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .rounded(px(17.))
+            .p(px(14.))
+            .bg(palette.paper)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_h(px(48.))
+                    .children(avatar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(caption(target.label(speakers), palette.muted).truncate())
+                            .child(title(name, 17.).truncate()),
+                    )
+                    .children(preview)
+                    .child(change),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .pt(px(7.))
+                    .children(controls),
+            )
+            .children(
+                self.voice_ui
+                    .error
+                    .clone()
+                    .map(|error| caption(error, palette.error)),
+            )
+    }
+
+    fn param_row(
+        &mut self,
+        target: VoiceTarget,
+        param: Parameter,
+        value: u16,
+        default: u16,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let slider_id = format!("voice-{}-slider", param.key());
+        let focus = self.focus_item(&slider_id, cx);
+        let click_focus = focus.clone();
+        let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let layout = bounds.clone();
+        let drag = bounds.clone();
+        let ratio = f32::from(value) / 100.;
+        let track = div()
+            .id(SharedString::from(slider_id))
+            .relative()
+            .h(px(31.))
+            .flex_1()
+            .min_w(px(50.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .track_focus(&focus)
+            .rounded(px(9.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(self.keyboard_focus, |track| {
+                track.focus(move |style| style.border_color(palette.focus))
+            })
+            .child(
+                canvas(move |rect, _, _| layout.set(Some(rect)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .relative()
+                    .rounded_full()
+                    .bg(palette.track)
+                    .child(
+                        div()
+                            .w(relative(ratio))
+                            .h_full()
+                            .rounded_full()
+                            .bg(palette.blue),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(ratio))
+                            .top(px(-4.))
+                            .ml(px(-6.))
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(palette.blue)
+                            .border_2()
+                            .border_color(palette.paper),
+                    ),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.voice_ui.param_input = None;
+                    this.voice_ui.param_drag = Some(param);
+                    window.focus(&click_focus, cx);
+                    if let Some(rect) = bounds.get() {
+                        this.set_voice_param(target, param, value_at(rect, event.position.x), cx);
+                    }
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    if this.voice_ui.param_drag == Some(param)
+                        && event.pressed_button == Some(MouseButton::Left)
+                        && let Some(rect) = drag.get()
+                    {
+                        this.set_voice_param(target, param, value_at(rect, event.position.x), cx);
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.voice_ui.param_drag = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.voice_ui.param_drag = None),
+            )
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                let next = match event.keystroke.key.as_str() {
+                    "left" | "down" => value.saturating_sub(1),
+                    "right" | "up" => (value + 1).min(100),
+                    "home" => 0,
+                    "end" => 100,
+                    _ => return,
+                };
+                this.set_voice_param(target, param, next, cx);
+                cx.stop_propagation();
+            }));
+        let number_id = format!("voice-{}-value", param.key());
+        let focus = self.focus_item(&number_id, cx);
+        let click_focus = focus.clone();
+        let input = self
+            .voice_ui
+            .param_input
+            .as_ref()
+            .filter(|(active, text)| *active == param && !text.is_empty())
+            .map_or_else(|| value.to_string(), |(_, text)| text.clone());
+        let number = div()
+            .id(SharedString::from(number_id))
+            .track_focus(&focus)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(39.))
+            .h(px(28.))
+            .rounded(px(7.))
+            .bg(palette.field)
+            .text_size(px(13.))
+            .text_color(palette.selected_text)
+            .font_weight(FontWeight::MEDIUM)
+            .focus(move |style| style.bg(palette.selected))
+            .cursor_text()
+            .child(input)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    window.focus(&click_focus, cx);
+                    this.voice_ui.param_input = Some((param, String::new()));
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                this.voice_number_input(target, param, &event.keystroke.key, cx);
+            }));
+        let reset = with_tip(
+            self.control(
+                &format!("voice-{}-reset", param.key()),
+                icon(Icon::Reset, palette.muted, 12.),
+                Tone::Quiet,
+                true,
+                palette,
+                cx,
+                move |this, _, cx| {
+                    this.voice_ui.param_input = None;
+                    this.set_voice_param(target, param, default, cx);
+                },
+            )
+            .size(px(25.))
+            .px_0()
+            .rounded_full(),
+            "恢复默认值",
+            palette,
+        );
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .h(px(42.))
+            .child(caption(param.name(), palette.muted).w(px(29.)).flex_none())
+            .child(track)
+            .child(number)
+            .child(reset)
+    }
+
+    fn voice_number_input(
+        &mut self,
+        target: VoiceTarget,
+        param: Parameter,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let is_digit = key.len() == 1 && key.as_bytes()[0].is_ascii_digit();
+        if !is_digit && !matches!(key, "backspace" | "enter") {
+            return;
+        }
+        if key == "enter" {
+            self.voice_ui.param_input = None;
+        } else {
+            let input = self
+                .voice_ui
+                .param_input
+                .get_or_insert_with(|| (param, String::new()));
+            if input.0 != param {
+                *input = (param, String::new());
+            }
+            if is_digit {
+                if input.1.len() == 3 {
+                    input.1.clear();
+                }
+                input.1.push_str(key);
+            } else {
+                input.1.pop();
+            }
+            if let Ok(number) = input.1.parse::<u16>() {
+                let value = number.min(100);
+                if value != number {
+                    input.1 = value.to_string();
+                }
+                self.set_voice_param(target, param, value, cx);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn set_voice_param(
+        &mut self,
+        target: VoiceTarget,
+        param: Parameter,
+        value: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let speakers = self.speakers();
+        let Some(job) = self.job.as_mut() else {
+            return;
+        };
+        let mut params = target.params(&job.settings, &speakers);
+        if param.get(params) == value {
+            return;
+        }
+        param.set(&mut params, value);
+        match target {
+            VoiceTarget::Slot(slot) => {
+                job.settings.slot_params.insert(slot, params);
+            }
+            VoiceTarget::Speaker(index) => {
+                let Some(speaker) = speakers.get(index) else {
+                    return;
+                };
+                job.settings.role_params.insert(speaker.key.clone(), params);
+            }
+        }
+        self.voice_ui.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn save_reading_settings(&mut self, cx: &mut Context<Self>) {
+        self.stop_voice_preview();
+        self.voice_ui.param_input = None;
+        self.voice_ui.param_drag = None;
+        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
+            return;
+        };
+        if !self.voice_ui.dirty
+            || self.busy.is_some()
+            || self.adjustments.is_some()
+            || !matches!(job.stage, Stage::Draft | Stage::Failed)
+        {
+            return;
+        }
+        let id = job.id;
+        let request = VoiceSettingsRequest {
+            expected_version: job.version,
+            settings: job.settings.clone(),
+        };
+        self.busy = Some("正在保存音色");
+        self.error = None;
+        Self::request(
+            cx,
+            move || client.save_voice_settings(id, &request),
+            move |this, result, _| {
+                this.busy = None;
+                match result {
+                    Ok(saved) => {
+                        if let Some(job) = this.job.as_mut().filter(|job| job.id == id) {
+                            job.settings = saved.settings;
+                            job.version = saved.version;
+                            job.voice_snapshot = saved.voice_snapshot;
+                            job.audio = saved.audio;
+                            this.voice_ui.dirty = false;
+                            if let Some(progress) = this.progress.as_mut() {
+                                progress.version = job.version;
+                                progress.generated = job.audio.len();
+                            }
+                        }
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+            },
+        );
+    }
+}
+
+impl VoiceTarget {
+    fn params(self, settings: &VoiceSettings, speakers: &[Speaker]) -> VoiceParams {
+        match self {
+            Self::Slot(slot) => settings.params(slot),
+            Self::Speaker(index) => speakers
+                .get(index)
+                .map_or_else(VoiceParams::default, |speaker| {
+                    settings.role_params(&speaker.key)
+                }),
+        }
+    }
+
+    fn default_params(self) -> VoiceParams {
+        match self {
+            Self::Slot(slot) => slot.defaults(),
+            Self::Speaker(_) => VoiceParams::default(),
+        }
+    }
+}
+
+fn value_at(bounds: Bounds<Pixels>, x: Pixels) -> u16 {
+    let ratio = (x - bounds.origin.x) / bounds.size.width;
+    (ratio.clamp(0., 1.) * 100.).round() as u16
+}

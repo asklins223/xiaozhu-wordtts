@@ -1,0 +1,1160 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::{Value, json};
+use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
+
+mod control;
+mod feedback;
+mod glow;
+mod lifecycle;
+#[cfg(target_os = "macos")]
+mod macos_launcher;
+
+use control::ControlFeedback;
+pub(crate) use glow::run as run_window_glow;
+use lifecycle::BrowserProcess;
+pub(crate) use lifecycle::reclaim;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+const WAIT_INTERVAL: Duration = Duration::from_millis(80);
+const MAX_NETWORK_EVENTS: usize = 8_192;
+
+pub struct Browser {
+    cdp: Cdp,
+    session: String,
+    process: Option<BrowserProcess>,
+    feedback: Option<ControlFeedback>,
+}
+
+struct Cdp {
+    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    events: VecDeque<Value>,
+    requests: HashMap<String, NetworkRequest>,
+}
+
+struct NetworkRequest {
+    method: String,
+    response_url: Option<String>,
+}
+
+pub struct Page<'a> {
+    cdp: &'a mut Cdp,
+    session: &'a str,
+    process: Option<&'a BrowserProcess>,
+    feedback: Option<&'a mut ControlFeedback>,
+    control: Option<&'a dyn Fn() -> Result<()>>,
+}
+
+impl Browser {
+    pub fn open(profile: &Path, url: &str) -> Result<Self> {
+        Self::open_with_mode(profile, url, false)
+    }
+
+    pub fn open_headless(profile: &Path, url: &str) -> Result<Self> {
+        Self::open_with_mode(profile, url, true)
+    }
+
+    fn open_with_mode(profile: &Path, url: &str, headless: bool) -> Result<Self> {
+        fs::create_dir_all(profile)?;
+        let port_file = profile.join("DevToolsActivePort");
+        let existing = port_file
+            .is_file()
+            .then(|| Cdp::connect(profile).ok())
+            .flatten();
+        let (mut cdp, process) = match existing {
+            Some(cdp) => (cdp, None),
+            None => {
+                if port_file.is_file() {
+                    fs::remove_file(port_file)?;
+                    // 崩溃残留的 Chrome 单实例锁会让下次启动直接失败；
+                    // 端口文件已失效说明没有活的调试会话，可以安全清理。
+                    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                        let _ = fs::remove_file(profile.join(name));
+                    }
+                }
+                let executable = browser_executable()?;
+                let mut command = Command::new(&executable);
+                if headless {
+                    command.arg("--headless=new");
+                }
+                command
+                    .arg(format!("--user-data-dir={}", profile.display()))
+                    .arg("--remote-debugging-port=0")
+                    .arg("--no-first-run")
+                    .arg("--no-default-browser-check")
+                    .arg("--disable-background-networking")
+                    .arg("--disable-backgrounding-occluded-windows")
+                    // 与旧版浏览器启动参数保持一致，避免自动化特征被平台识别。
+                    .arg("--disable-blink-features=AutomationControlled")
+                    .arg("--lang=zh-CN")
+                    .arg("--mute-audio")
+                    .arg("--disable-extensions")
+                    .arg("--disable-background-mode")
+                    .arg("--disable-sync")
+                    .arg("--disable-component-update")
+                    .arg("--disable-background-timer-throttling")
+                    .arg("--disable-renderer-backgrounding")
+                    .arg("--disable-features=CalculateNativeWinOcclusion")
+                    .arg("--window-size=1280,900")
+                    .arg(url);
+                // The isolated profile must persist cookies without a system keychain prompt.
+                #[cfg(target_os = "macos")]
+                command.arg("--use-mock-keychain");
+                let process = launch_browser(command, profile, headless)?;
+                let cdp = Cdp::connect(profile).context("连接外部浏览器调试端口失败")?;
+                (cdp, Some(process))
+            }
+        };
+        let target = match cdp.find_page(url)? {
+            Some(target) => target,
+            None => cdp.create_page("about:blank")?,
+        };
+        let attached = cdp.call(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target, "flatten": true}),
+        )?;
+        let session = attached["sessionId"]
+            .as_str()
+            .context("浏览器没有返回页面会话")?
+            .to_owned();
+        cdp.call(Some(&session), "Page.enable", json!({}))?;
+        cdp.call(Some(&session), "Runtime.enable", json!({}))?;
+        cdp.call(Some(&session), "DOM.enable", json!({}))?;
+        cdp.call(Some(&session), "Network.enable", json!({}))?;
+        // 旧版在每次会话建立后统一声明中文语言环境，页面表单和提示才与用户一致。
+        cdp.call(
+            Some(&session),
+            "Network.setExtraHTTPHeaders",
+            json!({"headers": {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}}),
+        )
+        .context("浏览器语言环境设置失败")?;
+        cdp.call(
+            Some(&session),
+            "Emulation.setLocaleOverride",
+            json!({"locale": "zh-CN"}),
+        )
+        .context("浏览器语言环境设置失败")?;
+        cdp.call(Some(&session), "Page.navigate", json!({"url": url}))?;
+        let started = Instant::now();
+        loop {
+            let ready = cdp.call(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({"expression": "document.readyState", "returnByValue": true}),
+            )?;
+            if ready["result"]["value"] == "complete" {
+                break;
+            }
+            ensure!(started.elapsed() < Duration::from_secs(20), "页面加载超时");
+            thread::sleep(WAIT_INTERVAL);
+        }
+        let feedback =
+            (!headless).then(|| ControlFeedback::new(process.as_ref().map(BrowserProcess::pid)));
+        Ok(Self {
+            cdp,
+            session,
+            process,
+            feedback,
+        })
+    }
+
+    pub fn page(&mut self) -> Page<'_> {
+        Page {
+            cdp: &mut self.cdp,
+            session: &self.session,
+            process: self.process.as_ref(),
+            feedback: self.feedback.as_mut(),
+            control: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_pid(&self) -> Option<u32> {
+        self.process.as_ref().map(BrowserProcess::pid)
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.clear_feedback();
+        if let Some(mut process) = self.process.take() {
+            let _ = self.cdp.call(None, "Browser.close", json!({}));
+            process.wait_for_exit(Duration::from_secs(3))?;
+        } else {
+            let _ = self.cdp.call_with_budget(
+                None,
+                "Target.detachFromTarget",
+                json!({"sessionId": self.session}),
+                Duration::from_millis(140),
+            );
+        }
+        Ok(())
+    }
+
+    fn clear_feedback(&mut self) {
+        if let Some(mut feedback) = self.feedback.take() {
+            feedback.finish(&mut self.cdp, &self.session);
+        }
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.clear_feedback();
+    }
+}
+
+impl Cdp {
+    fn connect(profile: &Path) -> Result<Self> {
+        let started = Instant::now();
+        let endpoint = loop {
+            if let Ok(contents) = fs::read_to_string(profile.join("DevToolsActivePort")) {
+                let mut lines = contents.lines();
+                if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                    let port = port.parse::<u16>().context("浏览器调试端口无效")?;
+                    ensure!(path.starts_with("/devtools/browser/"), "浏览器调试路径无效");
+                    break format!("ws://127.0.0.1:{port}{path}");
+                }
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(15),
+                "浏览器调试端口尚未就绪"
+            );
+            thread::sleep(WAIT_INTERVAL);
+        };
+        let (mut socket, _) =
+            tungstenite::connect(endpoint.as_str()).context("连接浏览器调试端口失败")?;
+        if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
+            stream.set_read_timeout(Some(COMMAND_TIMEOUT))?;
+            stream.set_write_timeout(Some(COMMAND_TIMEOUT))?;
+        }
+        Ok(Self {
+            socket,
+            next_id: 1,
+            events: VecDeque::new(),
+            requests: HashMap::new(),
+        })
+    }
+
+    fn find_page(&mut self, url: &str) -> Result<Option<String>> {
+        let result = self.call(None, "Target.getTargets", json!({}))?;
+        Ok(result["targetInfos"]
+            .as_array()
+            .and_then(|targets| {
+                targets.iter().find_map(|target| {
+                    (target["type"] == "page" && target["url"] == url)
+                        .then(|| target["targetId"].as_str().map(str::to_owned))
+                })
+            })
+            .flatten())
+    }
+
+    fn create_page(&mut self, url: &str) -> Result<String> {
+        let result = self.call(None, "Target.createTarget", json!({"url": url}))?;
+        result["targetId"]
+            .as_str()
+            .map(str::to_owned)
+            .context("浏览器没有创建页面")
+    }
+
+    fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.call_until(session, method, params, Instant::now() + COMMAND_TIMEOUT)
+    }
+
+    fn call_with_budget(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> Result<Value> {
+        self.set_io_timeout(budget)?;
+        let result = self.call_until(session, method, params, Instant::now() + budget);
+        self.set_io_timeout(COMMAND_TIMEOUT)?;
+        result
+    }
+
+    fn set_io_timeout(&mut self, timeout: Duration) -> Result<()> {
+        if let MaybeTlsStream::Plain(stream) = self.socket.get_mut() {
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+        }
+        Ok(())
+    }
+
+    fn call_until(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut command = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = session {
+            command["sessionId"] = json!(session);
+        }
+        self.socket
+            .send(Message::Text(command.to_string().into()))?;
+        loop {
+            ensure!(Instant::now() < deadline, "{method} 响应超时");
+            match self
+                .socket
+                .read()
+                .with_context(|| format!("读取 {method} 响应失败"))?
+            {
+                Message::Text(message) => {
+                    let mut reply: Value = serde_json::from_str(message.as_str())?;
+                    if reply.get("id").is_none() {
+                        // 页面弹出 alert/confirm 会阻塞后续 CDP 命令；按
+                        // Playwright 的默认行为直接关掉（等同旧版自动 dismiss）。
+                        if reply["method"].as_str() == Some("Page.javascriptDialogOpening") {
+                            let mut dismiss = json!({
+                                "id": self.next_id,
+                                "method": "Page.handleJavaScriptDialog",
+                                "params": {"accept": false},
+                            });
+                            self.next_id += 1;
+                            if let Some(session) = session {
+                                dismiss["sessionId"] = json!(session);
+                            }
+                            let _ = self.socket.send(Message::Text(dismiss.to_string().into()));
+                            continue;
+                        }
+                        if matches!(
+                            reply["method"].as_str(),
+                            Some(
+                                "Network.requestWillBeSent"
+                                    | "Network.responseReceived"
+                                    | "Network.loadingFinished"
+                                    | "Network.loadingFailed"
+                            )
+                        ) {
+                            if self.events.len() == MAX_NETWORK_EVENTS {
+                                self.events.pop_front();
+                            }
+                            self.events.push_back(reply);
+                        }
+                        continue;
+                    }
+                    if reply["id"] != id {
+                        continue;
+                    }
+                    ensure!(reply.get("error").is_none(), "{method}：{}", reply["error"]);
+                    return Ok(reply["result"].take());
+                }
+                Message::Close(_) => bail!("浏览器在处理 {method} 时断开"),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<'a> Page<'a> {
+    pub(crate) fn set_control(&mut self, control: Option<&'a dyn Fn() -> Result<()>>) {
+        self.control = control;
+    }
+
+    pub(crate) fn check_control(&self) -> Result<()> {
+        self.control.map_or(Ok(()), |check| check())
+    }
+
+    /// 用户关窗后不要等调试端口超时，直接按任务停止处理。
+    pub(crate) fn browser_closed(&self) -> bool {
+        self.process.is_some_and(|process| !process.running())
+    }
+
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        ensure!(!self.browser_closed(), "浏览器已关闭，任务已停止");
+        self.check_control()?;
+        self.cdp.call(Some(self.session), method, params)
+    }
+
+    pub fn navigate(&mut self, url: &str) -> Result<()> {
+        self.set_control_feedback(false);
+        self.call("Page.navigate", json!({"url": url}))?;
+        Ok(())
+    }
+
+    pub(crate) fn set_control_feedback(&mut self, active: bool) {
+        if let Some(feedback) = self.feedback.as_deref_mut() {
+            feedback.set_active(self.cdp, self.session, active);
+        }
+    }
+
+    pub fn eval(&mut self, expression: &str) -> Result<Value> {
+        let result = self.call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
+        )?;
+        if let Some(details) = result.get("exceptionDetails") {
+            let reason = details
+                .pointer("/exception/description")
+                .or_else(|| details.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            bail!("页面未能执行预期操作：{reason}");
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    pub fn wait_for_selector(&mut self, selector: &str) -> Result<u64> {
+        self.wait_for_selector_timeout(selector, COMMAND_TIMEOUT)
+    }
+
+    pub fn wait_for_selector_timeout(&mut self, selector: &str, timeout: Duration) -> Result<u64> {
+        let started = Instant::now();
+        loop {
+            if let Some(node) = self.find_selector(selector)? {
+                return Ok(node);
+            }
+            ensure!(started.elapsed() < timeout, "找不到页面元素 {selector}");
+            thread::sleep(WAIT_INTERVAL);
+        }
+    }
+
+    pub fn find_selector(&mut self, selector: &str) -> Result<Option<u64>> {
+        let document = self.call("DOM.getDocument", json!({"depth": 0}))?;
+        let root = document["root"]["nodeId"]
+            .as_u64()
+            .context("页面缺少文档节点")?;
+        let element = self.call(
+            "DOM.querySelector",
+            json!({"nodeId": root, "selector": selector}),
+        );
+        let element = match element {
+            Ok(element) => element,
+            // Navigation can replace the document between getDocument and querySelector.
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("Could not find node with given id") =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(element["nodeId"].as_u64().filter(|id| *id != 0))
+    }
+
+    pub fn click_text(&mut self, text: &str) -> Result<()> {
+        let wanted = serde_json::to_string(text)?;
+        let expression = format!(
+            r#"(() => {{ const wanted = {wanted}; const nodes = document.querySelectorAll('button,a,.el-button,span'); return Array.from(nodes).find(el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && el.textContent.trim() === wanted; }}) || null; }})()"#
+        );
+        // 旧版对导航控件最多等 30 秒；懒加载页面点太快会直接失败。
+        let started = Instant::now();
+        loop {
+            if self.eval(&format!("!!({expression})"))?.as_bool() == Some(true) {
+                break;
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(15),
+                "页面上找不到「{text}」控件"
+            );
+            thread::sleep(Duration::from_millis(120));
+        }
+        let node = self.node_from_expression(&expression)?;
+        self.click_node(node)
+    }
+
+    pub fn fill_expression(&mut self, expression: &str, text: &str) -> Result<()> {
+        let (node, marker) = self.node_and_marker_from_expression(expression)?;
+        let target = format!("document.querySelector('[data-wordtts-node={marker}]')");
+        self.call("DOM.focus", json!({"nodeId": node}))?;
+        self.click_node(node)?;
+        self.select_all()?;
+        self.call("Input.insertText", json!({"text": text}))?;
+        if self.repair_fill(&target, text)? {
+            return Ok(());
+        }
+        // 富文本兜底走键盘路径（旧版注释明确不能只写 DOM）：先把选区
+        // 精确铺满控件内容再输入，避免插入到旧文本后面。
+        let (node, marker) = self.node_and_marker_from_expression(expression)?;
+        let target = format!("document.querySelector('[data-wordtts-node={marker}]')");
+        self.call("DOM.focus", json!({"nodeId": node}))?;
+        self.select_all_in(&target)?;
+        self.call("Input.insertText", json!({"text": text}))?;
+        if self.repair_fill(&target, text)? {
+            return Ok(());
+        }
+        let actual = self.eval(&format!(
+            "(() => {{ const el = ({target}); if (!el) return null; return 'value' in el ? el.value : el.innerText; }})()"
+        ))?;
+        bail!("表单填写后回读不一致：期望 {text:?}，实际 {actual}");
+    }
+
+    /// 返回 `true` 表示回读已一致；输入框走原生 setter，contenteditable
+    /// 不再直接写 `textContent`（那只会制造 DOM 假值，编辑器状态仍是旧的）。
+    /// 把选区精确铺满目标控件（输入框用 select()，富文本用 Range）。
+    fn select_all_in(&mut self, expression: &str) -> Result<()> {
+        let selected = format!(
+            r#"(() => {{ const el = ({expression}); if (!el) return false; if ('value' in el) {{ el.focus(); el.select(); return true; }} el.focus(); const range = document.createRange(); range.selectNodeContents(el); const selection = window.getSelection(); if (!selection) return false; selection.removeAllRanges(); selection.addRange(range); return true; }})()"#
+        );
+        ensure!(
+            self.eval(&selected)?.as_bool() == Some(true),
+            "无法选中控件内容"
+        );
+        Ok(())
+    }
+
+    fn repair_fill(&mut self, expression: &str, text: &str) -> Result<bool> {
+        let expected = serde_json::to_string(text)?;
+        let matches = format!(
+            "(() => {{ const el = ({expression}); if (!el) return false; const actual = 'value' in el ? el.value : el.innerText; return actual === {expected}; }})()"
+        );
+        if self.eval(&matches)?.as_bool() == Some(true) {
+            return Ok(true);
+        }
+        let repaired = format!(
+            "(() => {{ const el = ({expression}); if (!el || !('value' in el)) return false; const setter = Object.getOwnPropertyDescriptor(el.constructor.prototype, 'value')?.set || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set || Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set; if (!setter) return false; setter.call(el, {expected}); el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return ('value' in el ? el.value : el.innerText) === {expected}; }})()"
+        );
+        Ok(self.eval(&repaired)?.as_bool() == Some(true))
+    }
+
+    pub fn click_expression(&mut self, expression: &str) -> Result<()> {
+        let node = self.node_from_expression(expression)?;
+        self.click_node(node)
+    }
+
+    pub fn set_files_expression(&mut self, expression: &str, files: &[PathBuf]) -> Result<()> {
+        let node = self.node_from_expression(expression)?;
+        let files = files
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        self.call(
+            "DOM.setFileInputFiles",
+            json!({"nodeId": node, "files": files}),
+        )?;
+        Ok(())
+    }
+
+    pub fn fill(&mut self, selector: &str, text: &str) -> Result<()> {
+        let selector_json = serde_json::to_string(selector)?;
+        let target = format!("document.querySelector({selector_json})");
+        for _ in 0..2 {
+            let node = self.wait_for_selector(selector)?;
+            self.call("DOM.focus", json!({"nodeId": node}))?;
+            self.click_node(node)?;
+            self.select_all()?;
+            self.call("Input.insertText", json!({"text": text}))?;
+            if self.repair_fill(&target, text)? {
+                return Ok(());
+            }
+        }
+        ensure!(self.repair_fill(&target, text)?, "表单填写后回读不一致");
+        Ok(())
+    }
+
+    pub fn select_all(&mut self) -> Result<()> {
+        let modifiers = if cfg!(target_os = "macos") { 4 } else { 2 };
+        for event_type in ["rawKeyDown", "keyUp"] {
+            self.call(
+                "Input.dispatchKeyEvent",
+                json!({"type": event_type, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "nativeVirtualKeyCode": 0, "modifiers": modifiers}),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn press_enter(&mut self) -> Result<()> {
+        self.press_control_key("Enter", 13)
+    }
+
+    pub fn press_escape(&mut self) -> Result<()> {
+        self.press_control_key("Escape", 27)
+    }
+
+    pub fn press_backspace(&mut self) -> Result<()> {
+        self.press_control_key("Backspace", 8)
+    }
+
+    pub fn press_arrow_right(&mut self) -> Result<()> {
+        self.press_control_key("ArrowRight", 39)
+    }
+
+    pub fn press_tab(&mut self) -> Result<()> {
+        self.press_control_key("Tab", 9)
+    }
+
+    pub fn insert_text(&mut self, text: &str) -> Result<()> {
+        self.call("Input.insertText", json!({"text": text}))?;
+        Ok(())
+    }
+
+    fn press_control_key(&mut self, key: &str, virtual_key_code: u32) -> Result<()> {
+        for event_type in ["rawKeyDown", "keyUp"] {
+            self.call(
+                "Input.dispatchKeyEvent",
+                json!({"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual_key_code}),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn wait_for_text_timeout(&mut self, text: &str, timeout: Duration) -> Result<()> {
+        let text = serde_json::to_string(text)?;
+        let started = Instant::now();
+        loop {
+            if self
+                .eval(&format!("document.body.textContent.includes({text})"))?
+                .as_bool()
+                == Some(true)
+            {
+                return Ok(());
+            }
+            ensure!(started.elapsed() < timeout, "页面没有出现 {text}");
+            thread::sleep(WAIT_INTERVAL);
+        }
+    }
+
+    pub fn clear_events(&mut self) {
+        self.cdp.events.clear();
+        self.cdp.requests.clear();
+    }
+
+    pub fn observed_json(
+        &mut self,
+        methods: &[&str],
+        url_matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, Value)>> {
+        self.call(
+            "Runtime.evaluate",
+            json!({"expression": "1", "returnByValue": true}),
+        )?;
+        let events = std::mem::take(&mut self.cdp.events);
+        let mut bodies = Vec::new();
+        for event in events {
+            if event["sessionId"] != self.session {
+                continue;
+            }
+            let params = &event["params"];
+            let Some(request_id) = params["requestId"].as_str() else {
+                continue;
+            };
+            match event["method"].as_str() {
+                Some("Network.requestWillBeSent") => {
+                    self.cdp.requests.remove(request_id);
+                    // Keep only the requests the caller is observing. A
+                    // redirect replaces the previous request with the same ID.
+                    let request = &params["request"];
+                    if let Some(method) = request["method"].as_str()
+                        && methods.contains(&method)
+                        && request["url"].as_str().is_some_and(&url_matches)
+                        && self.cdp.requests.len() < 4096
+                    {
+                        self.cdp.requests.insert(
+                            request_id.to_owned(),
+                            NetworkRequest {
+                                method: method.to_owned(),
+                                response_url: None,
+                            },
+                        );
+                    }
+                }
+                Some("Network.responseReceived") => {
+                    let response = &params["response"];
+                    if let Some(request) = self.cdp.requests.get_mut(request_id)
+                        && (200..300).contains(&response["status"].as_u64().unwrap_or_default())
+                    {
+                        request.response_url = response["url"].as_str().map(str::to_owned);
+                    }
+                }
+                Some("Network.loadingFinished") => {
+                    if let Some(request) = self.cdp.requests.remove(request_id)
+                        && methods.contains(&request.method.as_str())
+                        && let Some(url) = request.response_url.filter(|url| url_matches(url))
+                        && let Ok(result) =
+                            self.call("Network.getResponseBody", json!({"requestId": request_id}))
+                        && let Some(body) = decode_json_body(&result)
+                    {
+                        bodies.push((url, body));
+                    }
+                }
+                Some("Network.loadingFailed") => {
+                    self.cdp.requests.remove(request_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(bodies)
+    }
+
+    fn node_from_expression(&mut self, expression: &str) -> Result<u64> {
+        self.node_and_marker_from_expression(expression)
+            .map(|(node, _)| node)
+    }
+
+    fn node_and_marker_from_expression(&mut self, expression: &str) -> Result<(u64, String)> {
+        let marker = format!("wordtts-node-{}", self.cdp.next_id);
+        self.cdp.next_id += 1;
+        let marker_json = serde_json::to_string(&marker)?;
+        let script = format!(
+            "(() => {{ const el = ({expression}); if (!el) return false; el.setAttribute('data-wordtts-node', {marker_json}); return true; }})()"
+        );
+        self.call(
+            "Runtime.evaluate",
+            json!({"expression": script, "returnByValue": true}),
+        )?;
+        let document = self.call("DOM.getDocument", json!({"depth": 0}))?;
+        let root = document["root"]["nodeId"]
+            .as_u64()
+            .context("页面缺少文档节点")?;
+        let selector = format!("[data-wordtts-node={marker}]");
+        let node = self.call(
+            "DOM.querySelector",
+            json!({"nodeId": root, "selector": selector}),
+        )?;
+        node["nodeId"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .map(|node| (node, marker))
+            .context("页面控件不存在或不可操作")
+    }
+
+    fn node_center(&mut self, node: u64) -> Result<(f64, f64)> {
+        let _ = self.call("DOM.scrollIntoViewIfNeeded", json!({"nodeId": node}));
+        let started = Instant::now();
+        let model = loop {
+            self.check_control()?;
+            match self.call("DOM.getBoxModel", json!({"nodeId": node})) {
+                Ok(model) => break model,
+                Err(error) => {
+                    ensure!(started.elapsed() < Duration::from_secs(3), "{error}");
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        };
+        let quad = model["model"]["content"]
+            .as_array()
+            .context("元素没有布局")?;
+        ensure!(quad.len() == 8, "元素布局无效");
+        let x = (quad[0].as_f64().context("布局坐标无效")?
+            + quad[4].as_f64().context("布局坐标无效")?)
+            / 2.0;
+        let y = (quad[1].as_f64().context("布局坐标无效")?
+            + quad[5].as_f64().context("布局坐标无效")?)
+            / 2.0;
+        Ok((x, y))
+    }
+
+    /// 只移动指针不点击；配图等悬浮才挂替换菜单的控件需要它。
+    pub fn hover_expression(&mut self, expression: &str) -> Result<()> {
+        let node = self.node_from_expression(expression)?;
+        let (x, y) = self.node_center(node)?;
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": x, "y": y}),
+        )?;
+        if let Some(feedback) = self.feedback.as_deref_mut() {
+            feedback.point_at(self.cdp, self.session, x, y);
+        }
+        Ok(())
+    }
+
+    fn click_node(&mut self, node: u64) -> Result<()> {
+        let (x, y) = self.node_center(node)?;
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": x, "y": y}),
+        )?;
+        if let Some(feedback) = self.feedback.as_deref_mut() {
+            feedback.point_at(self.cdp, self.session, x, y);
+        }
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
+        )?;
+        // Complete a press already sent to the browser before honoring a stop.
+        self.cdp.call(
+            Some(self.session),
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
+        )?;
+        Ok(())
+    }
+}
+
+fn decode_json_body(result: &Value) -> Option<Value> {
+    let body = result["body"].as_str()?;
+    if result["base64Encoded"].as_bool() == Some(true) {
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    } else {
+        serde_json::from_str(body).ok()
+    }
+}
+
+pub(crate) fn located_executable() -> Result<PathBuf> {
+    browser_executable()
+}
+
+fn launch_browser(mut command: Command, profile: &Path, headless: bool) -> Result<BrowserProcess> {
+    if !headless {
+        #[cfg(target_os = "macos")]
+        return macos_launcher::launch(&command);
+    }
+    let log = fs::File::create(profile.join("browser-stderr.log"))?;
+    command.stdout(log.try_clone()?).stderr(log);
+    BrowserProcess::spawn(command).context("无法启动外部浏览器")
+}
+
+fn browser_executable() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("WORDTTS_BROWSER_PATH").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if path.is_dir() {
+            return macos_app_executable(&path).context("浏览器应用包格式不支持");
+        }
+        ensure!(path.is_file(), "浏览器路径不存在：{}", path.display());
+        return Ok(path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let roots = if cfg!(target_os = "macos") {
+            vec![PathBuf::from(&home).join("Library/Caches/ms-playwright")]
+        } else if cfg!(target_os = "windows") {
+            vec![PathBuf::from(&home).join("AppData/Local/ms-playwright")]
+        } else {
+            vec![PathBuf::from(&home).join(".cache/ms-playwright")]
+        };
+        for root in roots {
+            if let Ok(entries) = fs::read_dir(root) {
+                let mut candidates = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        let executable = playwright_executable(&path)?;
+                        path.file_name()?.to_str()?.strip_prefix("chromium-")?;
+                        Some(executable)
+                    })
+                    .collect::<Vec<_>>();
+                candidates.sort();
+                if let Some(path) = candidates.pop() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    for path in standard_browsers() {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err(anyhow!(
+        "找不到 Chrome、Edge 或 Chromium；请设置 WORDTTS_BROWSER_PATH"
+    ))
+}
+
+fn playwright_executable(directory: &Path) -> Option<PathBuf> {
+    let candidates = if cfg!(target_os = "macos") {
+        vec![
+            directory.join("chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium"),
+            directory.join("chrome-mac-x64/Chromium.app/Contents/MacOS/Chromium"),
+            directory.join("chrome-mac/Chromium.app/Contents/MacOS/Chromium"),
+        ]
+    } else if cfg!(target_os = "windows") {
+        vec![directory.join("chrome-win/chrome.exe")]
+    } else {
+        vec![directory.join("chrome-linux/chrome")]
+    };
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn macos_app_executable(directory: &Path) -> Option<PathBuf> {
+    let name = directory.file_name()?.to_str()?;
+    let executable = if name == "Chromium.app" {
+        "Chromium"
+    } else if name == "Google Chrome.app" {
+        "Google Chrome"
+    } else if name == "Microsoft Edge.app" {
+        "Microsoft Edge"
+    } else {
+        return None;
+    };
+    Some(directory.join("Contents/MacOS").join(executable))
+}
+
+fn standard_browsers() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        [
+            "/Applications/Google Chrome.app",
+            "/Applications/Microsoft Edge.app",
+            "/Applications/Chromium.app",
+        ]
+        .into_iter()
+        .filter_map(|path| macos_app_executable(Path::new(path)))
+        .collect()
+    } else if cfg!(target_os = "windows") {
+        vec![
+            PathBuf::from(std::env::var_os("PROGRAMFILES").unwrap_or_default())
+                .join("Google/Chrome/Application/chrome.exe"),
+            PathBuf::from(std::env::var_os("PROGRAMFILES(X86)").unwrap_or_default())
+                .join("Google/Chrome/Application/chrome.exe"),
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                .join("Google/Chrome/Application/chrome.exe"),
+            PathBuf::from(std::env::var_os("PROGRAMFILES(X86)").unwrap_or_default())
+                .join("Microsoft/Edge/Application/msedge.exe"),
+            PathBuf::from(std::env::var_os("PROGRAMFILES").unwrap_or_default())
+                .join("Microsoft/Edge/Application/msedge.exe"),
+        ]
+    } else {
+        [
+            "/usr/bin/google-chrome",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/chromium",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn page_server() -> Result<(
+        String,
+        std::sync::mpsc::Sender<()>,
+        thread::JoinHandle<Result<()>>,
+    )> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || -> Result<()> {
+            while stopped.try_recv().is_err() {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(COMMAND_TIMEOUT))?;
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request);
+                let body = r#"<!doctype html><html><body>WordTTS reclaim</body></html>"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            Ok(())
+        });
+        Ok((format!("http://{address}/"), stop, server))
+    }
+
+    fn stop_page_server(
+        stop: std::sync::mpsc::Sender<()>,
+        server: thread::JoinHandle<Result<()>>,
+    ) -> Result<()> {
+        let _ = stop.send(());
+        server.join().map_err(|_| anyhow!("页面服务线程异常"))?
+    }
+
+    #[test]
+    fn failed_launcher_keeps_no_process_registration() {
+        let _guard = lifecycle::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let command = Command::new("wordtts-missing-browser-fixture");
+        let error = BrowserProcess::spawn(command)
+            .err()
+            .expect("缺失的可执行文件应启动失败");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn reclaim_stops_a_browser_started_by_this_process() -> Result<()> {
+        let _guard = lifecycle::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (url, stop, server) = page_server()?;
+        #[cfg(target_os = "macos")]
+        let modes = [true, false];
+        #[cfg(not(target_os = "macos"))]
+        let modes = [true];
+        for headless in modes {
+            let directory = tempfile::tempdir()?;
+            let mut browser = Browser::open_with_mode(directory.path(), &url, headless)?;
+            let mut process = browser.process.take().context("缺少浏览器进程")?;
+            ensure!(!process.wait_for_exit(Duration::ZERO)?, "浏览器应仍在运行");
+            let started = Instant::now();
+            reclaim(Duration::from_secs(3));
+            ensure!(started.elapsed() < Duration::from_secs(5), "回收超时");
+            ensure!(
+                process.wait_for_exit(Duration::ZERO)?,
+                "本服务启动的浏览器应被结束，headless={headless}"
+            );
+        }
+        stop_page_server(stop, server)
+    }
+
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn reclaim_keeps_a_browser_this_process_did_not_start() -> Result<()> {
+        let _guard = lifecycle::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (url, stop, server) = page_server()?;
+        let directory = tempfile::tempdir()?;
+        let profile = directory.path().join("external");
+        fs::create_dir_all(&profile)?;
+        let mut external = Command::new(browser_executable()?)
+            .arg("--headless=new")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--remote-debugging-port=0")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-background-networking")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--use-mock-keychain")
+            .arg("--window-size=1280,900")
+            .arg(&url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let port_file = profile.join("DevToolsActivePort");
+        let started = Instant::now();
+        while !port_file.is_file() {
+            ensure!(
+                started.elapsed() < Duration::from_secs(20),
+                "外部浏览器未就绪"
+            );
+            thread::sleep(WAIT_INTERVAL);
+        }
+        let mut attached = Browser::open(&profile, &url)?;
+        ensure!(attached.process.is_none(), "附着外部浏览器时不应登记子进程");
+        reclaim(Duration::from_secs(2));
+        ensure!(
+            external.try_wait()?.is_none(),
+            "不应结束不是本服务启动的浏览器"
+        );
+        attached.close()?;
+        ensure!(external.try_wait()?.is_none(), "结束控制只应释放附着会话");
+        let _ = external.kill();
+        let _ = external.wait();
+        stop_page_server(stop, server)
+    }
+
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn drives_visible_browser_through_cdp() -> Result<()> {
+        let _guard = lifecycle::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || -> Result<()> {
+            while stopped.try_recv().is_err() {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(COMMAND_TIMEOUT))?;
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request);
+                let body = r#"<!doctype html><html><head><title>WordTTS 录入验收</title></head><body>
+<input id="title"><input id="audio" type="file"><button id="save">保存</button>
+<script>
+document.querySelector('#save').addEventListener('click', event => {
+    window.lastClick = [event.clientX, event.clientY];
+    document.body.append(document.createTextNode(document.querySelector('#title').value));
+});
+</script></body></html>"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+            Ok(())
+        });
+        let directory = tempfile::tempdir()?;
+        let url = format!("http://{address}/");
+        let file = directory.path().join("upload-fixture.mp3");
+        fs::write(&file, [])?;
+        let mut browser = Browser::open(&directory.path().join("browser"), &url)?;
+        const FEEDBACK: &str = r#"['pointer', 'outline'].map(name => {
+    const node = document.querySelector('[data-wordtts-' + name + ']');
+    return node ? getComputedStyle(node).display : 'absent';
+})"#;
+        {
+            let mut page = browser.page();
+            for _ in 0..5 {
+                page.navigate(&url)?;
+                if let Err(error) = page.wait_for_selector("#title") {
+                    anyhow::bail!(
+                        "{error}; 页面内容：{}",
+                        page.eval(
+                            "document.body?.innerText || document.documentElement?.outerHTML || ''"
+                        )?
+                    );
+                }
+            }
+            assert_eq!(page.eval(FEEDBACK)?, json!(["absent", "absent"]));
+            page.set_control_feedback(true);
+            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "block"]));
+            page.fill("#title", "WordTTS CDP")?;
+            page.set_files_expression(
+                "document.getElementById('audio')",
+                std::slice::from_ref(&file),
+            )?;
+            assert_eq!(
+                page.eval("document.getElementById('audio').files[0].name")?,
+                "upload-fixture.mp3"
+            );
+            page.click_expression("document.getElementById('save')")?;
+            if let Err(error) = page.wait_for_text_timeout("WordTTS CDP", COMMAND_TIMEOUT) {
+                anyhow::bail!(
+                    "{error}; value={:?}; body={}",
+                    page.eval("document.getElementById('title')?.value")?,
+                    page.eval("document.body.innerText")?
+                );
+            }
+            assert_eq!(page.eval(FEEDBACK)?, json!(["block", "block"]));
+            assert_eq!(
+                page.eval(
+                    r#"(() => {
+    const pointer = document.querySelector('[data-wordtts-pointer]');
+    const rect = pointer.getBoundingClientRect();
+    const hotspot = [rect.x + 6, rect.y + 6];
+    return hotspot.every((value, index) => Math.abs(value - lastClick[index]) < 1);
+})()"#
+                )?,
+                true
+            );
+            page.set_control_feedback(false);
+            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "none"]));
+            page.fill("#title", "WordTTS login handoff")?;
+            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "none"]));
+        }
+        browser.close()?;
+        stop.send(()).context("无法停止测试页面服务")?;
+        server.join().map_err(|_| anyhow!("测试页面线程异常"))??;
+        Ok(())
+    }
+}

@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WordTTS local sign-in test</title>
+<button id="login">登录</button>
+<div class="ssml-editor" contenteditable="true" style="width: 300px; height: 50px;"></div>
+<form hidden>
+    <input id="phone" type="tel">
+    <input id="validCode" type="text">
+    <button class="h5_sms_code_btn" type="button">发送验证码</button>
+    <button type="submit">登录/注册</button>
+</form>
+<script>
+const open = document.querySelector('#login');
+const form = document.querySelector('form');
+const phone = form.querySelector('#phone');
+const code = form.querySelector('#validCode');
+window.getSessid = () => localStorage.getItem('fixture-signed-in') || '';
+const signedIn = localStorage.getItem('fixture-signed-in') === 'true';
+if (signedIn) open.hidden = true;
+open.addEventListener('click', () => { form.hidden = false; });
+form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (code.value !== '123456') return;
+    localStorage.setItem('fixture-signed-in', 'true');
+    document.cookie = 'uid=7; Path=/; Max-Age=3600; SameSite=Lax';
+    form.hidden = true;
+    open.hidden = true;
+});
+// 测试用：模拟用户在浏览器里自行完成登录。
+const auto = Number(new URLSearchParams(location.search).get('auto-login') || '');
+if (!signedIn && auto > 0) {
+    setTimeout(() => {
+        open.click();
+        phone.value = '13800138000';
+        code.value = '123456';
+        form.requestSubmit();
+    }, auto);
+}
+</script>

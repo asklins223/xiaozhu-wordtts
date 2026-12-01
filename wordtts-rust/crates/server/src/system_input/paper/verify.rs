@@ -1,0 +1,189 @@
+use std::collections::HashSet;
+
+use anyhow::{Context, Result, ensure};
+
+use super::{
+    Job, ReviewEntry, ReviewGroup, answer_selected_expression, card_expression, card_prompt,
+    choice_answer, keyword_weight_input, labeled_editor, labeled_editor_in_scope,
+    labeled_input_in_scope, option_editor_expression, response, row_inputs_expression,
+    visit_sections,
+};
+use crate::browser::Page;
+
+pub(in crate::system_input) fn verify_saved_groups(
+    page: &mut Page<'_>,
+    job: &Job,
+    group: &ReviewGroup,
+) -> Result<()> {
+    visit_sections(
+        page,
+        group,
+        &mut |page, entries, kind, info_acquisition| {
+            let mut materials = HashSet::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let number = entry.number.unwrap_or(index as u16 + 1).to_string();
+                verify_card(
+                    page,
+                    entry,
+                    index,
+                    kind,
+                    info_acquisition,
+                    &number,
+                    &card_prompt(entry, info_acquisition),
+                )
+                .with_context(|| format!("第 {number} 题"))?;
+                for material in &entry.materials {
+                    if info_acquisition && material.is_prompt_audio() {
+                        continue;
+                    }
+                    let occurrence = materials.len();
+                    if materials.insert(material.segment_id) {
+                        let segment = job
+                            .manuscript
+                            .segments
+                            .iter()
+                            .find(|segment| segment.id == material.segment_id)
+                            .context("录音材料缺少正文")?;
+                        expect_text(
+                            page,
+                            &labeled_editor("听力原文", occurrence),
+                            &segment.text,
+                            "听力原文",
+                        )
+                        .with_context(|| format!("第 {number} 题"))?;
+                    }
+                }
+            }
+            Ok(())
+        },
+        &mut |page, group| response::verify(page, job, group),
+    )
+}
+
+pub(super) fn verify_card(
+    page: &mut Page<'_>,
+    entry: &ReviewEntry,
+    index: usize,
+    kind: &str,
+    info_acquisition: bool,
+    number: &str,
+    prompt: &str,
+) -> Result<()> {
+    let card = card_expression(kind, index);
+    expect_text(
+        page,
+        &labeled_editor_in_scope(&card, "题干"),
+        prompt,
+        "题干",
+    )?;
+    if kind == "选择题" {
+        for (index, option) in entry.options.iter().enumerate() {
+            expect_text(
+                page,
+                &option_editor_expression(&card, index, entry.options.len()),
+                &option.text,
+                "选项",
+            )?;
+        }
+        let answer = choice_answer(entry, number)?;
+        ensure!(
+            page.eval(&answer_selected_expression(&card, answer))?
+                .as_bool()
+                == Some(true),
+            "保存后的正确选项应为 {answer}"
+        );
+    } else {
+        for (label, expected) in [
+            ("答案", &entry.answers),
+            ("关键词", &entry.keywords),
+            ("错误回答", &entry.wrong_answers),
+        ] {
+            let expression = row_inputs_expression(&card, label);
+            let actual: Vec<String> = serde_json::from_value(
+                page.eval(&format!("({expression}).map(input => input.value)"))?,
+            )?;
+            ensure!(
+                same_rows(&actual, expected),
+                "保存后的「{label}」与文稿不一致"
+            );
+        }
+        if let Some(weight) = entry.keyword_weight {
+            expect_number(page, &keyword_weight_input(&card), weight, "关键词得分权重")?;
+        }
+    }
+    if let Some(score) = entry.score {
+        expect_number(
+            page,
+            &labeled_input_in_scope(&card, &["分数"]),
+            score,
+            "分数",
+        )?;
+    }
+    if !info_acquisition && let Some(seconds) = entry.answer_seconds {
+        let input =
+            labeled_input_in_scope(&card, &["答题时长(秒)", "答题时长（秒）", "回答时间(秒)"]);
+        expect_number(page, &input, f32::from(seconds), "答题时长")?;
+    }
+    Ok(())
+}
+
+pub(super) fn expect_text(
+    page: &mut Page<'_>,
+    element: &str,
+    expected: &str,
+    label: &str,
+) -> Result<()> {
+    let actual = page.eval(&format!("({element})?.innerText ?? null"))?;
+    ensure!(
+        actual
+            .as_str()
+            .is_some_and(|text| text.split_whitespace().eq(expected.split_whitespace())),
+        "保存后的「{label}」与文稿不一致"
+    );
+    Ok(())
+}
+
+pub(super) fn expect_number(
+    page: &mut Page<'_>,
+    input: &str,
+    expected: f32,
+    label: &str,
+) -> Result<()> {
+    let actual = page.eval(&format!("({input})?.value ?? null"))?;
+    ensure!(
+        actual
+            .as_str()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            == Some(expected),
+        "保存后的「{label}」应为 {expected}"
+    );
+    Ok(())
+}
+
+fn same_rows(actual: &[String], expected: &[String]) -> bool {
+    actual
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .eq(expected.iter().map(|text| text.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_checks_each_saved_row_in_order() {
+        let expected = ["water".into(), "farm".into()];
+        assert!(same_rows(
+            &["water ".into(), "farm".into(), "".into()],
+            &expected
+        ));
+        assert!(!same_rows(&["farm".into(), "water".into()], &expected));
+        assert!(!same_rows(&["water".into()], &expected));
+        assert!(!same_rows(
+            &["water".into(), "farm".into(), "park".into()],
+            &expected
+        ));
+    }
+}

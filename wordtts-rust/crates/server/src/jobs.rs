@@ -1,0 +1,684 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Write};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use uuid::Uuid;
+use wordtts_protocol::{
+    ClipVoice, GenerateRequest, Job, Stage, Voice, VoiceSettings, VoiceSettingsRequest, VoiceSlot,
+};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+use crate::speech::composite;
+use crate::store::{Store, private_file};
+use crate::{error::ServiceError, speech};
+
+static LIVE_PROGRESS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(Uuid, u64), (f64, String)>>,
+> = std::sync::OnceLock::new();
+
+fn live_map() -> &'static std::sync::Mutex<std::collections::HashMap<(Uuid, u64), (f64, String)>> {
+    LIVE_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn set_live_progress(id: Uuid, generation: u64, processed: f64, phase: String) {
+    if let Ok(mut map) = live_map().lock() {
+        map.insert((id, generation), (processed, phase));
+    }
+}
+
+pub(crate) fn live_progress(id: Uuid, generation: u64) -> Option<(f64, String)> {
+    live_map().lock().ok()?.get(&(id, generation)).cloned()
+}
+
+pub(crate) fn clear_live_progress(id: Uuid) {
+    if let Ok(mut map) = live_map().lock() {
+        map.retain(|(job, _), _| *job != id);
+    }
+}
+
+pub fn prepare(
+    store: &Store,
+    id: Uuid,
+    request: GenerateRequest,
+    voices: &[Voice],
+) -> Result<Job, ServiceError> {
+    let mut job = store.read(id)?;
+    if job.version != request.expected_version {
+        return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
+    }
+    if !matches!(job.stage, Stage::Draft | Stage::Failed | Stage::Ready) {
+        return Err(ServiceError::conflict("当前任务无法重新生成"));
+    }
+    validate_voice_settings(&request.settings)?;
+    if request.segments.len() != job.manuscript.segments.len()
+        || request
+            .segments
+            .iter()
+            .zip(&job.manuscript.segments)
+            .any(|(edit, segment)| edit.id != segment.id)
+    {
+        return Err(ServiceError::invalid("段落选择与当前文稿不一致"));
+    }
+    if !request.segments.iter().any(|edit| edit.included) {
+        return Err(ServiceError::invalid("请至少选一段文字"));
+    }
+    let mut settings = request.settings;
+    crate::source::speakers::populate(&mut job.manuscript);
+    keep_document_roles(&job, &mut settings);
+    let mut required_slots = HashSet::new();
+    let mut snapshot = Vec::<Voice>::new();
+    for (edit, segment) in request.segments.iter().zip(&job.manuscript.segments) {
+        if !edit.included {
+            continue;
+        }
+        for utterance in segment.utterances() {
+            let explicit = utterance.speaker.and_then(|speaker| {
+                settings
+                    .role_voices
+                    .get(&wordtts_protocol::speaker_key(speaker))
+            });
+            if let Some(id) = explicit {
+                let voice = voices
+                    .iter()
+                    .find(|voice| {
+                        &voice.id == id && voice.supports_language(utterance.slot.language())
+                    })
+                    .ok_or_else(|| {
+                        ServiceError::invalid(format!("请选择「{}」可用的音色", utterance.label()))
+                    })?;
+                if !snapshot.iter().any(|current| current.id == voice.id) {
+                    snapshot.push(voice.clone());
+                }
+            } else {
+                required_slots.insert(settings.fallback_slot(utterance.slot));
+            }
+        }
+    }
+    for slot in VoiceSlot::ALL
+        .into_iter()
+        .filter(|slot| required_slots.contains(slot))
+    {
+        let selected = match settings.voice(slot) {
+            Some(id) => voices
+                .iter()
+                .find(|voice| slot.supports(voice) && voice.id == id),
+            None => slot.default_voice(voices),
+        }
+        .ok_or_else(|| ServiceError::invalid(format!("请选择可用的{}音色", slot.label())))?;
+        if !snapshot.iter().any(|current| current.id == selected.id) {
+            snapshot.push(selected.clone());
+        }
+        settings.set_voice(slot, Some(selected.id.clone()));
+    }
+    let same_selection = request
+        .segments
+        .iter()
+        .zip(&job.manuscript.segments)
+        .all(|(edit, segment)| edit.included == segment.included);
+    let keep_verified = job.stage == Stage::Failed
+        && same_selection
+        && job.settings == settings
+        && !job.voice_snapshot.is_empty()
+        && job.audio.iter().all(|clip| clip_valid(store, &job, clip));
+    for (edit, segment) in request.segments.iter().zip(&mut job.manuscript.segments) {
+        segment.included = edit.included;
+    }
+    job.settings = settings;
+    job.voice_snapshot = snapshot;
+    if !keep_verified {
+        job.generation += 1;
+        job.audio.clear();
+    }
+    job.stage = Stage::Generating;
+    job.generation_paused = false;
+    job.error = None;
+    let job = store.modify(id, Some(request.expected_version), |latest| {
+        *latest = job;
+        Ok(())
+    })?;
+    clear_live_progress(id);
+    Ok(job)
+}
+
+fn validate_voice_settings(settings: &VoiceSettings) -> Result<(), ServiceError> {
+    if !settings.uses_xunfei_only() {
+        return Err(ServiceError::invalid("请选择讯飞音色"));
+    }
+    if !(60..=150).contains(&settings.speed_percent)
+        || !settings
+            .slot_params
+            .values()
+            .chain(settings.role_params.values())
+            .all(|params| params.is_valid())
+    {
+        return Err(ServiceError::invalid("语速、语调和音量应在 0–100 之间"));
+    }
+    Ok(())
+}
+
+fn keep_document_roles(job: &Job, settings: &mut VoiceSettings) {
+    let roles = job
+        .manuscript
+        .segments
+        .iter()
+        .flat_map(|segment| segment.utterances())
+        .filter_map(|utterance| utterance.speaker.map(wordtts_protocol::speaker_key))
+        .collect::<HashSet<_>>();
+    settings.role_voices.retain(|key, _| roles.contains(key));
+    settings.role_params.retain(|key, _| roles.contains(key));
+}
+
+pub fn save_voice_settings(
+    store: &Store,
+    id: Uuid,
+    request: VoiceSettingsRequest,
+) -> Result<Job, ServiceError> {
+    validate_voice_settings(&request.settings)?;
+    store.modify(id, Some(request.expected_version), |job| {
+        if !matches!(job.stage, Stage::Draft | Stage::Failed) {
+            return Err(ServiceError::conflict("当前音频的朗读设置已冻结"));
+        }
+        let mut settings = request.settings;
+        crate::source::speakers::populate(&mut job.manuscript);
+        keep_document_roles(job, &mut settings);
+        if job.settings != settings {
+            job.settings = settings;
+            job.audio.clear();
+            job.voice_snapshot.clear();
+        }
+        Ok(())
+    })
+}
+
+pub fn pause(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError> {
+    store.control_generation(id, version, |job| {
+        job.generation_paused = true;
+    })
+}
+
+pub fn resume(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError> {
+    store.control_generation(id, version, |job| {
+        job.generation_paused = false;
+    })
+}
+
+pub fn stop(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError> {
+    let job = store.control_generation(id, version, |job| {
+        job.stage = Stage::Failed;
+        job.generation_paused = false;
+        job.error = Some("已停止生成，可以继续生成".into());
+    })?;
+    clear_live_progress(id);
+    speech::login::cancel_job(id);
+    Ok(job)
+}
+
+pub fn generate(store: &Store, job: &Job) {
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate_clips(store, job)))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("生成任务意外中断，可以继续生成")));
+    if let Err(error) = result {
+        if store.status(job.id).is_ok_and(|(progress, generation)| {
+            progress.stage == Stage::Generating && generation == job.generation
+        }) {
+            eprintln!("任务 {} 生成失败：{error:#}", job.id);
+            match store.control_generation(job.id, job.version, |latest| {
+                latest.stage = Stage::Failed;
+                latest.generation_paused = false;
+                latest.error = Some(error.to_string());
+            }) {
+                Ok(latest) => crate::collection::capture(store, &latest),
+                Err(error) => eprintln!("无法保存生成状态：{error}"),
+            }
+        }
+        clear_live_progress(job.id);
+    }
+}
+
+fn generate_clips(store: &Store, job: &Job) -> Result<()> {
+    let directory = store.generation_dir(job);
+    fs::create_dir_all(&directory)?;
+    let overall_total = job
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+        .count();
+    let completed = job
+        .audio
+        .iter()
+        .filter(|clip| clip_valid(store, job, clip))
+        .map(|clip| clip.segment_id)
+        .collect::<HashSet<_>>();
+    let already = completed.len();
+    let included = job
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included && !completed.contains(&segment.id))
+        .collect::<Vec<_>>();
+    let mut items = Vec::new();
+    for segment in &included {
+        let mut rows = Vec::new();
+        for utterance in segment.utterances() {
+            let voice = job
+                .settings
+                .voice_for(utterance)
+                .and_then(|id| job.voice_snapshot.iter().find(|voice| voice.id == id))
+                .ok_or_else(|| anyhow::anyhow!("段落缺少可用音色：{}", utterance.label()))?;
+            rows.push(composite::plan::Row {
+                text: utterance.text.to_owned(),
+                label: utterance.label().to_owned(),
+                voice_id: voice.id.clone(),
+                voice_name: voice.name.clone(),
+                params: job.settings.params_for(utterance),
+            });
+        }
+        items.push(composite::plan::Item::new(segment.id, rows)?);
+    }
+    if !items.is_empty() {
+        let works = composite::plan::plan(items)?;
+        let total = works.iter().map(|work| work.items.len()).sum::<usize>();
+        let merged_dir = directory.join("composite");
+        let gate = || wait_for_generation(store, job);
+        let results = composite::submit::synthesize(
+            store,
+            job.id,
+            job.generation,
+            &works,
+            &merged_dir,
+            &gate,
+            &mut |fraction, label| {
+                set_live_progress(
+                    job.id,
+                    job.generation,
+                    already as f64 + fraction * total as f64 * 0.8,
+                    label,
+                );
+            },
+        )?;
+        let mut failures = Vec::new();
+        let mut encoded = already;
+        for (work, result) in works.iter().zip(results) {
+            let Some(merged) = result.audio else {
+                failures.push(format!(
+                    "合并作品 {} 生成失败：{}",
+                    work.id,
+                    result.error.unwrap_or_else(|| "未知错误".into())
+                ));
+                continue;
+            };
+            if !gate()? {
+                return Ok(());
+            }
+            let cut_result = cut_work(store, job, work, &merged, &directory);
+            match cut_result {
+                Ok(true) => {
+                    encoded += work.items.len();
+                    set_live_progress(
+                        job.id,
+                        job.generation,
+                        already as f64 + total as f64 * 0.8 + (encoded - already) as f64 * 0.2,
+                        format!("已整理 {encoded}/{overall_total} 段"),
+                    );
+                    let pending_key =
+                        composite::submit::submission_key(job.id, job.generation, work);
+                    composite::submit::clear_pending(&store.root, &[pending_key])?;
+                    let _ = fs::remove_file(&merged);
+                    let _ = fs::remove_file(merged.with_extension("wav"));
+                }
+                Ok(false) => return Ok(()),
+                Err(error) => {
+                    failures.push(format!(
+                        "合并作品 {} 切割失败：{error:#}（合并音频已保留：{}）",
+                        work.id,
+                        merged.display()
+                    ));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            anyhow::bail!("{}", failures.join("；"));
+        }
+    }
+    if !wait_for_generation(store, job)? {
+        return Ok(());
+    }
+    store.modify(job.id, None, |latest| {
+        check_generation(latest, job.generation)?;
+        latest.stage = Stage::Ready;
+        latest.generation_paused = false;
+        Ok(())
+    })?;
+    if job.generation > 1 {
+        let previous = store
+            .job_dir(job.id)
+            .join(format!("audio-{}", job.generation - 1));
+        let _ = fs::remove_dir_all(previous);
+    }
+    clear_live_progress(job.id);
+    if let Ok(latest) = store.read(job.id) {
+        crate::collection::capture(store, &latest);
+    }
+    Ok(())
+}
+
+fn cut_work(
+    store: &Store,
+    job: &Job,
+    work: &composite::plan::Work,
+    merged: &std::path::Path,
+    directory: &std::path::Path,
+) -> Result<bool> {
+    let mut wav_path = merged.to_path_buf();
+    if merged.extension().and_then(|value| value.to_str()) != Some("wav") {
+        wav_path = merged.with_extension("wav");
+        speech::decode_to_wav(merged, &wav_path)?;
+    }
+    let (samples, rate) = speech::read_mono_wav(&wav_path)?;
+    let lengths = work
+        .items
+        .iter()
+        .map(|item| item.char_count)
+        .collect::<Vec<_>>();
+    let (pieces, diagnostics) =
+        composite::cut::cut(&samples, rate, work.items.len(), Some(&lengths))?;
+    for (item, (start, end)) in work.items.iter().zip(pieces) {
+        if !wait_for_generation(store, job)? {
+            return Ok(false);
+        }
+        let piece_path = directory.join(format!(".{}.cut.wav", item.segment_id));
+        speech::write_mono_wav(&piece_path, rate, &samples[start..end])?;
+        let intentional_silence = item.rows.iter().all(|row| row.params.volume == 0);
+        let result = (|| -> Result<()> {
+            let mut audio =
+                speech::verify_generated_audio(&piece_path, item.segment_id, intentional_silence)?;
+            let mp3_staged = directory.join(format!(".{}.mp3.part", item.segment_id));
+            speech::encode_mp3(&piece_path, &mp3_staged)?;
+            let mp3_path = store.mp3_path(job, item.segment_id);
+            if mp3_path.exists() {
+                fs::remove_file(&mp3_path)?;
+            }
+            fs::rename(&mp3_staged, &mp3_path)?;
+            audio.format = wordtts_protocol::AudioFormat::Mp3;
+            audio.bytes = mp3_path.metadata()?.len();
+            audio.sha256 = Some(speech::sha256_file(&mp3_path)?);
+            for row in &item.rows {
+                let attribution = ClipVoice {
+                    label: row.label.clone(),
+                    voice_id: row.voice_id.clone(),
+                    params: Some(row.params),
+                };
+                if !audio.voices.contains(&attribution) {
+                    audio.voices.push(attribution);
+                }
+            }
+            store.modify(job.id, None, |latest| {
+                check_generation(latest, job.generation)?;
+                if !latest
+                    .audio
+                    .iter()
+                    .any(|clip| clip.segment_id == item.segment_id)
+                {
+                    latest.audio.push(audio);
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&piece_path);
+        if result.is_err() {
+            let _ = fs::remove_file(directory.join(format!(".{}.mp3.part", item.segment_id)));
+            result?;
+        }
+    }
+    let summary = diagnostics.summary();
+    if !summary.is_empty() {
+        eprintln!("切割诊断：{summary}");
+    }
+    Ok(true)
+}
+
+fn wait_for_generation(store: &Store, job: &Job) -> Result<bool> {
+    loop {
+        let latest = store.read(job.id).context("无法读取当前生成任务")?;
+        if latest.stage != Stage::Generating || latest.generation != job.generation {
+            return Ok(false);
+        }
+        if !latest.generation_paused {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn clip_valid(store: &Store, job: &Job, clip: &wordtts_protocol::AudioClip) -> bool {
+    let Some(expected) = clip.sha256.as_deref() else {
+        return false;
+    };
+    store
+        .clip_path(job, clip.segment_id)
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == clip.bytes)
+        && speech::sha256_file(&store.clip_path(job, clip.segment_id))
+            .is_ok_and(|actual| actual == expected)
+}
+
+fn check_generation(job: &Job, generation: u64) -> Result<(), ServiceError> {
+    if job.stage != Stage::Generating || job.generation != generation {
+        return Err(ServiceError::conflict("生成已切换到其他版本"));
+    }
+    Ok(())
+}
+
+pub fn accept(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError> {
+    // sha256 只读快照，避免在 store.modify 的全局写锁内计算大文件摘要。
+    let snapshot = store.read(id)?;
+    if snapshot.version != version {
+        return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
+    }
+    if snapshot.stage != Stage::Ready {
+        return Err(ServiceError::conflict("音频生成完毕后才能确认"));
+    }
+    let mut verified = Vec::new();
+    for segment in snapshot
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+    {
+        let Some(clip) = snapshot
+            .audio
+            .iter()
+            .find(|clip| clip.segment_id == segment.id)
+        else {
+            return Err(ServiceError::conflict("部分音频已丢失，请重新生成"));
+        };
+        let path = store.clip_path(&snapshot, segment.id);
+        if !path
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == clip.bytes)
+        {
+            return Err(ServiceError::conflict("部分音频已丢失，请重新生成"));
+        }
+        let hash = speech::sha256_file(&path).map_err(ServiceError::internal)?;
+        if clip
+            .sha256
+            .as_deref()
+            .is_some_and(|expected| expected != hash)
+        {
+            return Err(ServiceError::conflict("部分音频已改变，请重新生成"));
+        }
+        verified.push((segment.id, hash, clip.bytes));
+    }
+    store.modify(id, Some(version), |job| {
+        if job.stage != Stage::Ready {
+            return Err(ServiceError::conflict("音频生成完毕后才能确认"));
+        }
+        for (segment_id, hash, bytes) in &verified {
+            let Some(index) = job
+                .audio
+                .iter()
+                .position(|clip| clip.segment_id == *segment_id)
+            else {
+                return Err(ServiceError::conflict("部分音频已丢失，请重新生成"));
+            };
+            let path = store.clip_path(job, *segment_id);
+            if !path
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *bytes)
+            {
+                return Err(ServiceError::conflict("部分音频已改变，请重新生成"));
+            }
+            job.audio[index].sha256 = Some(hash.clone());
+        }
+        job.stage = Stage::Accepted;
+        Ok(())
+    })
+}
+
+pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
+    ensure!(
+        matches!(job.stage, Stage::Ready | Stage::Accepted),
+        "音频通过核验后可以导出"
+    );
+    let directory = store.generation_dir(job);
+    let destination = directory.join("交付音频.zip");
+    for segment in job
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+    {
+        let clip = job
+            .audio
+            .iter()
+            .find(|clip| clip.segment_id == segment.id)
+            .ok_or_else(|| anyhow::anyhow!("导出缺少已验收片段"))?;
+        ensure!(
+            clip_valid(store, job, clip),
+            "导出音频缺失或已改变，请重新验收"
+        );
+    }
+    if destination.is_file() {
+        return Ok(destination);
+    }
+    let staged = directory.join(format!(".{}.zip.part", Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut zip = ZipWriter::new(BufWriter::new(private_file(&staged)?));
+        let raw = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut lines = String::new();
+        let mut checksums = String::new();
+        let mut excluded = String::new();
+        let mut excluded_count = 0usize;
+        let mut names = HashSet::new();
+        for segment in job
+            .manuscript
+            .segments
+            .iter()
+            .filter(|segment| segment.included)
+        {
+            let stem: String = segment
+                .filename_stem
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .map(|ch| {
+                    if ch.is_control()
+                        || matches!(ch, '/' | '\\' | ':' | '"' | '*' | '?' | '<' | '>' | '|')
+                    {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
+                .take(90)
+                .collect();
+            let stem = stem.trim_matches([' ', '.']);
+            let stem = if stem.is_empty() {
+                format!("{:04}", segment.id)
+            } else {
+                stem.to_owned()
+            };
+            let mut name = stem.clone();
+            let mut suffix = 1;
+            while !names.insert(name.to_lowercase()) {
+                suffix += 1;
+                name = format!("{stem}-{suffix}");
+            }
+            let export_name = format!("音频/{name}.mp3");
+            zip.start_file(&export_name, raw)?;
+            let mut source = BufReader::new(File::open(store.clip_path(job, segment.id))?);
+            let clip = job
+                .audio
+                .iter()
+                .find(|clip| clip.segment_id == segment.id)
+                .ok_or_else(|| anyhow::anyhow!("导出缺少已验收片段"))?;
+            ensure!(
+                std::io::copy(&mut source, &mut zip)? == clip.bytes,
+                "导出音频不完整"
+            );
+            let actual = speech::sha256_file(&store.clip_path(job, segment.id))?;
+            ensure!(
+                clip.sha256.as_deref() == Some(actual.as_str()),
+                "导出音频校验失败"
+            );
+            if let Some(sha256) = &clip.sha256 {
+                checksums.push_str(&format!("{sha256}  {export_name}\n"));
+            }
+            lines.push_str(&format!(
+                "{export_name} · {}\n{}\n\n",
+                segment.location, segment.text
+            ));
+        }
+        for segment in job
+            .manuscript
+            .segments
+            .iter()
+            .filter(|segment| !segment.included)
+        {
+            excluded_count += 1;
+            excluded.push_str(&format!(
+                "{} · {}\n原因：未选入本次朗读\n\n",
+                segment.location, segment.text
+            ));
+        }
+        zip.start_file("朗读清单.txt", raw)?;
+        zip.write_all(lines.as_bytes())?;
+        if excluded_count > 0 {
+            zip.start_file("未交付清单.txt", raw)?;
+            zip.write_all(format!("未交付 {excluded_count} 段\n\n{excluded}").as_bytes())?;
+        }
+        zip.start_file("SHA256SUMS.txt", raw)?;
+        zip.write_all(checksums.as_bytes())?;
+        let mut target = zip.finish()?;
+        target.flush()?;
+        target.get_ref().sync_all()?;
+        fs::rename(&staged, &destination)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(staged);
+        return Err(error);
+    }
+    Ok(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_progress_is_isolated_by_generation() {
+        let id = Uuid::new_v4();
+        set_live_progress(id, 1, 0.25, "第一代".into());
+        set_live_progress(id, 2, 0.75, "第二代".into());
+        assert_eq!(live_progress(id, 1), Some((0.25, "第一代".into())));
+        assert_eq!(live_progress(id, 2), Some((0.75, "第二代".into())));
+        clear_live_progress(id);
+        assert_eq!(live_progress(id, 1), None);
+        assert_eq!(live_progress(id, 2), None);
+    }
+}
