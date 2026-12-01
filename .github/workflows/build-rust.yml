@@ -46,6 +46,8 @@ jobs:
       # sherpa-onnx 的 Windows 预编译静态库固定使用 /MT，Rust 侧必须同样静态链接 CRT。
       RUSTFLAGS: ${{ matrix.rustflags }}
       CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     defaults:
       run:
         working-directory: wordtts-rust
@@ -83,7 +85,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev pkg-config xvfb
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config xvfb
 
       - name: Check formatting
         run: cargo fmt --all --check
