@@ -1,0 +1,329 @@
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Window};
+use wordtts_protocol::{Job, Voice};
+
+use crate::{Client, Desktop};
+
+mod check;
+mod view;
+
+use check::StartupCheck;
+pub(super) use check::UpdateNotice;
+
+pub(super) enum UpdateState {
+    Checking,
+    Checked,
+    Failed(String),
+}
+
+const LOGO_TRAVEL: Duration = Duration::from_millis(280);
+const PAGE_REVEAL: Duration = Duration::from_millis(150);
+
+pub(crate) struct Startup(LaunchState);
+
+enum LaunchState {
+    Loading(BootProgress),
+    Landing {
+        progress: BootProgress,
+        outcome: Outcome,
+        started: Option<Instant>,
+    },
+    Issue {
+        issue: LaunchIssue,
+        opened: Instant,
+    },
+    Ready,
+}
+
+enum Outcome {
+    Workspace(Box<Session>),
+    Issue(LaunchIssue),
+}
+
+struct Session {
+    client: Client,
+    catalog: Vec<Voice>,
+    recent: Option<Job>,
+}
+
+enum LaunchIssue {
+    Resources,
+    Key,
+    RequiredUpdate(UpdateNotice),
+    Backend(String),
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Resources,
+    Key,
+    Release,
+    Backend,
+    Voices,
+    Ready,
+}
+
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Resources => "载入界面资源",
+            Self::Key => "检查启动信息",
+            Self::Release => "检查版本",
+            Self::Backend => "连接后端",
+            Self::Voices => "载入讯飞音色",
+            Self::Ready => "准备就绪",
+        }
+    }
+
+    fn fraction(self) -> f32 {
+        match self {
+            Self::Resources => 0.,
+            Self::Key => 0.1,
+            Self::Release => 0.25,
+            Self::Backend => 0.6,
+            Self::Voices => 0.8,
+            Self::Ready => 1.,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BootProgress {
+    phase: Phase,
+    from: f32,
+    changed: Instant,
+}
+
+impl BootProgress {
+    fn initial() -> Self {
+        Self {
+            phase: Phase::Resources,
+            from: 0.,
+            changed: Instant::now(),
+        }
+    }
+
+    fn value(self, now: Instant, reduced_motion: bool) -> f32 {
+        let target = self.phase.fraction();
+        if reduced_motion {
+            return target;
+        }
+        let time = elapsed(now, self.changed, PAGE_REVEAL);
+        lerp(self.from, target, crate::components::motion::ease_out(time))
+    }
+
+    fn set(&mut self, phase: Phase) {
+        let now = Instant::now();
+        *self = Self {
+            phase,
+            from: self.value(now, false),
+            changed: now,
+        };
+    }
+}
+
+impl Default for Startup {
+    fn default() -> Self {
+        Self(LaunchState::Loading(BootProgress::initial()))
+    }
+}
+
+impl Desktop {
+    pub(crate) fn start_launch(&mut self, cx: &mut Context<Self>) {
+        self.startup = Startup::default();
+        self.available_update = None;
+        self.update_state = UpdateState::Checking;
+        self.brand = self.brand.take().or_else(crate::components::brand);
+        if self.brand.is_none() {
+            self.finish_launch(Outcome::Issue(LaunchIssue::Resources));
+            cx.notify();
+            return;
+        }
+
+        self.launch_phase(Phase::Key);
+        Self::request(
+            cx,
+            || {
+                let check = StartupCheck::new();
+                check.verify_key()?;
+                Ok(check)
+            },
+            |this, result, cx| match result {
+                Ok(check) => this.check_launch_release(check, cx),
+                Err(error) => {
+                    eprintln!("启动信息校验失败：{error:#}");
+                    this.finish_launch(Outcome::Issue(LaunchIssue::Key));
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn check_launch_release(&mut self, check: StartupCheck, cx: &mut Context<Self>) {
+        self.launch_phase(Phase::Release);
+        Self::request(
+            cx,
+            move || check.check_update(),
+            |this, result, cx| match result {
+                Ok(Some(update)) if update.required => {
+                    this.update_state = UpdateState::Checked;
+                    this.finish_launch(Outcome::Issue(LaunchIssue::RequiredUpdate(update)));
+                }
+                Ok(update) => {
+                    this.update_state = UpdateState::Checked;
+                    this.available_update = update;
+                    this.connect_at_launch(cx);
+                }
+                Err(error) => {
+                    this.update_state = UpdateState::Failed(error.to_string());
+                    this.connect_at_launch(cx);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn refresh_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Checking) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        Self::request(
+            cx,
+            || StartupCheck::new().check_update(),
+            |this, result, cx| {
+                match result {
+                    Ok(Some(update)) if update.required => {
+                        this.update_state = UpdateState::Checked;
+                        this.overlay = None;
+                        this.startup.0 = LaunchState::Issue {
+                            issue: LaunchIssue::RequiredUpdate(update),
+                            opened: Instant::now(),
+                        };
+                    }
+                    Ok(update) => {
+                        this.available_update = update;
+                        this.update_state = UpdateState::Checked;
+                    }
+                    Err(error) => this.update_state = UpdateState::Failed(error.to_string()),
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn connect_at_launch(&mut self, cx: &mut Context<Self>) {
+        self.launch_phase(Phase::Backend);
+        let reopen_latest = self.pending_document.is_none();
+        Self::request(
+            cx,
+            move || {
+                let client = Client::connect()?;
+                let recent = if reopen_latest {
+                    client
+                        .recent()?
+                        .first()
+                        .map(|job| client.job(job.id))
+                        .transpose()?
+                } else {
+                    None
+                };
+                Ok((client, recent))
+            },
+            |this, result, cx| match result {
+                Ok((client, recent)) => this.load_launch_voices(client, recent, cx),
+                Err(error) => {
+                    this.finish_launch(Outcome::Issue(LaunchIssue::Backend(error.to_string())))
+                }
+            },
+        );
+    }
+
+    fn load_launch_voices(&mut self, client: Client, recent: Option<Job>, cx: &mut Context<Self>) {
+        self.launch_phase(Phase::Voices);
+        Self::request(
+            cx,
+            move || {
+                let catalog = client.voices()?;
+                Ok(Session {
+                    client,
+                    catalog,
+                    recent,
+                })
+            },
+            |this, result, _| {
+                let outcome = match result {
+                    Ok(session) => Outcome::Workspace(Box::new(session)),
+                    Err(error) => Outcome::Issue(LaunchIssue::Backend(error.to_string())),
+                };
+                this.finish_launch(outcome);
+            },
+        );
+    }
+
+    fn launch_phase(&mut self, phase: Phase) {
+        if let LaunchState::Loading(progress) = &mut self.startup.0 {
+            progress.set(phase);
+        }
+    }
+
+    fn finish_launch(&mut self, outcome: Outcome) {
+        if matches!(outcome, Outcome::Workspace(_)) {
+            self.launch_phase(Phase::Ready);
+        }
+        if let LaunchState::Loading(progress) = self.startup.0 {
+            self.startup.0 = LaunchState::Landing {
+                progress,
+                outcome,
+                started: None,
+            };
+        }
+    }
+
+    pub(crate) fn advance_launch(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let reduced = self.appearance.reduced_motion;
+        if let LaunchState::Landing { started, .. } = &mut self.startup.0 {
+            let now = Instant::now();
+            let duration = if reduced { PAGE_REVEAL } else { LOGO_TRAVEL };
+            if elapsed(now, *started.get_or_insert(now), duration) >= 1. {
+                if let LaunchState::Landing { outcome, .. } =
+                    std::mem::replace(&mut self.startup.0, LaunchState::Ready)
+                {
+                    match outcome {
+                        Outcome::Workspace(session) => self.enter_workspace(*session, cx),
+                        Outcome::Issue(issue) => {
+                            self.startup.0 = LaunchState::Issue { issue, opened: now }
+                        }
+                    }
+                }
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        matches!(self.startup.0, LaunchState::Ready)
+    }
+
+    fn enter_workspace(&mut self, session: Session, cx: &mut Context<Self>) {
+        self.startup.0 = LaunchState::Ready;
+        self.client = Some(session.client);
+        self.catalog = session.catalog;
+        if let Some(path) = self.pending_document.take() {
+            self.import(path, cx);
+        } else if let Some(job) = session.recent {
+            self.adopt(job, cx);
+        }
+        if self.catalog.is_empty() {
+            self.refresh_voice_catalog(cx);
+        }
+        cx.notify();
+    }
+}
+
+fn elapsed(now: Instant, start: Instant, duration: Duration) -> f32 {
+    (now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32()).min(1.)
+}
+
+fn lerp(from: f32, to: f32, time: f32) -> f32 {
+    from + (to - from) * time
+}
