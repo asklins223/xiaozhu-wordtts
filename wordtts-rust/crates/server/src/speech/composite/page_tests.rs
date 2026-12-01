@@ -121,7 +121,14 @@ function generate() {
     }),
     pauses: Array.from(editor.querySelectorAll('[data-type="break"]')).map(node => node.getAttribute('data-value')),
   };
-  fetch('/video-api/synth/makeMultipleSpeakerWork', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({worksId: 'mock-1'})});
+  window.__fetchState = 'pending';
+  try {
+    fetch('/video-api/synth/makeMultipleSpeakerWork', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({worksId: 'mock-1'})})
+      .then(response => { window.__fetchState = `HTTP ${response.status}`; })
+      .catch(error => { window.__fetchState = String(error); });
+  } catch (error) {
+    window.__fetchState = `threw: ${error}`;
+  }
   document.body.insertAdjacentHTML('beforeend', '已提交');
 }
 </script>"#;
@@ -353,7 +360,7 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
             )
             .map_err(|error| {
                 let state = page
-                    .eval("({report: window.__report || null, mp3: document.querySelector('#mp3')?.checked, modal: document.querySelector('.ant-modal')?.style.display})")
+                    .eval("({report: window.__report || null, fetch: window.__fetchState || null, url: location.href, mp3: document.querySelector('#mp3')?.checked, modal: document.querySelector('.ant-modal')?.style.display})")
                     .unwrap_or_default();
                 let requests = fixture.requests.lock().map(|items| items.clone()).unwrap_or_default();
                 anyhow::anyhow!("{error:#}; fixture state: {state}; requests: {requests:?}")
