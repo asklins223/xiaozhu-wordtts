@@ -14,11 +14,14 @@ Copy-Item (Join-Path $buildDir "wordtts-desktop.exe") $bundleDir
 Copy-Item (Join-Path $buildDir "wordtts-server.exe") $bundleDir
 Copy-Item (Join-Path (Get-Location) "LICENSE") (Join-Path $bundleDir "LICENSE.txt")
 Copy-Item (Join-Path (Get-Location) "crates\desktop\assets\brand.png") (Join-Path $bundleDir "wordtts.png")
+Copy-Item (Join-Path (Get-Location) "crates\desktop\assets\wordtts.ico") (Join-Path $bundleDir "wordtts.ico")
 $package = cargo pkgid -p wordtts-desktop
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $version = ($package -split '@')[-1]
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
-$archive = Join-Path $buildDir "xiaozhu-wordtts-$version-windows-$arch.zip"
-if (Test-Path $archive) { Remove-Item -Force $archive }
-Compress-Archive -Path (Join-Path $bundleDir "*") -DestinationPath $archive
-Write-Output $archive
+if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) {
+    throw "未找到 vpk，请先安装：dotnet tool install --global vpk"
+}
+$releases = Join-Path $buildDir "Releases"
+& vpk pack -u XiaozhuWordTTS -v $version --packTitle "小猪 WordTTS" --packAuthors xiaozhu -p $bundleDir -e wordtts-desktop.exe -o $releases -c win --icon (Join-Path $bundleDir "wordtts.ico")
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Output $releases

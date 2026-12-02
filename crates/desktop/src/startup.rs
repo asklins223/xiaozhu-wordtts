@@ -14,6 +14,7 @@ pub(super) use check::UpdateNotice;
 pub(super) enum UpdateState {
     Checking,
     Checked,
+    Downloading,
     Failed(String),
 }
 
@@ -208,6 +209,24 @@ impl Desktop {
                     Err(error) => this.update_state = UpdateState::Failed(error.to_string()),
                 }
                 cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Downloading) {
+            return;
+        }
+        self.update_state = UpdateState::Downloading;
+        Self::request(
+            cx,
+            || StartupCheck::new().download_and_apply_update(),
+            |this, result, cx| {
+                if let Err(error) = result {
+                    this.update_state = UpdateState::Failed(error.to_string());
+                    cx.notify();
+                }
             },
         );
         cx.notify();

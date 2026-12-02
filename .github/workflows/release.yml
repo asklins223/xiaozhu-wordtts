@@ -58,16 +58,19 @@ jobs:
       matrix:
         include:
           - platform: macos
+            channel: osx
             artifact: macos-arm64
             os: macos-15
             script: bash scripts/bundle-macos.sh
             rustflags: ''
           - platform: windows
+            channel: win
             artifact: windows-x64
             os: windows-2022
             script: powershell -File scripts/bundle-windows.ps1
             rustflags: '-C target-feature=+crt-static'
           - platform: linux
+            channel: linux
             artifact: linux-x64
             os: ubuntu-24.04
             script: bash scripts/bundle-linux.sh
@@ -83,6 +86,15 @@ jobs:
         uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
+      - name: Install Velopack CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v vpk >/dev/null 2>&1; then
+            exit 0
+          fi
+          dotnet tool install --global vpk
+          echo "${HOME}/.dotnet/tools" >> "${GITHUB_PATH}"
       - name: Cache Cargo downloads
         uses: actions/cache@v4
         with:
@@ -96,8 +108,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/release/build
-          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v1-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v1-
+          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v2-
       - name: Verify release tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -122,102 +134,38 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config
+      - name: Download previous release for delta
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          vpk download github --repoUrl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --token "$GH_TOKEN" -o target/release/Releases -c ${{ matrix.channel }}
       - name: Build platform bundle
         shell: bash
         run: ${{ matrix.script }}
 
-      - name: Verify bundle and write checksum
-        shell: bash
-        env:
-          BUNDLE_PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-          archive=$(find target/release -maxdepth 1 -type f \( -name 'xiaozhu-wordtts-*.zip' -o -name 'xiaozhu-wordtts-*.tar.gz' \) -print -quit)
-          test -n "$archive" && test -s "$archive"
-          python_cmd=python
-          command -v "$python_cmd" >/dev/null 2>&1 || python_cmd=python3
-          "$python_cmd" - "$BUNDLE_PLATFORM" "$archive" <<'PY'
-          import hashlib
-          import sys
-          import tarfile
-          import zipfile
-          from pathlib import Path
-
-          platform, path = sys.argv[1], Path(sys.argv[2])
-          if f"-{platform}-" not in path.name:
-              raise SystemExit(f"安装包文件名与平台不符：{path.name}")
-          if path.suffix == ".zip":
-              with zipfile.ZipFile(path) as archive:
-                  names = archive.namelist()
-          else:
-              with tarfile.open(path) as archive:
-                  names = archive.getnames()
-          names = {name.replace("\\", "/") for name in names}
-          if platform == "macos":
-              prefixes = {
-                  name.split("/Contents/MacOS/")[0]
-                  for name in names
-                  if name.endswith("/Contents/MacOS/wordtts-desktop")
-              }
-              if len(prefixes) != 1:
-                  raise SystemExit(f"macOS 包内缺少唯一的桌面可执行文件：{sorted(names)}")
-              app = next(iter(prefixes))
-              required = {
-                  f"{app}/Contents/Info.plist",
-                  f"{app}/Contents/MacOS/wordtts-desktop",
-                  f"{app}/Contents/MacOS/wordtts-server",
-                  f"{app}/Contents/Resources/LICENSE.txt",
-                  f"{app}/Contents/Resources/WordTTS.icns",
-              }
-          elif platform == "windows":
-              required = {
-                  "wordtts-desktop.exe",
-                  "wordtts-server.exe",
-                  "wordtts.png",
-                  "LICENSE.txt",
-              }
-          else:
-              required = {
-                  "xiaozhu-wordtts-linux/LICENSE.txt",
-                  "xiaozhu-wordtts-linux/install-linux.sh",
-                  "xiaozhu-wordtts-linux/wordtts-desktop",
-                  "xiaozhu-wordtts-linux/wordtts-server",
-                  "xiaozhu-wordtts-linux/wordtts.desktop",
-                  "xiaozhu-wordtts-linux/wordtts.png",
-              }
-          missing = required - names
-          if missing:
-              raise SystemExit(f"安装包缺少文件：{sorted(missing)}")
-          digest = hashlib.sha256(path.read_bytes()).hexdigest()
-          checksum = path.with_name(path.name + ".sha256")
-          checksum.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-          print(checksum.read_text(encoding="utf-8").strip())
-          PY
-
-      - name: Smoke-test Linux installer
-        if: runner.os == 'Linux'
+      - name: Verify Velopack release assets
         shell: bash
         run: |
           set -euo pipefail
-          archive=$(find target/release -maxdepth 1 -type f -name 'xiaozhu-wordtts-*-linux-*.tar.gz' -print -quit)
-          work=$(mktemp -d)
-          trap 'rm -rf "$work"' EXIT
-          tar -xzf "$archive" -C "$work"
-          XDG_DATA_HOME="$work/data" sh "$work/xiaozhu-wordtts-linux/install-linux.sh"
-          test -x "$work/data/xiaozhu-wordtts/wordtts-desktop"
-          test -f "$work/data/applications/wordtts.desktop"
-          grep -Fq "Exec=\"$work/data/xiaozhu-wordtts/wordtts-desktop\"" "$work/data/applications/wordtts.desktop"
+          dir=target/release/Releases
+          test -s "$dir/releases.${{ matrix.channel }}.json"
+          test -n "$(find "$dir" -maxdepth 1 -name '*-full.nupkg' -print -quit)"
+          case "${{ matrix.platform }}" in
+            macos) test -n "$(find "$dir" -maxdepth 1 -name '*.pkg' -print -quit)" ;;
+            windows) test -n "$(find "$dir" -maxdepth 1 -name '*-Setup.exe' -print -quit)" ;;
+            linux) test -n "$(find "$dir" -maxdepth 1 -name '*.AppImage' -print -quit)" ;;
+          esac
+          ls -la "$dir"
 
       - name: Upload release candidate
         uses: actions/upload-artifact@v4
         with:
           name: xiaozhu-wordtts-${{ matrix.artifact }}
           compression-level: 0
-          path: |
-            target/release/xiaozhu-wordtts-*.zip
-            target/release/xiaozhu-wordtts-*.zip.sha256
-            target/release/xiaozhu-wordtts-*.tar.gz
-            target/release/xiaozhu-wordtts-*.tar.gz.sha256
+          path: target/release/Releases/*
           if-no-files-found: error
 
   release:
@@ -227,24 +175,63 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download verified bundles
+      - name: Download macOS bundles
         uses: actions/download-artifact@v4
         with:
-          pattern: xiaozhu-wordtts-*
-          path: dist
-          merge-multiple: true
-
-      - name: Verify bundle checksums
-        working-directory: dist
+          name: xiaozhu-wordtts-macos-arm64
+          path: dist/osx
+      - name: Download Windows bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-windows-x64
+          path: dist/win
+      - name: Download Linux bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-linux-x64
+          path: dist/linux
+      - name: Install Velopack CLI
+        shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          for suffix in macos-aarch64.zip windows-x86_64.zip linux-x86_64.tar.gz; do
-            archive="xiaozhu-wordtts-${version}-${suffix}"
-            test -s "$archive" && test -s "$archive.sha256"
-            sha256sum -c "$archive.sha256"
-          done
+          if command -v vpk >/dev/null 2>&1; then
+            exit 0
+          fi
+          dotnet tool install --global vpk
+          echo "${HOME}/.dotnet/tools" >> "${GITHUB_PATH}"
+      - name: Prepare release notes
+        run: |
+          cat > release-notes.md <<'EOF'
+          Rust + GPUI 桌面版，支持增量更新。
 
+          - Windows x64：Setup.exe 安装器（含便携 zip）
+          - macOS Apple Silicon：pkg 安装器（含便携 zip）
+          - Linux x64：自更新 AppImage
+
+          已安装旧版本的应用会通过 Velopack 自动下载差量包完成增量更新。macOS 包使用临时签名，尚未经过 Apple 公证。Windows 包尚未签名。Windows 和 Linux 的实际桌面环境仍需验收。
+          EOF
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --draft --verify-tag \
+              --title "小猪 WordTTS ${RELEASE_TAG#v}" --notes-file release-notes.md
+          fi
+      - name: Upload channel assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for channel in win osx linux; do
+            vpk upload github --repoUrl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              --token "$GH_TOKEN" -o "dist/$channel" -c "$channel" \
+              --tag "$RELEASE_TAG" --releaseName "小猪 WordTTS ${RELEASE_TAG#v}" --merge
+          done
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -252,13 +239,6 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          notes=$(mktemp)
-          cat > "$notes" <<'EOF'
-          Rust + GPUI 桌面版。提供 macOS Apple Silicon、Windows x64 和 Linux x64 安装包及 SHA-256 校验文件。
-
-          macOS 包使用临时签名，尚未经过 Apple 公证。Windows 包尚未签名。Windows 和 Linux 的实际桌面环境仍需验收。
-          EOF
-          gh release create "$RELEASE_TAG" dist/xiaozhu-wordtts-* \
-            --verify-tag \
-            --title "小猪 WordTTS ${RELEASE_TAG#v}" \
-            --notes-file "$notes"
+          gh release edit "$RELEASE_TAG" --draft=false \
+            --title "小猪 WordTTS ${RELEASE_TAG#v}" --notes-file release-notes.md
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'

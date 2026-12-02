@@ -13,21 +13,13 @@ mkdir -p "$bundle_dir"
 cp "$build_dir/wordtts-desktop" "$build_dir/wordtts-server" "$bundle_dir/"
 cp LICENSE "$bundle_dir/LICENSE.txt"
 cp crates/desktop/assets/brand.png "$bundle_dir/wordtts.png"
-cp scripts/install-linux.sh "$bundle_dir/install-linux.sh"
-chmod +x "$bundle_dir/install-linux.sh"
-cat > "$bundle_dir/wordtts.desktop" <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=WordTTS
-Comment=Native Rust + GPUI reading and speech workspace
-Exec=wordtts-desktop
-Icon=wordtts.png
-Terminal=false
-Categories=Education;Utility;
-EOF
-chmod +x "$bundle_dir/wordtts-desktop" "$bundle_dir/wordtts-server" "$bundle_dir/wordtts.desktop"
 version="$(cargo pkgid -p wordtts-desktop)"
 version="${version##*@}"
-archive="$build_dir/xiaozhu-wordtts-$version-linux-$(uname -m).tar.gz"
-tar -C "$build_dir" -czf "$archive" "$(basename "$bundle_dir")"
-printf '%s\n' "$archive"
+if ! command -v vpk >/dev/null 2>&1; then
+    printf '%s\n' "未找到 vpk，请先安装：dotnet tool install --global vpk" >&2
+    exit 1
+fi
+releases="$build_dir/Releases"
+vpk pack -u XiaozhuWordTTS -v "$version" --packTitle "小猪 WordTTS" --packAuthors xiaozhu \
+    -p "$bundle_dir" -o "$releases" -c linux -e wordtts-desktop --icon "$bundle_dir/wordtts.png"
+printf '\n%s\n' "$releases"

@@ -343,6 +343,7 @@ impl Desktop {
 
     fn settings_version(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
         let checking = matches!(self.update_state, UpdateState::Checking);
+        let downloading = matches!(self.update_state, UpdateState::Downloading);
         let update = self.available_update.clone();
         let (status, explanation, mark, color) = match (&self.update_state, &update) {
             (UpdateState::Checking, _) => (
@@ -350,6 +351,12 @@ impl Desktop {
                 "正在获取最新的稳定版。".to_owned(),
                 Icon::Reset,
                 palette.muted,
+            ),
+            (UpdateState::Downloading, _) => (
+                "正在下载并安装更新",
+                "完成后应用会自动重启。".to_owned(),
+                Icon::Download,
+                palette.blue,
             ),
             (UpdateState::Failed(error), Some(update)) => (
                 "检查失败，保留上次结果",
@@ -385,26 +392,25 @@ impl Desktop {
                     "检查更新"
                 },
                 Tone::Secondary,
-                !checking,
+                !checking && !downloading,
                 palette,
                 cx,
                 |this, _, cx| this.refresh_update(cx),
             )
             .rounded_full();
         let download = update.as_ref().map(|update| {
-            let url = update.download_url.clone();
             self.control(
                 "settings-download-update",
-                "下载更新",
+                if downloading {
+                    "更新中…"
+                } else {
+                    "下载更新"
+                },
                 Tone::Primary,
-                url.is_some(),
+                update.installable && !downloading,
                 palette,
                 cx,
-                move |_, _, cx| {
-                    if let Some(url) = &url {
-                        cx.open_url(url);
-                    }
-                },
+                |this, _, cx| this.install_update(cx),
             )
         });
         let logo = self

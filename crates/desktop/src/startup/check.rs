@@ -11,7 +11,6 @@ use ureq::http::StatusCode;
 const REPOSITORY: &str = "asklins223/xiaozhu-wordtts";
 const MAX_KEY_BYTES: u64 = 4_096;
 const MAX_POLICY_BYTES: u64 = 16_384;
-const MAX_RELEASE_BYTES: u64 = 512 * 1_024;
 const BUILD_RELEASE_POLICY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../release/rust-update.json"
@@ -45,40 +44,24 @@ enum UpdateMode {
     Force,
 }
 
-#[derive(Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<GithubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GithubAsset {
-    name: String,
-    state: String,
-    size: u64,
-}
-
 #[derive(Clone)]
 pub(crate) struct UpdateNotice {
     pub version: Version,
     pub required: bool,
     pub message: String,
-    pub download_url: Option<String>,
+    pub installable: bool,
 }
 
 pub(crate) struct StartupCheck {
     agent: Agent,
     repository_files: String,
-    release_api: String,
+    package_source: Option<String>,
     policy_cache: Option<PathBuf>,
 }
 
 impl StartupCheck {
     pub fn new() -> Self {
         let repository_files = format!("https://raw.githubusercontent.com/{REPOSITORY}/main");
-        let release_api = format!("https://api.github.com/repos/{REPOSITORY}/releases");
         let agent = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(2)))
             .timeout_global(Some(Duration::from_secs(4)))
@@ -89,7 +72,7 @@ impl StartupCheck {
         Self {
             agent,
             repository_files,
-            release_api,
+            package_source: Some(format!("https://github.com/{REPOSITORY}")),
             policy_cache: wordtts_protocol::data_dir()
                 .ok()
                 .map(|root| root.join("rust-update-policy.json")),
@@ -140,52 +123,29 @@ impl StartupCheck {
                     .map_or(Err(error), |notice| Ok(Some(notice)));
             }
         };
-        let latest: Option<GithubRelease> =
-            match self.read_json(&format!("{}/latest", self.release_api), MAX_RELEASE_BYTES) {
-                Ok(release) => release,
-                Err(_) if policy.as_ref().is_some_and(|notice| notice.required) => None,
-                Err(error) => return Err(error),
-            };
-        let latest_version = latest.as_ref().and_then(|release| {
-            (!release.draft && !release.prerelease)
-                .then(|| release.tag_name.strip_prefix("v"))
-                .flatten()
-                .and_then(|version| parse_version(version).ok())
-        });
-        let mut latest = latest
-            .and_then(release_notice)
-            .filter(|notice| notice.version > installed);
-        if latest_version
-            .as_ref()
-            .is_some_and(|version| version > &installed)
-            && latest.is_none()
-            && policy.as_ref().is_none_or(|notice| !notice.required)
-        {
-            bail!("最新版本没有适用于当前设备的安装包");
-        }
-        if latest_version.is_none() && policy.as_ref().is_none_or(|notice| !notice.required) {
-            bail!("未找到已发布的稳定版本");
-        }
+        let package = match self.check_packages() {
+            Ok(package) => package,
+            Err(error) => {
+                return policy
+                    .filter(|notice| notice.required)
+                    .map_or(Err(error), |notice| Ok(Some(notice)));
+            }
+        };
+        let mut latest = package
+            .filter(|version| *version > installed)
+            .map(|version| UpdateNotice {
+                version,
+                required: false,
+                message: String::new(),
+                installable: true,
+            });
         if let Some(policy) = policy {
             if latest
                 .as_ref()
                 .is_none_or(|notice| notice.version < policy.version)
+                && policy.required
             {
-                let tag = format!("v{}", policy.version);
-                let release = self
-                    .read_json::<GithubRelease>(
-                        &format!("{}/tags/{tag}", self.release_api),
-                        MAX_RELEASE_BYTES,
-                    )
-                    .ok()
-                    .flatten()
-                    .and_then(release_notice)
-                    .filter(|notice| notice.version == policy.version);
-                if let Some(release) = release {
-                    latest = Some(release);
-                } else if policy.required {
-                    return Ok(Some(policy));
-                }
+                latest = Some(policy.clone());
             }
             if let Some(notice) = &mut latest {
                 notice.required = policy.required;
@@ -193,6 +153,45 @@ impl StartupCheck {
             }
         }
         Ok(latest)
+    }
+
+    pub fn download_and_apply_update(&self) -> Result<()> {
+        let Some(source) = &self.package_source else {
+            bail!("当前运行方式不支持自动更新");
+        };
+        let manager = update_manager(source)?;
+        let check = manager
+            .check_for_updates()
+            .map_err(|_| anyhow::anyhow!("无法检查更新，请检查网络"))?;
+        let velopack::UpdateCheck::UpdateAvailable(info) = check else {
+            bail!("未发现可安装的更新");
+        };
+        manager
+            .download_updates(&info, None)
+            .map_err(|_| anyhow::anyhow!("更新下载失败，请检查网络后重试"))?;
+        manager
+            .apply_updates_and_restart(&info.TargetFullRelease)
+            .map_err(|_| anyhow::anyhow!("更新安装失败，请重新启动应用后重试"))
+    }
+
+    fn check_packages(&self) -> Result<Option<Version>> {
+        let Some(source) = &self.package_source else {
+            return Ok(None);
+        };
+        let manager = match update_manager(source) {
+            Ok(manager) => manager,
+            Err(velopack::Error::NotInstalled(_)) => return Ok(None),
+            Err(_) => bail!("无法检查更新，请检查网络"),
+        };
+        let check = manager
+            .check_for_updates()
+            .map_err(|_| anyhow::anyhow!("无法检查更新，请检查网络"))?;
+        match check {
+            velopack::UpdateCheck::UpdateAvailable(info) => {
+                Ok(Some(parse_version(&info.TargetFullRelease.Version)?))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn save_policy(&self, policy: &ReleasePolicy) -> Result<()> {
@@ -251,6 +250,11 @@ impl StartupCheck {
     }
 }
 
+fn update_manager(source: &str) -> std::result::Result<velopack::UpdateManager, velopack::Error> {
+    let source = velopack::sources::AutoSource::new(source);
+    velopack::UpdateManager::new(source, None, None)
+}
+
 fn validate_key(document: &KeyDocument) -> Result<()> {
     ensure!(
         document.version == 1 && document.algorithm == "AES-256-GCM",
@@ -279,27 +283,6 @@ fn validate_key(document: &KeyDocument) -> Result<()> {
         "启动密钥的标识不匹配"
     );
     Ok(())
-}
-
-fn release_notice(release: GithubRelease) -> Option<UpdateNotice> {
-    if release.draft || release.prerelease {
-        return None;
-    }
-    let version = parse_version(release.tag_name.strip_prefix("v")?).ok()?;
-    let asset = release.assets.iter().find(|asset| {
-        asset.name == current_platform_artifact(&version)
-            && asset.state == "uploaded"
-            && asset.size > 0
-    })?;
-    Some(UpdateNotice {
-        version,
-        required: false,
-        message: String::new(),
-        download_url: Some(format!(
-            "https://github.com/{REPOSITORY}/releases/download/{}/{}",
-            release.tag_name, asset.name
-        )),
-    })
 }
 
 fn parse_version(value: &str) -> Result<Version> {
@@ -336,20 +319,8 @@ fn available_update(policy: ReleasePolicy, installed: &Version) -> Result<Option
         required: policy.mode == UpdateMode::Force
             || minimum.is_some_and(|minimum| installed < &minimum),
         message: policy.message.trim().chars().take(500).collect(),
-        download_url: None,
+        installable: false,
     }))
-}
-
-fn current_platform_artifact(version: &Version) -> String {
-    let extension = match std::env::consts::OS {
-        "macos" | "windows" => "zip",
-        _ => "tar.gz",
-    };
-    format!(
-        "xiaozhu-wordtts-{version}-{}-{}.{extension}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    )
 }
 
 #[cfg(test)]
@@ -442,89 +413,35 @@ mod tests {
             .build()
             .new_agent();
         check.repository_files = format!("http://{address}");
-        check.release_api = format!("http://{address}/releases");
+        check.package_source = None;
         check.policy_cache = cache;
         let result = check.check_update();
         server.join().expect("测试服务器异常")?;
         result
     }
 
-    fn release(version: &str, available: bool) -> String {
-        let version = Version::parse(version).unwrap();
-        let assets = if available {
-            vec![
-                json!({"name": current_platform_artifact(&version), "state": "uploaded", "size": 10}),
-            ]
-        } else {
-            Vec::new()
-        };
-        json!({"tag_name": format!("v{version}"), "draft": false, "prerelease": false, "assets": assets}).to_string()
+    fn no_policy() -> String {
+        json!({"version": null, "mode": "optional", "minimumSupportedVersion": null}).to_string()
     }
 
     #[test]
-    fn latest_release_is_found_even_without_a_policy_version() -> Result<()> {
-        let update = check_responses(vec![
-            (
-                "200 OK",
-                json!({"version": null, "mode": "optional", "minimumSupportedVersion": null})
-                    .to_string(),
-            ),
-            ("200 OK", release("0.9.0", true)),
-        ])?
-        .expect("应发现最新正式包");
-        assert_eq!(update.version, Version::new(0, 9, 0));
-        assert!(!update.required);
-        assert!(update.download_url.unwrap().contains("v0.9.0"));
-        Ok(())
-    }
-
-    #[test]
-    fn force_policy_applies_to_newer_latest_release() -> Result<()> {
-        let update = check_responses(vec![
-            ("200 OK", json!({"version": "0.2.0", "mode": "force", "minimumSupportedVersion": null, "message": "请更新"}).to_string()),
-            ("200 OK", release("0.3.0", true)),
-        ])?.expect("应要求更新");
-        assert_eq!(update.version, Version::new(0, 3, 0));
-        assert!(update.required);
-        assert_eq!(update.message, "请更新");
+    fn policy_without_target_keeps_no_update() -> Result<()> {
+        assert!(check_responses(vec![("200 OK", no_policy())])?.is_none());
         Ok(())
     }
 
     #[test]
     fn forced_update_without_the_package_remains_required() -> Result<()> {
-        let update = check_responses(vec![
-            (
-                "200 OK",
-                json!({"version": "0.3.0", "mode": "force", "minimumSupportedVersion": null})
-                    .to_string(),
-            ),
-            ("200 OK", release("0.2.0", true)),
-            ("404 Not Found", String::new()),
-        ])?
+        let update = check_responses(vec![(
+            "200 OK",
+            json!({"version": "0.3.0", "mode": "force", "minimumSupportedVersion": null})
+                .to_string(),
+        )])?
         .expect("强制更新不能因为安装包缺失而放行");
         assert_eq!(update.version, Version::new(0, 3, 0));
         assert!(update.required);
-        assert!(update.download_url.is_none());
+        assert!(!update.installable);
         Ok(())
-    }
-
-    #[test]
-    fn missing_platform_package_is_not_reported_as_current() {
-        let result = check_responses(vec![
-            (
-                "200 OK",
-                json!({"version": null, "mode": "optional", "minimumSupportedVersion": null})
-                    .to_string(),
-            ),
-            ("200 OK", release("0.9.0", false)),
-        ]);
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("没有适用于当前设备")
-        );
     }
 
     #[test]
@@ -573,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_release_server_is_reported() -> Result<()> {
+    fn unavailable_policy_server_is_reported() -> Result<()> {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -586,6 +503,7 @@ mod tests {
             .build()
             .new_agent();
         check.repository_files = format!("http://{}", listener.local_addr()?);
+        check.package_source = None;
         check.policy_cache = None;
         let server = std::thread::spawn(move || -> std::io::Result<()> {
             let (mut connection, _) = listener.accept()?;

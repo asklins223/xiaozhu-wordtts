@@ -45,20 +45,19 @@ iconutil -c icns "$iconset" -o "$staged_app/Contents/Resources/WordTTS.icns"
 codesign --force --sign - "$staged_app/Contents/MacOS/wordtts-server"
 codesign --force --sign - "$staged_app"
 codesign --verify --deep --strict "$staged_app"
-arch="$(uname -m)"
-if [[ "$arch" == "arm64" ]]; then
-    arch="aarch64"
+
+if ! command -v vpk >/dev/null 2>&1; then
+    printf '%s\n' "未找到 vpk，请先安装：dotnet tool install --global vpk" >&2
+    exit 1
 fi
-archive_name="xiaozhu-wordtts-$version-macos-$arch.zip"
-ditto -c -k --sequesterRsrc --keepParent "$staged_app" "$stage_dir/$archive_name"
-unzip -tq "$stage_dir/$archive_name"
-(
-    cd "$stage_dir"
-    shasum -a 256 "$archive_name" > "$archive_name.sha256"
-)
+releases_dir="$build_dir/Releases"
+pack_dir="$stage_dir/pack"
+mkdir -p "$pack_dir"
+mv -- "$staged_app" "$pack_dir/"
+vpk pack -u XiaozhuWordTTS -v "$version" --packTitle "小猪 WordTTS" --packAuthors xiaozhu \
+    -p "$pack_dir" -o "$releases_dir" -c osx
 if [[ -e "$app_dir" ]]; then
     mv -- "$app_dir" "$previous_app"
 fi
-mv -- "$staged_app" "$app_dir"
-mv -f -- "$stage_dir/$archive_name" "$stage_dir/$archive_name.sha256" "$build_dir/"
-printf '\n%s\n' "$build_dir/$archive_name"
+mv -- "$pack_dir/Xiaozhu WordTTS.app" "$app_dir"
+printf '\n%s\n' "$releases_dir"

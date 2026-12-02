@@ -6,7 +6,9 @@ use gpui::{
 };
 
 use super::check::INSTALLED_VERSION;
-use super::{BootProgress, LOGO_TRAVEL, LaunchIssue, LaunchState, PAGE_REVEAL, elapsed, lerp};
+use super::{
+    BootProgress, LOGO_TRAVEL, LaunchIssue, LaunchState, PAGE_REVEAL, UpdateState, elapsed, lerp,
+};
 use crate::components::material::{Surface, backdrop, surface};
 use crate::components::motion::{ease_in_out, ease_out, translated};
 use crate::components::timeline::progress_track;
@@ -190,30 +192,20 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let primary = if content.required {
-            let url = content.download.clone();
+        let downloading = matches!(self.update_state, UpdateState::Downloading);
+        let primary = if content.install {
             self.control(
                 "startup-download",
-                "下载更新",
-                Tone::Primary,
-                url.is_some(),
-                palette,
-                cx,
-                move |_, _, cx| {
-                    if let Some(url) = &url {
-                        cx.open_url(url);
-                    }
+                if downloading {
+                    "正在下载更新…"
+                } else {
+                    "下载并安装"
                 },
-            )
-        } else if let Some(url) = content.download {
-            self.control(
-                "startup-download",
-                "下载更新",
                 Tone::Primary,
-                true,
+                !downloading,
                 palette,
                 cx,
-                move |_, _, cx| cx.open_url(&url),
+                |this, _, cx| this.install_update(cx),
             )
         } else {
             self.control(
@@ -311,7 +303,7 @@ struct IssueContent {
     title: &'static str,
     body: String,
     detail: Option<String>,
-    download: Option<String>,
+    install: bool,
     required: bool,
 }
 
@@ -330,14 +322,14 @@ impl From<&LaunchIssue> for IssueContent {
                 ("后端连接失败", "请确认应用安装完整，然后重新连接。", None)
             }
             LaunchIssue::RequiredUpdate(update) => {
-                let body = if update.download_url.is_some() {
+                let body = if update.installable {
                     format!(
-                        "当前版本 {INSTALLED_VERSION}。请安装 {} 后继续。",
+                        "当前版本 {INSTALLED_VERSION}。请下载并安装 {} 后继续。",
                         update.version
                     )
                 } else {
                     format!(
-                        "需要更新到 {}。当前设备的安装包暂不可用，请退出后稍后重试。",
+                        "需要更新到 {}。当前设备的更新包暂不可用，请退出后稍后重试。",
                         update.version
                     )
                 };
@@ -345,7 +337,7 @@ impl From<&LaunchIssue> for IssueContent {
                     title: "需要更新 WordTTS",
                     body,
                     detail: (!update.message.is_empty()).then(|| update.message.clone()),
-                    download: update.download_url.clone(),
+                    install: update.installable,
                     required: true,
                 };
             }
@@ -354,7 +346,7 @@ impl From<&LaunchIssue> for IssueContent {
             title,
             body: body.into(),
             detail,
-            download: None,
+            install: false,
             required: false,
         }
     }

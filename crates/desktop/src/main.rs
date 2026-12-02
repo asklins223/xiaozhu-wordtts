@@ -1285,6 +1285,7 @@ impl Desktop {
 }
 
 fn main() {
+    velopack::VelopackApp::build().run();
     let argument = std::env::args_os().nth(1).map(PathBuf::from);
     let application = gpui_platform::application();
     application.on_reopen(tray::reopen);
