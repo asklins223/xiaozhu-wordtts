@@ -67,7 +67,7 @@ impl Browser {
         let port_file = profile.join("DevToolsActivePort");
         let existing = port_file
             .is_file()
-            .then(|| Cdp::connect(profile).ok())
+            .then(|| Cdp::connect(profile, None).ok())
             .flatten();
         let (mut cdp, process) = match existing {
             Some(cdp) => (cdp, None),
@@ -109,7 +109,8 @@ impl Browser {
                 #[cfg(target_os = "macos")]
                 command.arg("--use-mock-keychain");
                 let process = launch_browser(command, profile, headless)?;
-                let cdp = Cdp::connect(profile).context("连接外部浏览器调试端口失败")?;
+                let cdp =
+                    Cdp::connect(profile, Some(&process)).context("连接外部浏览器调试端口失败")?;
                 (cdp, Some(process))
             }
         };
@@ -212,23 +213,11 @@ impl Drop for Browser {
 }
 
 impl Cdp {
-    fn connect(profile: &Path) -> Result<Self> {
-        let started = Instant::now();
-        let endpoint = loop {
-            if let Ok(contents) = fs::read_to_string(profile.join("DevToolsActivePort")) {
-                let mut lines = contents.lines();
-                if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
-                    let port = port.parse::<u16>().context("浏览器调试端口无效")?;
-                    ensure!(path.starts_with("/devtools/browser/"), "浏览器调试路径无效");
-                    break format!("ws://127.0.0.1:{port}{path}");
-                }
-            }
-            ensure!(
-                started.elapsed() < Duration::from_secs(15),
-                "浏览器调试端口尚未就绪"
-            );
-            thread::sleep(WAIT_INTERVAL);
-        };
+    fn connect(profile: &Path, process: Option<&BrowserProcess>) -> Result<Self> {
+        let timeout = if process.is_some() { 30 } else { 15 };
+        let endpoint = wait_for_endpoint(profile, Duration::from_secs(timeout), || {
+            process.is_none_or(BrowserProcess::running)
+        })?;
         let (mut socket, _) =
             tungstenite::connect(endpoint.as_str()).context("连接浏览器调试端口失败")?;
         if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
@@ -355,6 +344,27 @@ impl Cdp {
                 _ => {}
             }
         }
+    }
+}
+
+fn wait_for_endpoint(
+    profile: &Path,
+    timeout: Duration,
+    running: impl Fn() -> bool,
+) -> Result<String> {
+    let started = Instant::now();
+    loop {
+        if let Ok(contents) = fs::read_to_string(profile.join("DevToolsActivePort")) {
+            let mut lines = contents.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                let port = port.parse::<u16>().context("浏览器调试端口无效")?;
+                ensure!(path.starts_with("/devtools/browser/"), "浏览器调试路径无效");
+                return Ok(format!("ws://127.0.0.1:{port}{path}"));
+            }
+        }
+        ensure!(running(), "浏览器进程在调试端口就绪前退出");
+        ensure!(started.elapsed() < timeout, "浏览器调试端口尚未就绪");
+        thread::sleep(WAIT_INTERVAL);
     }
 }
 
@@ -922,6 +932,25 @@ fn standard_browsers() -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn browser_endpoint_wait_handles_slow_start_and_early_exit() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let path = profile.path().join("DevToolsActivePort");
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            fs::write(path, "12345\n/devtools/browser/test\n")
+        });
+        let endpoint = wait_for_endpoint(profile.path(), Duration::from_secs(2), || true)?;
+        writer.join().expect("测试线程异常")?;
+        assert_eq!(endpoint, "ws://127.0.0.1:12345/devtools/browser/test");
+
+        let missing = tempfile::tempdir()?;
+        let error = wait_for_endpoint(missing.path(), Duration::from_secs(2), || false)
+            .expect_err("浏览器退出时不应继续等待");
+        assert!(error.to_string().contains("进程"));
+        Ok(())
+    }
 
     fn page_server() -> Result<(
         String,
