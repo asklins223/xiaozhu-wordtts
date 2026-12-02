@@ -67,7 +67,7 @@ jobs:
             channel: win
             artifact: windows-x64
             os: windows-2022
-            script: powershell -File scripts/bundle-windows.ps1
+            script: pwsh -NoLogo -NoProfile -File scripts/bundle-windows.ps1
             rustflags: '-C target-feature=+crt-static'
           - platform: linux
             channel: linux
@@ -76,6 +76,9 @@ jobs:
             script: bash scripts/bundle-linux.sh
             rustflags: ''
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
     env:
       # sherpa-onnx 的 Windows 预编译静态库固定使用 /MT。
       RUSTFLAGS: ${{ matrix.rustflags }}
@@ -138,14 +141,42 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config
-      - name: Download previous release for delta
-        continue-on-error: true
+      - name: Download the Windows delta baseline
+        id: baseline
+        if: runner.os == 'Windows'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          vpk download github --repoUrl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --token "$GH_TOKEN" -o target/release/Releases -c ${{ matrix.channel }}
+          set -euo pipefail
+          policy=$(curl -fsS --retry 3 --max-time 20 https://103.106.191.159/asklins223/xiaozhu-wordtts/release.json)
+          base=$(jq -er '.version | select(test("^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$"))' <<< "$policy")
+          version=$(cargo pkgid -p wordtts-desktop)
+          version=${version##*@}
+          output=target/release/Releases
+          if [[ "$version" == "$base" ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              echo "版本已在服务器激活：$version" >&2
+              exit 1
+            fi
+            exit 0
+          fi
+          name="XiaozhuWordTTS-$base-full.nupkg"
+          temporary=$(mktemp -d)
+          trap 'rm -rf "$temporary"' EXIT
+          run=$(gh run list --workflow release.yml --branch "v$base" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -z "$run" ]] || ! gh run download "$run" --name xiaozhu-wordtts-windows-x64 --dir "$temporary" || [[ ! -s "$temporary/$name" ]]; then
+            gh release download "v$base" --pattern "$name" --pattern releases.win.json --dir "$temporary" --clobber
+          fi
+          test -s "$temporary/$name"
+          feed=$(curl -fsS --retry 3 --max-time 20 https://103.106.191.159/asklins223/xiaozhu-wordtts/releases.win.json)
+          expected=$(jq -er --arg name "$name" '.Assets[] | select(.FileName == $name and .Type == "Full") | .SHA256 | ascii_downcase' <<< "$feed")
+          actual=$(sha256sum "$temporary/$name" | cut -d ' ' -f 1)
+          [[ "$expected" == "$actual" ]]
+          mkdir -p "$output"
+          cp "$temporary/$name" "$temporary/releases.win.json" "$output/"
+          echo "version=$base" >> "$GITHUB_OUTPUT"
+
       - name: Build platform bundle
         shell: bash
         run: ${{ matrix.script }}
@@ -164,7 +195,30 @@ jobs:
           esac
           ls -la "$dir"
 
-      - name: Upload release candidate
+      - name: Prepare Windows update draft
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          BASE_VERSION: ${{ steps.baseline.outputs.version }}
+        run: |
+          set -euo pipefail
+          version=$(cargo pkgid -p wordtts-desktop)
+          version=${version##*@}
+          node scripts/prepare-windows-update.mjs target/release/Releases target/update "$version" "$BASE_VERSION"
+          if [[ -n "$BASE_VERSION" ]]; then
+            rm -f "target/release/Releases/XiaozhuWordTTS-$BASE_VERSION-full.nupkg"
+          fi
+
+      - name: Upload Windows update draft
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhu-wordtts-windows-update
+          compression-level: 0
+          path: target/update/*
+          if-no-files-found: error
+
+      - name: Upload installers for manual distribution
         uses: actions/upload-artifact@v4
         with:
           name: xiaozhu-wordtts-${{ matrix.artifact }}
@@ -176,77 +230,32 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [checks, build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - name: Download macOS bundles
+      - name: Download Windows update draft
         uses: actions/download-artifact@v4
         with:
-          name: xiaozhu-wordtts-macos-arm64
-          path: dist/osx
-      - name: Download Windows bundles
-        uses: actions/download-artifact@v4
-        with:
-          name: xiaozhu-wordtts-windows-x64
-          path: dist/win
-      - name: Download Linux bundles
-        uses: actions/download-artifact@v4
-        with:
-          name: xiaozhu-wordtts-linux-x64
-          path: dist/linux
-      - name: Install .NET SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Install Velopack CLI
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v vpk >/dev/null 2>&1; then
-            exit 0
-          fi
-          dotnet tool install --global vpk
-          echo "${HOME}/.dotnet/tools" >> "${GITHUB_PATH}"
-      - name: Prepare release notes
-        run: |
-          cat > release-notes.md <<'EOF'
-          - Windows 安装与卸载改用天蓝色向导。安装时可选择目录和快捷方式，卸载时保留独立的用户数据目录。
-          - 应用内更新分两步进行。下载完成后，可选择稍后重启或立即安装。
-          - 修复讯飞恢复旧稿、按角色配音和下载链接续期，完善教材录入后的回读检查。
-          - 课文识别保留独立的 Reading Plus 章节，Word 原文对照补充中文和特殊字符字体回退。
-          - 窗口使用局部背景模糊，开屏 Logo 的移动时间调到 480 毫秒。
+          name: xiaozhu-wordtts-windows-update
+          path: update
 
-          提供 Windows x64 安装包、macOS Apple Silicon 安装包和 Linux x64 AppImage。macOS 包使用临时签名，尚未经过 Apple 公证。Windows 包尚未签名。
-          EOF
-      - name: Create draft release
+      - name: Register draft on the update server
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          UPDATE_SERVER_SSH_KEY: ${{ secrets.UPDATE_SERVER_SSH_KEY }}
+          UPDATE_SERVER_KNOWN_HOSTS: ${{ secrets.UPDATE_SERVER_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --draft --verify-tag \
-              --title "小猪 WordTTS ${RELEASE_TAG#v}" --notes-file release-notes.md
-          fi
-      - name: Upload channel assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          for channel in win osx linux; do
-            vpk upload github --repoUrl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-              --token "$GH_TOKEN" -o "dist/$channel" -c "$channel" \
-              --tag "$RELEASE_TAG" --releaseName "小猪 WordTTS ${RELEASE_TAG#v}" --merge
-          done
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          gh release edit "$RELEASE_TAG" --draft=false \
-            --title "小猪 WordTTS ${RELEASE_TAG#v}" --notes-file release-notes.md
-          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          test -n "$UPDATE_SERVER_SSH_KEY" && test -n "$UPDATE_SERVER_KNOWN_HOSTS"
+          credentials=$(mktemp -d)
+          trap 'rm -rf "$credentials"' EXIT
+          printf '%s\n' "$UPDATE_SERVER_SSH_KEY" > "$credentials/key"
+          printf '%s\n' "$UPDATE_SERVER_KNOWN_HOSTS" > "$credentials/known_hosts"
+          chmod 600 "$credentials/key"
+          options=(-o Port=11587 -i "$credentials/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$credentials/known_hosts" -o ConnectTimeout=15)
+          host=root@103.106.191.159
+          stage="$GITHUB_REF_NAME-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          directory="/var/lib/wordtts-updates/xiaozhu-wordtts/incoming/$stage"
+          # shellcheck disable=SC2029
+          ssh "${options[@]}" "$host" "install -d -m 0755 '$directory'"
+          scp "${options[@]}" update/* "$host:$directory/"
+          # shellcheck disable=SC2029
+          ssh "${options[@]}" "$host" "docker exec wordtts-update-server node /app/cli.js publish xiaozhu-wordtts '$GITHUB_REF_NAME' '$stage'"

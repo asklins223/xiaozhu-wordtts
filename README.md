@@ -40,19 +40,15 @@ open "target/release/Xiaozhu WordTTS.app"
 
 脚本生成本机签名的应用，并在 `target/release/Releases` 下产出 pkg 安装器、便携包、更新包和频道索引。应用打包桌面端和后端，首次启动时桌面端会按需启动配套后端。
 
-Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与 `powershell -File scripts/bundle-windows.ps1` 生成 AppImage 和 `XiaozhuWordTTS-win-Setup.exe`。Windows 安装向导内置安装组件。用户选好目录和所需快捷方式，点击「安装」后开始复制文件。从 Windows 设置的「已安装的应用」进入 WordTTS 卸载向导，确认后移除程序和快捷方式。默认用户数据目录独立于安装位置。Windows 桌面构建使用本机 Windows SDK 编译 GPUI 的 DirectX 着色器。Windows 和 Linux 的桌面程序仍需实机验收。
+Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与 `pwsh -NoProfile -File scripts/bundle-windows.ps1` 生成 AppImage 和 `XiaozhuWordTTS-win-Setup.exe`。Windows 安装向导内置安装组件。用户选好目录和所需快捷方式，点击「安装」后开始复制文件。从 Windows 设置的「已安装的应用」进入 WordTTS 卸载向导，确认后移除程序和快捷方式。默认用户数据目录独立于安装位置。Windows 桌面构建使用本机 Windows SDK 编译 GPUI 的 DirectX 着色器。Windows 和 Linux 的桌面程序仍需实机验收。
 
 ### 启动和版本检查
 
-启动时从本仓库根目录的 [`client-code-key.json`](client-code-key.json) 读取并校验原有客户端密钥配置，网络或配置不可用时可重试。该密钥原用于 Electron 资源解密；Rust 原生界面没有使用它加密，公开仓库中的密钥也不具备保密性。
+启动时从[更新服务器](https://103.106.191.159/asklins223/xiaozhu-wordtts/releases)读取客户端密钥和已激活的版本策略。设置中的「版本」可以手动重新检查。普通更新会显示角标，强制更新会阻止继续使用。客户端会缓存已读到的强制更新策略。
 
-启动时检查 GitHub 上的正式版本和发布策略，设置中的「版本」也可以手动重新检查。发现普通更新时，设置图标会显示角标；强制更新会阻止继续使用，只提供下载和退出操作。检查失败时，版本页会显示原因，并可重试。
+通过 Velopack 安装的 Windows 客户端可以下载增量包，完成后选择「稍后」或「重启并安装」。找不到对应的 Windows 增量包、使用便携版、运行 macOS 或 Linux 时，请使用发行方提供的安装包。
 
-在设置的「版本」页选择「下载更新」。下载完成后，可选「稍后」或「重启并安装」。重新打开应用时也能继续安装已下载的更新。当前文稿任务仍在运行时，版本页会提示任务结束后再安装。客户端优先下载差量包（只包含与上一版本的差异内容），差量包不可用时回退为完整包。首次发布的版本号与 Cargo 工作区一致。
-
-发布策略保存在 [`release/rust-update.json`](release/rust-update.json)。`mode` 设为 `force` 且 `version` 指向已发布版本时，低于该版本的应用会进入更新页面。`mode` 为 `optional` 时，可通过 `minimumSupportedVersion` 指定最低支持版本。客户端会缓存已读取的强制更新策略，离线设备无法获知之后才发布的新策略。
-
-推送与工作区版本一致的 `v<版本>` tag 会运行 GitHub Actions。工作区与浏览器回归测试运行一次，并与 macOS Apple Silicon、Windows x64、Linux x64 打包并行；测试及三个平台的更新包校验均通过后才发布正式 Release。打包时会先下载上一版本，用于生成差量更新包。Intel Mac 暂不打包。
+推送与 Cargo 工作区版本一致的 `v<版本>` tag 后，GitHub Actions 运行工作区测试并构建三个平台。Windows 构建以服务器当前激活版本为基线，从私有 CI 产物取得该版本的全量 nupkg 来生成差分。全平台安装包保留在本次 Actions 的 Artifacts 中，供手动发放。通过检查后，正式流程只上传 Windows 差分和元数据到更新服务器，登记为草稿。管理员在版本页点「设为当前」后，客户端才检查到该版本。
 
 首次发布或依赖有较大变动时，可先在默认分支手动运行一次该工作流以预热缓存，再推送版本 tag。GitHub Actions 的缓存按分支和 tag 隔离，后续 tag 可以复用默认分支缓存，不能直接复用其他 tag 的缓存。
 

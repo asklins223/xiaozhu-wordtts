@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -7,14 +8,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use ureq::Agent;
 use ureq::http::StatusCode;
+use velopack::sources::{HttpSource, UpdateSource};
 
-const REPOSITORY: &str = "asklins223/xiaozhu-wordtts";
+const UPDATE_SERVER: &str = "https://103.106.191.159/asklins223/xiaozhu-wordtts";
 const MAX_KEY_BYTES: u64 = 4_096;
 const MAX_POLICY_BYTES: u64 = 16_384;
-const BUILD_RELEASE_POLICY: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../release/rust-update.json"
-));
 
 pub(crate) const INSTALLED_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -66,7 +64,6 @@ pub(crate) struct StartupCheck {
 
 impl StartupCheck {
     pub fn new() -> Self {
-        let repository_files = format!("https://raw.githubusercontent.com/{REPOSITORY}/main");
         let agent = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(2)))
             .timeout_global(Some(Duration::from_secs(4)))
@@ -76,8 +73,8 @@ impl StartupCheck {
             .new_agent();
         Self {
             agent,
-            repository_files,
-            package_source: Some(format!("https://github.com/{REPOSITORY}")),
+            repository_files: UPDATE_SERVER.into(),
+            package_source: cfg!(target_os = "windows").then(|| UPDATE_SERVER.into()),
             policy_cache: wordtts_protocol::data_dir()
                 .ok()
                 .map(|root| root.join("rust-update-policy.json")),
@@ -104,12 +101,9 @@ impl StartupCheck {
 
     fn check_update(&self) -> Result<Option<UpdateNotice>> {
         let installed = parse_version(INSTALLED_VERSION)?;
-        let build_policy: ReleasePolicy =
-            serde_json::from_str(BUILD_RELEASE_POLICY).context("安装包的更新策略无效")?;
-        let bundled = available_update(build_policy, &installed)?;
         let policy = self
             .read_json::<ReleasePolicy>(
-                &format!("{}/release/rust-update.json", self.repository_files),
+                &format!("{}/release.json", self.repository_files),
                 MAX_POLICY_BYTES,
             )
             .and_then(|policy| {
@@ -127,12 +121,10 @@ impl StartupCheck {
                 }
                 decision
             }
-            Ok(None) => bundled,
+            Ok(None) => None,
             Err(error) => {
                 return self
                     .cached_required(&installed)
-                    .or(bundled)
-                    .filter(|notice| notice.required)
                     .map_or(Err(error), |notice| Ok(Some(notice)));
             }
         };
@@ -156,7 +148,6 @@ impl StartupCheck {
             if latest
                 .as_ref()
                 .is_none_or(|notice| notice.version < policy.version)
-                && policy.required
             {
                 latest = Some(policy.clone());
             }
@@ -179,6 +170,10 @@ impl StartupCheck {
         ensure!(
             parse_version(&info.TargetFullRelease.Version)? >= *offered,
             "发布版本已变化，请重新检查更新"
+        );
+        ensure!(
+            info.BaseRelease.is_some() && !info.DeltasToTarget.is_empty(),
+            "当前版本缺少可用的 Windows 增量包，请安装新版本的完整安装包"
         );
         manager
             .download_updates(&info, None)
@@ -213,7 +208,9 @@ impl StartupCheck {
             .check_for_updates()
             .map_err(|_| anyhow::anyhow!("无法检查更新，请检查网络"))?;
         match check {
-            velopack::UpdateCheck::UpdateAvailable(info) => {
+            velopack::UpdateCheck::UpdateAvailable(info)
+                if info.BaseRelease.is_some() && !info.DeltasToTarget.is_empty() =>
+            {
                 Ok(Some(parse_version(&info.TargetFullRelease.Version)?))
             }
             _ => Ok(None),
@@ -255,13 +252,13 @@ impl StartupCheck {
             .header("Accept", "application/json")
             .header("Cache-Control", "no-cache, no-store")
             .call()
-            .map_err(|_| anyhow::anyhow!("无法连接 GitHub，请检查网络"))?;
+            .map_err(|_| anyhow::anyhow!("无法连接更新服务器，请检查网络"))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         ensure!(
             response.status() == StatusCode::OK,
-            "GitHub 返回 HTTP {}",
+            "更新服务器返回 HTTP {}",
             response.status().as_u16()
         );
         let bytes = response
@@ -269,10 +266,10 @@ impl StartupCheck {
             .with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|_| anyhow::anyhow!("GitHub 响应读取失败或文件过大"))?;
+            .map_err(|_| anyhow::anyhow!("更新服务器响应读取失败或文件过大"))?;
         serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|_| anyhow::anyhow!("GitHub 返回的文件格式无效"))
+            .map_err(|_| anyhow::anyhow!("更新服务器返回的文件格式无效"))
     }
 }
 
@@ -310,8 +307,36 @@ fn update_offer(
 }
 
 fn update_manager(source: &str) -> std::result::Result<velopack::UpdateManager, velopack::Error> {
-    let source = velopack::sources::AutoSource::new(source);
+    let source = DeltaSource(HttpSource::new(source));
     velopack::UpdateManager::new(source, None, None)
+}
+
+#[derive(Clone)]
+struct DeltaSource(HttpSource);
+
+impl UpdateSource for DeltaSource {
+    fn get_release_feed(
+        &self,
+        channel: &str,
+        app: &velopack::bundle::Manifest,
+        staged_user_id: &str,
+    ) -> Result<velopack::VelopackAssetFeed, velopack::Error> {
+        self.0.get_release_feed(channel, app, staged_user_id)
+    }
+
+    fn download_release_entry(
+        &self,
+        asset: &velopack::VelopackAsset,
+        file: &Path,
+        progress: Option<Sender<i16>>,
+    ) -> Result<(), velopack::Error> {
+        if !asset.Type.eq_ignore_ascii_case("Delta") {
+            return Err(velopack::Error::NotSupported(
+                "仅提供 Windows 增量包".into(),
+            ));
+        }
+        self.0.download_release_entry(asset, file, progress)
+    }
 }
 
 fn validate_key(document: &KeyDocument) -> Result<()> {
@@ -415,15 +440,23 @@ mod tests {
     }
 
     #[test]
-    fn startup_key_is_read_from_repository_root_and_validated() -> Result<()> {
+    fn startup_key_is_read_from_update_server_and_validated() -> Result<()> {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        let body = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../client-code-key.json"
-        ));
-        let document: KeyDocument = serde_json::from_str(body)?;
+        let key = [11u8; 32];
+        let key_id: String = Sha256::digest(key)[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let body = json!({
+            "version": 1,
+            "algorithm": "AES-256-GCM",
+            "keyId": key_id,
+            "keyHex": key.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        })
+        .to_string();
+        let document: KeyDocument = serde_json::from_str(&body)?;
         validate_key(&document)?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
