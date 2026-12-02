@@ -22,6 +22,7 @@ if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) {
     throw "未找到 vpk，请先安装：dotnet tool install --global vpk"
 }
 $releases = Join-Path $buildDir "Releases"
-& vpk pack -u XiaozhuWordTTS -v $version --packTitle "小猪 WordTTS" --packAuthors xiaozhu -p $bundleDir -e wordtts-desktop.exe -o $releases -c win --icon (Join-Path $bundleDir "wordtts.ico")
+$splash = Join-Path (Get-Location) "crates\desktop\assets\installer-splash.png"
+& vpk pack -u XiaozhuWordTTS -v $version --packTitle "小猪 WordTTS" --packAuthors xiaozhu -p $bundleDir -e wordtts-desktop.exe -o $releases -c win --icon (Join-Path $bundleDir "wordtts.ico") --splashImage $splash --splashProgressColor "#1A73FC"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Output $releases
