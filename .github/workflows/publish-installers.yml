@@ -1,0 +1,140 @@
+name: Publish private installers
+
+on:
+  workflow_run:
+    workflows: [Build and Release 小猪 WordTTS]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '已成功完成的 tag 构建 run ID'
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: private-installers-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify source build and tag
+        id: source
+        env:
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = true
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .status == "completed" and .conclusion == "success"
+            and .head_repository.full_name == $repo
+            and .path == ".github/workflows/release.yml"
+          ' <<< "$run" >/dev/null
+          tag=$(jq -er '.head_branch | select(test("^v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$"))' <<< "$run")
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          test "$sha" = "$(jq -er .head_sha <<< "$run")"
+          {
+            echo "run_id=$SOURCE_RUN_ID"
+            echo "tag=$tag"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-windows-x64
+          path: dist/windows
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download macos build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-macos-arm64
+          path: dist/macos
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download linux build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-linux-x64
+          path: dist/linux
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Prepare release notes
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## 安装包
+
+          - Windows x64 使用 `XiaozhuWordTTS-win-Setup.exe`。
+          - macOS Apple Silicon 使用 `XiaozhuWordTTS-osx-Setup.pkg`。
+          - Linux x64 使用 `.AppImage`。
+
+          应用内更新使用 WordTTS 更新服务器。
+          EOF
+
+      - name: Attach and verify installers in GitHub Releases
+        env:
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          linux=(dist/linux/*.AppImage)
+          test "${#linux[@]}" -eq 1
+          assets=(dist/windows/XiaozhuWordTTS-win-Setup.exe dist/macos/XiaozhuWordTTS-osx-Setup.pkg "${linux[0]}")
+          for file in "${assets[@]}"; do test -s "$file"; done
+
+          release_json="$RUNNER_TEMP/private-release.json"
+          if ! gh release view "$RELEASE_TAG" --json isDraft,assets > "$release_json"; then
+            flags=(--draft --verify-tag --title "小猪 WordTTS $RELEASE_TAG" --notes-file release-notes.md)
+            if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" "${flags[@]}"
+            gh release view "$RELEASE_TAG" --json isDraft,assets > "$release_json"
+          fi
+
+          draft=$(jq -er '.isDraft | tostring' "$release_json")
+          missing=()
+          for file in "${assets[@]}"; do
+            name=${file##*/}
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            state=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .state' "$release_json")
+            existing=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' "$release_json")
+            if [[ "$state" == "uploaded" && "$existing" == "$digest" ]]; then
+              continue
+            fi
+            if [[ "$draft" == true && "$state" == starter ]]; then
+              gh release delete-asset "$RELEASE_TAG" "$name" --yes
+            elif [[ -n "$state" ]]; then
+              echo "已存在内容不同的安装包：$name" >&2
+              exit 1
+            fi
+            missing+=("$file")
+          done
+          if (( ${#missing[@]} )); then gh release upload "$RELEASE_TAG" "${missing[@]}"; fi
+
+          gh release view "$RELEASE_TAG" --json isDraft,assets > "$release_json"
+          for file in "${assets[@]}"; do
+            name=${file##*/}
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            jq -e --arg name "$name" --arg digest "$digest" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)
+            ' "$release_json" >/dev/null
+          done
+          if [[ "$draft" == true ]]; then gh release edit "$RELEASE_TAG" --draft=false; fi
+          gh release view "$RELEASE_TAG" --json url,assets --jq '{url, assets: [.assets[] | .name]}'
