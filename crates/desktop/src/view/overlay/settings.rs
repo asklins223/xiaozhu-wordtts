@@ -351,6 +351,12 @@ impl Desktop {
                 Icon::Reset,
                 palette.muted,
             ),
+            (UpdateState::Failed(error), Some(update)) => (
+                "检查失败，保留上次结果",
+                format!("可下载 v{} · {}", update.version, error),
+                Icon::Reset,
+                palette.warning,
+            ),
             (_, Some(update)) => (
                 "发现新版本",
                 format!("v{} 已发布，可以下载安装。", update.version),
