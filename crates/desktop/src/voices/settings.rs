@@ -92,27 +92,40 @@ impl Desktop {
         let roles = targets
             .into_iter()
             .map(|target| {
-                let voice = self
-                    .voice_for_target(target, &speakers)
+                let selected_voice = self.voice_for_target(target, &speakers).cloned();
+                let voice_name = selected_voice
+                    .as_ref()
                     .map_or_else(|| "选择音色".to_owned(), |voice| voice.name.clone());
+                let face = selected_voice
+                    .as_ref()
+                    .map(|voice| self.voice_face(voice, None, 26., palette, cx));
                 let selected = active == target;
                 let child = div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
                     .w_full()
                     .min_w_0()
-                    .gap(px(3.))
-                    .child(div().truncate().child(target.label(&speakers)))
+                    .children(face)
                     .child(
-                        caption(
-                            voice,
-                            if selected {
-                                palette.selected_text
-                            } else {
-                                palette.muted
-                            },
-                        )
-                        .truncate(),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(div().truncate().child(target.label(&speakers)))
+                            .child(
+                                caption(
+                                    voice_name,
+                                    if selected {
+                                        palette.selected_text
+                                    } else {
+                                        palette.muted
+                                    },
+                                )
+                                .truncate(),
+                            ),
                     );
                 self.selectable_control(
                     &target.focus_id(),

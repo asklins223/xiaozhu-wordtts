@@ -79,9 +79,10 @@ fn voice_cache_status(store: &Store) -> ExtensionItem {
     let catalog = root.join("xunfei-voices.json");
     let assets = root.join("xunfei-assets");
     let samples = root.join("desktop-cache/voice-samples");
+    let avatars = root.join("desktop-cache/voice-avatars");
     let voices = crate::speech::voices(root).len();
-    let size = directory_size(&assets) + directory_size(&samples);
-    let count = count_files(&assets) + count_files(&samples);
+    let size = directory_size(&assets) + directory_size(&samples) + directory_size(&avatars);
+    let count = count_files(&assets) + count_files(&samples) + count_files(&avatars);
     ExtensionItem {
         installed: catalog.is_file() || count > 0,
         detail: if voices == 0 {
@@ -100,6 +101,7 @@ pub fn clear_voice_cache(store: &Store) -> Result<()> {
     for path in [
         store.root.join("xunfei-assets"),
         store.root.join("desktop-cache/voice-samples"),
+        store.root.join("desktop-cache/voice-avatars"),
     ] {
         match std::fs::remove_dir_all(&path) {
             Ok(()) => {}

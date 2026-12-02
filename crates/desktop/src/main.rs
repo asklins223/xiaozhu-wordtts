@@ -239,6 +239,8 @@ impl Desktop {
                         this.catalog = catalog;
                         if this.catalog.is_empty() {
                             this.refresh_voice_catalog(cx);
+                        } else {
+                            this.prefetch_voice_avatars(false, cx);
                         }
                         if let Some(path) = this.pending_document.take() {
                             this.import(path, cx);
@@ -464,8 +466,8 @@ impl Desktop {
         self.stop_voice_preview();
         self.voice_ui.clear_avatars();
         if let Some(client) = self.client.clone() {
-            if let Err(error) = client.clear_local_voice_samples() {
-                eprintln!("清理本机样音缓存失败：{error:#}");
+            if let Err(error) = client.clear_local_voice_cache() {
+                eprintln!("清理本机音色缓存失败：{error:#}");
             }
         }
         self.change_extensions(cx, |client| client.clear_voice_cache());

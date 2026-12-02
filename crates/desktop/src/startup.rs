@@ -315,6 +315,8 @@ impl Desktop {
         }
         if self.catalog.is_empty() {
             self.refresh_voice_catalog(cx);
+        } else {
+            self.prefetch_voice_avatars(false, cx);
         }
         cx.notify();
     }

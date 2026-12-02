@@ -7,7 +7,9 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-cargo test --locked -p wordtts-protocol --test architecture
+if [[ "${WORDTTS_SKIP_BUNDLE_CHECKS:-0}" != "1" ]]; then
+    cargo test --locked -p wordtts-protocol --test architecture
+fi
 cargo build --locked --workspace --release
 build_dir="$(cd -- "${CARGO_TARGET_DIR:-target}/release" && pwd)"
 app_dir="$build_dir/Xiaozhu WordTTS.app"

@@ -40,13 +40,15 @@ Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与
 
 启动时从本仓库根目录的 [`client-code-key.json`](client-code-key.json) 读取并校验原有客户端密钥配置，网络或配置不可用时可重试。该密钥原用于 Electron 资源解密；Rust 原生界面没有使用它加密，公开仓库中的密钥也不具备保密性。
 
-启动时检查 GitHub 上的正式版本和发布策略，设置中的「版本」也可以手动重新检查。检查失败时，版本页会显示错误，并可重试。
+启动时检查 GitHub 上的正式版本和发布策略，设置中的「版本」也可以手动重新检查。发现普通更新时，设置图标会显示角标；强制更新会阻止继续使用，只提供下载和退出操作。检查失败时，版本页会显示原因，并可重试。
 
 更新使用当前系统和处理器架构对应的完整安装包。新版通过 GitHub Release 发布，下载后由用户安装。发布包附带 SHA-256 文件。首次发布的版本号与 Cargo 工作区一致。
 
 发布策略保存在 [`release/rust-update.json`](release/rust-update.json)。`mode` 设为 `force` 且 `version` 指向已发布版本时，低于该版本的应用会进入更新页面。`mode` 为 `optional` 时，可通过 `minimumSupportedVersion` 指定最低支持版本。客户端会缓存已读取的强制更新策略，离线设备无法获知之后才发布的新策略。
 
-推送与工作区版本一致的 `v<版本>` tag 会运行 GitHub Actions，在四种系统架构上测试并打包，校验文件完整后发布正式 Release。正式 Release 的最新安装包会被版本中心识别。
+推送与工作区版本一致的 `v<版本>` tag 会运行 GitHub Actions。工作区与浏览器回归测试运行一次，并与 macOS Apple Silicon、Windows x64、Linux x64 打包并行；测试及三个安装包校验均通过后才发布正式 Release。CI 缓存依赖下载和各平台已编译的发布依赖。Intel Mac 暂不打包。正式 Release 的最新安装包会被版本中心识别。
+
+首次发布或依赖有较大变动时，可先在默认分支手动运行一次该工作流以预热缓存，再推送版本 tag。GitHub Actions 的缓存按分支和 tag 隔离，后续 tag 可以复用默认分支缓存，不能直接复用其他 tag 的缓存。
 
 ## 当前操作
 

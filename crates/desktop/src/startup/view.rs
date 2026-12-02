@@ -7,7 +7,7 @@ use gpui::{
 
 use super::check::INSTALLED_VERSION;
 use super::{BootProgress, LOGO_TRAVEL, LaunchIssue, LaunchState, PAGE_REVEAL, elapsed, lerp};
-use crate::components::material::backdrop;
+use crate::components::material::{Surface, backdrop, surface};
 use crate::components::motion::{ease_in_out, ease_out, translated};
 use crate::components::timeline::progress_track;
 use crate::components::{Palette, Tone, caption};
@@ -36,7 +36,19 @@ impl Desktop {
             .flex_col()
             .overflow_hidden()
             .text_color(palette.ink)
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| tray::close_window(window)))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if matches!(
+                    this.startup.0,
+                    LaunchState::Issue {
+                        issue: LaunchIssue::RequiredUpdate(_),
+                        ..
+                    }
+                ) {
+                    cx.quit();
+                } else {
+                    tray::close_window(window);
+                }
+            }))
             .on_action(cx.listener(|this, _: &TabNext, window, cx| {
                 this.keyboard_focus = true;
                 window.focus_next(cx);
@@ -55,7 +67,7 @@ impl Desktop {
                     window.request_animation_frame();
                 }
                 shell = shell
-                    .child(self.startup_title_bar(false, 0., window, palette))
+                    .child(self.startup_title_bar(false, 0., true, window, palette))
                     .child(splash_caption(center, *progress, value, 1., palette))
                     .child(self.floating_logo(center, HERO_LOGO_SIZE, 1., 1., palette));
             }
@@ -85,19 +97,23 @@ impl Desktop {
                     )
                 };
                 shell = shell
-                    .child(self.startup_title_bar(reduced, top_alpha, window, palette))
+                    .child(self.startup_title_bar(reduced, top_alpha, true, window, palette))
                     .child(splash_caption(center, *progress, value, fade, palette))
                     .child(logo);
             }
             LaunchState::Issue { issue, opened } => {
                 let content = IssueContent::from(issue);
+                let required = content.required;
                 let time = elapsed(now, *opened, PAGE_REVEAL);
                 if time < 1. {
                     window.request_animation_frame();
                 }
-                shell = shell
-                    .child(self.startup_title_bar(true, 1., window, palette))
-                    .child(self.launch_issue(content, ease_out(time), reduced, palette, cx));
+                shell = shell.child(self.startup_title_bar(true, 1., !required, window, palette));
+                if required {
+                    shell = shell.child(div().absolute().inset_0().bg(palette.scrim));
+                }
+                shell =
+                    shell.child(self.launch_issue(content, ease_out(time), reduced, palette, cx));
             }
             LaunchState::Ready => {}
         }
@@ -108,13 +124,18 @@ impl Desktop {
         &self,
         icon_visible: bool,
         opacity: f32,
+        show_controls: bool,
         window: &Window,
         palette: Palette,
     ) -> Div {
         crate::view::title_bar_base()
             .child(self.title_bar_brand(icon_visible).opacity(opacity))
             .child(title_bar_drag(div().flex_1().h_full()))
-            .children(crate::view::window_controls(window, palette))
+            .children(
+                show_controls
+                    .then(|| crate::view::window_controls(window, palette))
+                    .flatten(),
+            )
     }
 
     fn floating_logo(
@@ -169,7 +190,22 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let primary = if let Some(url) = content.download {
+        let primary = if content.required {
+            let url = content.download.clone();
+            self.control(
+                "startup-download",
+                "下载更新",
+                Tone::Primary,
+                url.is_some(),
+                palette,
+                cx,
+                move |_, _, cx| {
+                    if let Some(url) = &url {
+                        cx.open_url(url);
+                    }
+                },
+            )
+        } else if let Some(url) = content.download {
             self.control(
                 "startup-download",
                 "下载更新",
@@ -200,8 +236,18 @@ impl Desktop {
             true,
             palette,
             cx,
-            |_, window, _| window.remove_window(),
+            |_, _, cx| cx.quit(),
         );
+        let logo = self
+            .brand
+            .clone()
+            .filter(|_| content.required)
+            .map(|image| img(image).size(px(48.)).rounded(px(12.)));
+        let panel = if content.required {
+            surface(Surface::Sheet, palette).p(px(26.))
+        } else {
+            div()
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -211,17 +257,18 @@ impl Desktop {
             .px(px(30.))
             .pb(px(60.))
             .child(translated(
-                div()
+                panel
                     .w_full()
                     .max_w(px(474.))
                     .flex()
                     .flex_col()
                     .gap(px(12.))
                     .opacity(opacity)
+                    .children(logo)
                     .child(
                         div()
-                            .text_size(px(31.))
-                            .line_height(px(38.))
+                            .text_size(px(if content.required { 23. } else { 31. }))
+                            .line_height(px(if content.required { 31. } else { 38. }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(content.title),
                     )
@@ -265,6 +312,7 @@ struct IssueContent {
     body: String,
     detail: Option<String>,
     download: Option<String>,
+    required: bool,
 }
 
 impl From<&LaunchIssue> for IssueContent {
@@ -289,7 +337,7 @@ impl From<&LaunchIssue> for IssueContent {
                     )
                 } else {
                     format!(
-                        "需要更新到 {}。当前设备的安装包暂不可用，请稍后重试。",
+                        "需要更新到 {}。当前设备的安装包暂不可用，请退出后稍后重试。",
                         update.version
                     )
                 };
@@ -298,6 +346,7 @@ impl From<&LaunchIssue> for IssueContent {
                     body,
                     detail: (!update.message.is_empty()).then(|| update.message.clone()),
                     download: update.download_url.clone(),
+                    required: true,
                 };
             }
         };
@@ -306,6 +355,7 @@ impl From<&LaunchIssue> for IssueContent {
             body: body.into(),
             detail,
             download: None,
+            required: false,
         }
     }
 }

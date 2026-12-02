@@ -352,39 +352,44 @@ impl Desktop {
         .into_iter()
         .filter(|(id, _, _, _)| *id != "open" || filename.is_some())
         .map(|(id, label, symbol, action)| {
+            let has_update = id == "settings"
+                && self
+                    .available_update
+                    .as_ref()
+                    .is_some_and(|update| !update.required);
+            let glyph = div()
+                .relative()
+                .size(px(19.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(symbol, palette.muted, 17.))
+                .when(has_update, |glyph| {
+                    glyph.child(
+                        div()
+                            .absolute()
+                            .top(px(-1.))
+                            .right(px(-2.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(palette.error)
+                            .border_1()
+                            .border_color(palette.glass),
+                    )
+                });
             with_tip(
-                self.control(
-                    id,
-                    icon(symbol, palette.muted, 17.),
-                    Tone::Quiet,
-                    can_open,
-                    palette,
-                    cx,
-                    action,
-                )
-                .w(px(34.))
-                .px_0(),
-                label,
+                self.control(id, glyph, Tone::Quiet, can_open, palette, cx, action)
+                    .w(px(34.))
+                    .px_0(),
+                if has_update {
+                    "设置中心 · 有新版本"
+                } else {
+                    label
+                },
                 palette,
             )
         })
         .collect::<Vec<_>>();
-        let update = self
-            .available_update
-            .as_ref()
-            .and_then(|update| update.download_url.clone())
-            .map(|url| {
-                self.control(
-                    "optional-update",
-                    "有新版本",
-                    Tone::Quiet,
-                    active,
-                    palette,
-                    cx,
-                    move |_, _, cx| cx.open_url(&url),
-                )
-                .rounded_full()
-            });
         let appearance = with_tip(
             self.control(
                 "appearance",
@@ -414,7 +419,6 @@ impl Desktop {
                         filename.map(|name| caption(name, palette.muted).truncate().max_w_full()),
                     ),
             ))
-            .children(update)
             .child(
                 surface(Surface::Toolbar, palette)
                     .flex()

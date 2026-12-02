@@ -21,11 +21,14 @@ use wordtts_protocol::{
     VoiceSettingsRequest, data_dir,
 };
 
+mod avatar;
+
 #[derive(Clone)]
 pub struct Client {
     endpoint: Arc<RwLock<Endpoint>>,
     root: PathBuf,
     agent: Agent,
+    avatars: Arc<avatar::AvatarCache>,
 }
 
 #[derive(Debug)]
@@ -119,6 +122,7 @@ impl Client {
             endpoint: Arc::new(RwLock::new(endpoint)),
             root: root.to_owned(),
             agent,
+            avatars: Arc::new(avatar::AvatarCache::new(root)),
         };
         let health: Health = read_json(client.send_get("/health")?)?;
         if health.version != API_VERSION {
@@ -160,7 +164,11 @@ impl Client {
         self.get_response(&format!("/voices/{id}/{}{query}", kind.as_str()))
     }
 
-    pub fn voice_avatar(&self, id: &str, job: Option<Uuid>) -> Result<image::RgbaImage> {
+    pub fn voice_avatar(&self, id: &str, url: &str, job: Option<Uuid>) -> Result<image::RgbaImage> {
+        let generation = self.avatars.generation();
+        if let Some(image) = self.avatars.load(id, url) {
+            return Ok(image);
+        }
         let mut response = success(self.voice_asset(id, VoiceAssetKind::Avatar, job)?)?;
         let bytes = response
             .body_mut()
@@ -174,7 +182,9 @@ impl Client {
         limits.max_image_height = Some(4096);
         limits.max_alloc = Some(96 * 1024 * 1024);
         reader.limits(limits);
-        Ok(reader.decode()?.thumbnail(144, 144).into_rgba8())
+        let image = reader.decode()?.thumbnail(144, 144).into_rgba8();
+        self.avatars.save(id, url, &image, generation);
+        Ok(image)
     }
 
     pub fn voice_sample(&self, voice: &Voice, job: Option<Uuid>) -> Result<PathBuf> {
@@ -210,8 +220,9 @@ impl Client {
         self.post("/extensions/asr/install", &())
     }
 
-    /// 清掉本机样音缓存；音色目录刷新后 URL 可能变化，旧样音必须一并丢弃。
-    pub fn clear_local_voice_samples(&self) -> Result<()> {
+    /// 清掉本机音色缩略图和样音；仍在进行中的下载不能重新写入旧缓存。
+    pub fn clear_local_voice_cache(&self) -> Result<()> {
+        self.avatars.clear()?;
         let directory = self.root.join("desktop-cache").join("voice-samples");
         if directory.is_dir() {
             std::fs::remove_dir_all(&directory)

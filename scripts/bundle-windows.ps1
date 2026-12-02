@@ -1,7 +1,9 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)
-cargo test --locked -p wordtts-protocol --test architecture
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($env:WORDTTS_SKIP_BUNDLE_CHECKS -ne "1") {
+    cargo test --locked -p wordtts-protocol --test architecture
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 cargo build --locked --workspace --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $buildDir = if ($env:CARGO_TARGET_DIR) { Join-Path $env:CARGO_TARGET_DIR "release" } else { Join-Path (Get-Location) "target\release" }

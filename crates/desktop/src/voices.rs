@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Div, Entity, ObjectFit, RenderImage, ScrollStrategy, Subscription,
+    AnyElement, Context, Div, Entity, ObjectFit, ScrollStrategy, Subscription,
     UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
 };
 use uuid::Uuid;
@@ -13,9 +11,10 @@ use wordtts_protocol::{
 
 use crate::components::segmented::Segmented;
 use crate::components::text_editor::TextEditor;
-use crate::components::{Icon, Palette, Tone, caption, icon, image_frame, with_tip};
+use crate::components::{Icon, Palette, Tone, caption, icon, with_tip};
 use crate::{Desktop, Player};
 
+mod avatars;
 mod settings;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -86,7 +85,7 @@ pub(crate) struct VoiceState {
     refreshing: bool,
     pub(crate) sync_failed: bool,
     sync_updated: bool,
-    avatar: HashMap<(String, String), Option<Arc<RenderImage>>>,
+    avatars: avatars::Avatars,
     preview_id: Option<String>,
     preview: Option<Player>,
     preview_revision: u64,
@@ -108,7 +107,7 @@ impl Default for VoiceState {
             refreshing: false,
             sync_failed: false,
             sync_updated: false,
-            avatar: HashMap::new(),
+            avatars: avatars::Avatars::default(),
             preview_id: None,
             preview: None,
             preview_revision: 0,
@@ -172,6 +171,7 @@ impl Desktop {
     }
 
     pub(crate) fn begin_voice_picker(&mut self, target: VoiceTarget, cx: &mut Context<Self>) {
+        self.prefetch_voice_avatars(true, cx);
         self.voice_ui.query.clear();
         self.voice_ui.filter = VoiceFilter::All;
         self.voice_ui.error = None;
@@ -221,13 +221,13 @@ impl Desktop {
         Self::request(
             cx,
             move || client.refresh_voices(),
-            |this, result, _| {
+            |this, result, cx| {
                 this.voice_ui.refreshing = false;
                 match result {
                     Ok(voices) => {
                         this.catalog = voices;
                         this.voice_ui.sync_updated = true;
-                        this.voice_ui.avatar.retain(|_, image| image.is_some());
+                        this.prefetch_voice_avatars(false, cx);
                     }
                     Err(_) => this.voice_ui.sync_failed = true,
                 }
@@ -312,50 +312,7 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let avatar_url = voice.avatar_url.clone().or_else(|| {
-            self.catalog
-                .iter()
-                .find(|candidate| candidate.id == voice.id)
-                .and_then(|candidate| candidate.avatar_url.clone())
-        });
-        let image = avatar_url.as_ref().and_then(|url| {
-            let key = (voice.id.clone(), url.clone());
-            if let Some(image) = self.voice_ui.avatar.get(&key) {
-                return image.clone();
-            }
-            let client = self.client.clone()?;
-            self.voice_ui.avatar.insert(key.clone(), None);
-            let id = voice.id.clone();
-            let retry_key = key.clone();
-            Self::request(
-                cx,
-                move || client.voice_avatar(&id, job),
-                move |this, result, cx| {
-                    if let Ok(pixels) = result {
-                        this.voice_ui.avatar.insert(key, Some(image_frame(pixels)));
-                        cx.notify();
-                    } else {
-                        let executor = cx.background_executor().clone();
-                        cx.spawn(async move |this, cx| {
-                            executor.timer(Duration::from_secs(2)).await;
-                            let _ = this.update(cx, |this, cx| {
-                                if this
-                                    .voice_ui
-                                    .avatar
-                                    .get(&retry_key)
-                                    .is_some_and(|image| image.is_none())
-                                {
-                                    this.voice_ui.avatar.remove(&retry_key);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    }
-                },
-            );
-            None
-        });
+        let image = self.voice_avatar_image(voice, job, cx);
         let marker = voice
             .name
             .trim_start_matches("英语-")
@@ -1040,7 +997,11 @@ mod tests {
 }
 
 impl VoiceState {
+    pub(crate) fn stop_avatar_prefetch(&mut self) {
+        self.avatars.cancel_queued();
+    }
+
     pub(crate) fn clear_avatars(&mut self) {
-        self.avatar.clear();
+        self.avatars.clear();
     }
 }

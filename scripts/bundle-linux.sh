@@ -2,7 +2,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-cargo test --locked -p wordtts-protocol --test architecture
+if [[ "${WORDTTS_SKIP_BUNDLE_CHECKS:-0}" != "1" ]]; then
+    cargo test --locked -p wordtts-protocol --test architecture
+fi
 cargo build --locked --workspace --release
 build_dir="${CARGO_TARGET_DIR:-target}/release"
 bundle_dir="$build_dir/xiaozhu-wordtts-linux"

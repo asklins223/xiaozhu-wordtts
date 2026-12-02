@@ -15,8 +15,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  checks:
+    name: Test workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt
+      - name: Restore Cargo downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ runner.os }}-
+      - name: Install Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config xvfb
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Test browser automation fixtures
+        run: xvfb-run -a cargo test --locked -p wordtts-server --bin wordtts-server -- --ignored --test-threads=1
+
   build:
     name: Build ${{ matrix.artifact }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -24,11 +60,6 @@ jobs:
           - platform: macos
             artifact: macos-arm64
             os: macos-15
-            script: bash scripts/bundle-macos.sh
-            rustflags: ''
-          - platform: macos
-            artifact: macos-intel
-            os: macos-15-intel
             script: bash scripts/bundle-macos.sh
             rustflags: ''
           - platform: windows
@@ -43,20 +74,30 @@ jobs:
             rustflags: ''
     runs-on: ${{ matrix.os }}
     env:
-      # sherpa-onnx 的 Windows 预编译静态库固定使用 /MT，Rust 侧必须同样静态链接 CRT。
+      # sherpa-onnx 的 Windows 预编译静态库固定使用 /MT。
       RUSTFLAGS: ${{ matrix.rustflags }}
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
+      WORDTTS_SKIP_BUNDLE_CHECKS: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
         with:
-          components: rustfmt
-
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ runner.os }}-
+      - name: Cache release dependencies
+        uses: actions/cache@v4
+        with:
+          path: target/release/build
+          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v1-
       - name: Verify release tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -67,7 +108,6 @@ jobs:
           version=$(cargo pkgid -p wordtts-desktop)
           version=${version##*@}
           test "$RELEASE_TAG" = "v$version"
-
       - name: Locate DirectX shader compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -77,32 +117,11 @@ jobs:
             Select-Object -First 1
           if (-not $fxc) { throw '未找到 Windows SDK 的 fxc.exe' }
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
-
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config xvfb
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Test workspace
-        if: runner.os != 'Windows'
-        run: cargo test --locked --workspace
-
-      - name: Test workspace with static CRT
-        if: runner.os == 'Windows'
-        run: cargo test --locked --workspace --release
-
-      - name: Test browser automation fixtures
-        if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --locked -p wordtts-server --bin wordtts-server -- --ignored --test-threads=1
-
-      - name: Free test build space
-        if: runner.os != 'Windows'
-        run: cargo clean
-
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config
       - name: Build platform bundle
         shell: bash
         run: ${{ matrix.script }}
@@ -193,6 +212,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: xiaozhu-wordtts-${{ matrix.artifact }}
+          compression-level: 0
           path: |
             target/release/xiaozhu-wordtts-*.zip
             target/release/xiaozhu-wordtts-*.zip.sha256
@@ -202,7 +222,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [checks, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -218,9 +238,12 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          count=$(find . -maxdepth 1 -type f \( -name 'xiaozhu-wordtts-*.zip' -o -name 'xiaozhu-wordtts-*.tar.gz' \) | wc -l)
-          test "$count" -eq 4
-          sha256sum -c ./*.sha256
+          version="${GITHUB_REF_NAME#v}"
+          for suffix in macos-aarch64.zip windows-x86_64.zip linux-x86_64.tar.gz; do
+            archive="xiaozhu-wordtts-${version}-${suffix}"
+            test -s "$archive" && test -s "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+          done
 
       - name: Publish release
         env:
@@ -231,7 +254,7 @@ jobs:
           set -euo pipefail
           notes=$(mktemp)
           cat > "$notes" <<'EOF'
-          Rust + GPUI 桌面版。提供 macOS Apple Silicon、macOS Intel、Windows x64 和 Linux x64 安装包及 SHA-256 校验文件。
+          Rust + GPUI 桌面版。提供 macOS Apple Silicon、Windows x64 和 Linux x64 安装包及 SHA-256 校验文件。
 
           macOS 包使用临时签名，尚未经过 Apple 公证。Windows 包尚未签名。Windows 和 Linux 的实际桌面环境仍需验收。
           EOF

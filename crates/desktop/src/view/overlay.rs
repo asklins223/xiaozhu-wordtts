@@ -59,6 +59,7 @@ impl Desktop {
             }
             Overlay::Voices(target) => {
                 self.stop_voice_preview();
+                self.voice_ui.stop_avatar_prefetch();
                 if std::mem::take(&mut self.return_to_settings) {
                     self.overlay = Some(Overlay::ReadingSettings);
                 }
