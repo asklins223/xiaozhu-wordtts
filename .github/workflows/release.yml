@@ -159,7 +159,10 @@ jobs:
           test -n "$(find "$dir" -maxdepth 1 -name '*-full.nupkg' -print -quit)"
           case "${{ matrix.platform }}" in
             macos) test -n "$(find "$dir" -maxdepth 1 -name '*.pkg' -print -quit)" ;;
-            windows) test -n "$(find "$dir" -maxdepth 1 -name '*-Setup.exe' -print -quit)" ;;
+            windows)
+              test -n "$(find "$dir" -maxdepth 1 -name '*-Setup.exe' -print -quit)"
+              test -s "$dir/xiaozhu-wordtts-setup.exe"
+              ;;
             linux) test -n "$(find "$dir" -maxdepth 1 -name '*.AppImage' -print -quit)" ;;
           esac
           ls -la "$dir"
@@ -212,7 +215,7 @@ jobs:
           cat > release-notes.md <<'EOF'
           Rust + GPUI 桌面版，支持增量更新。
 
-          - Windows x64：Setup.exe 安装器（含便携 zip）
+          - Windows x64：毛玻璃安装器（背后真实桌面模糊），内部静默运行 Setup.exe（含便携 zip）
           - macOS Apple Silicon：pkg 安装器（含便携 zip）
           - Linux x64：自更新 AppImage
 

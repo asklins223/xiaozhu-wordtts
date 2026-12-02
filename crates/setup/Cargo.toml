@@ -1,0 +1,10 @@
+[package]
+name = "wordtts-setup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui = { package = "gpui-ce", version = "=0.2.2" }
+gpui_platform = { package = "gpui_ce_platform", version = "=0.1.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -1,4 +1,4 @@
-# 小猪 WordTTS 架构与代码规范
+# WordTTS Rust 架构与代码规范
 
 ## 进程与依赖
 
@@ -6,9 +6,10 @@
 | --- | --- | --- |
 | `wordtts-desktop` | GPUI 窗口、用户操作、展示状态、文件选择与 MP3 播放 | `main` 组装窗口与工作流，`view` 绘制界面，`client` 处理 HTTP 与本机服务发现。`startup/` 管理启动检查与开屏。`review`、`voices` 和 `system_input` 管理相应的界面状态。 |
 | `wordtts-protocol` | `/api/v1` 请求与响应、文稿与任务类型、两端一致的取值和状态定义 | `review` 定义原文定位、题目和音频片段关系，`system_input` 定义录入计划、进度和回执。运行与构建依赖限于 `serde`、`uuid` 和本机目录定位所用的 `directories`。 |
+| `wordtts-setup` | Windows 毛玻璃安装器外壳，静默拉起 Velopack Setup | `main` 打开真模糊小窗、展示品牌与进度，找到同目录 Setup.exe 后以 `--silent` 执行并等待退出。 |
 | `wordtts-server` | 文稿解析、任务持久化、讯飞合成、录音识别、MP3 交付和平台录入 | `main` 装配 Axum、`source` 解析文档、`jobs` 管理生成、`store` 保存任务。`audio_import` 管理本机录音与匹配，`speech` 和 `system_input` 对接外部平台。 |
 
-桌面端和后端分别依赖 `wordtts-protocol`。本机安装包包含两个可执行文件。桌面端通过 `Client` 发现或启动后端，经环回 HTTP 上传源文件、获取结构化数据、读取图片或下载音频。任务目录由后端读写，桌面端拥有自己的偏好和播放缓存。
+桌面端和后端分别依赖 `wordtts-protocol`。本机安装包包含两个可执行文件；Windows 另有不依赖协议的安装器外壳。桌面端通过 `Client` 发现或启动后端，经环回 HTTP 上传源文件、获取结构化数据、读取图片或下载音频。任务目录由后端读写，桌面端拥有自己的偏好和播放缓存。
 
 桌面端共享组件位于 `crates/desktop/src/components/`。`material` 定义浅色与深色材质，`segmented` 依据实际布局绘制选中底板，`motion` 提供可重定向的过渡，`timeline` 绘制进度与试听波形。桌面端采用支持 Metal、DirectX 和 WGPU 背景滤镜的 GPUI Community Edition。`frosted_edge` 复用同一套逻辑像素尺寸和模糊参数，绘制播放器下方的滚动底边。弹层管理位于 `view/overlay/`，试听控制台位于 `view/playback.rs`。播放时波形作为独立视图按显示帧刷新，文稿和列表继续使用各自的更新节奏。
 
@@ -39,7 +40,7 @@
 
 ## 文件与目录检查
 
-每个代码文件最多 **1500 个物理行**，空行、注释和末尾无换行的内容都计入。规则适用于 本仓库手写源码、脚本和测试。内嵌的 JavaScript 或 HTML 随所在文件计数。构建产物、文档、静态资源和依赖锁文件不计入。
+每个代码文件最多 **1500 个物理行**，空行、注释和末尾无换行的内容都计入。规则适用于 `wordtts-rust/` 手写源码、脚本和测试。内嵌的 JavaScript 或 HTML 随所在文件计数。构建产物、文档、静态资源和依赖锁文件不计入。
 
 每个目录最多 **12 个直属代码文件**，子目录独立统计。新建文件时先检查同职责的现有模块。目录变拥挤时按功能建立子目录，模块入口保留在父级。以启动相关的 `startup/check.rs` 和 `startup/view.rs`、平台录入的 `system_input/paper.rs` 和 `system_input/textbook.rs` 为例。文件接近行数上限时，沿可独立说明的职责拆分。引入新的源文件类型或调整 crate 划分时，同步更新规范和架构测试。
 

@@ -54,7 +54,7 @@ fn check_directory(
     if file_count > MAX_FILES_PER_DIRECTORY {
         let relative = directory.strip_prefix(root).unwrap_or(directory);
         let label = if relative.as_os_str().is_empty() {
-            "项目根目录/".to_owned()
+            "wordtts-rust/".to_owned()
         } else {
             format!("{}/", relative.display())
         };
@@ -119,7 +119,12 @@ fn workspace_metadata(root: &Path) -> Result<Metadata, Box<dyn Error>> {
 fn desktop_and_server_depend_only_on_the_protocol_locally() -> Result<(), Box<dyn Error>> {
     let root = workspace_root()?;
     let metadata = workspace_metadata(&root)?;
-    let crate_names = BTreeSet::from(["wordtts-desktop", "wordtts-protocol", "wordtts-server"]);
+    let crate_names = BTreeSet::from([
+        "wordtts-desktop",
+        "wordtts-protocol",
+        "wordtts-server",
+        "wordtts-setup",
+    ]);
     assert_eq!(
         metadata
             .packages
@@ -156,7 +161,8 @@ fn desktop_and_server_depend_only_on_the_protocol_locally() -> Result<(), Box<dy
                 _ => {}
             }
         }
-        if name != "wordtts-protocol" {
+        // 安装器只负责拉起静默安装，不参与业务协议。
+        if !matches!(name, "wordtts-protocol" | "wordtts-setup") {
             assert!(uses_protocol, "{name} 应依赖工作区的共享协议");
         }
     }

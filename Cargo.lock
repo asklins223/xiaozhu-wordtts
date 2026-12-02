@@ -8770,6 +8770,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wordtts-setup"
+version = "0.1.3"
+dependencies = [
+ "gpui-ce",
+ "gpui_ce_platform",
+ "image",
+]
+
+[[package]]
 name = "write-fonts"
 version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

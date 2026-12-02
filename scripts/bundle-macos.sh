@@ -55,7 +55,7 @@ pack_dir="$stage_dir/pack"
 mkdir -p "$pack_dir"
 mv -- "$staged_app" "$pack_dir/"
 vpk pack -u XiaozhuWordTTS -v "$version" --packTitle "小猪 WordTTS" --packAuthors xiaozhu \
-    -p "$pack_dir" -o "$releases_dir" -c osx
+    -p "$pack_dir/Xiaozhu WordTTS.app" -e wordtts-desktop -o "$releases_dir" -c osx
 if [[ -e "$app_dir" ]]; then
     mv -- "$app_dir" "$previous_app"
 fi

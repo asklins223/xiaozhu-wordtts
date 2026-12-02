@@ -25,4 +25,7 @@ $releases = Join-Path $buildDir "Releases"
 $splash = Join-Path (Get-Location) "crates\desktop\assets\installer-splash.png"
 & vpk pack -u XiaozhuWordTTS -v $version --packTitle "小猪 WordTTS" --packAuthors xiaozhu -p $bundleDir -e wordtts-desktop.exe -o $releases -c win --icon (Join-Path $bundleDir "wordtts.ico") --splashImage $splash --splashProgressColor "#1A73FC"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$glass = Join-Path $buildDir "wordtts-setup.exe"
+if (-not (Test-Path $glass)) { throw "未找到玻璃安装器 wordtts-setup.exe" }
+Copy-Item $glass (Join-Path $releases "xiaozhu-wordtts-setup.exe") -Force
 Write-Output $releases
