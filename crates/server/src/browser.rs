@@ -43,6 +43,7 @@ struct Cdp {
 struct NetworkRequest {
     method: String,
     response_url: Option<String>,
+    request: Value,
 }
 
 pub struct Page<'a> {
@@ -130,7 +131,11 @@ impl Browser {
         cdp.call(Some(&session), "Page.enable", json!({}))?;
         cdp.call(Some(&session), "Runtime.enable", json!({}))?;
         cdp.call(Some(&session), "DOM.enable", json!({}))?;
-        cdp.call(Some(&session), "Network.enable", json!({}))?;
+        cdp.call(
+            Some(&session),
+            "Network.enable",
+            json!({"maxPostDataSize": 128 * 1024}),
+        )?;
         // 旧版在每次会话建立后统一声明中文语言环境，页面表单和提示才与用户一致。
         cdp.call(
             Some(&session),
@@ -505,7 +510,7 @@ impl<'a> Page<'a> {
     /// 返回 `true` 表示回读已一致；输入框走原生 setter，contenteditable
     /// 不再直接写 `textContent`（那只会制造 DOM 假值，编辑器状态仍是旧的）。
     /// 把选区精确铺满目标控件（输入框用 select()，富文本用 Range）。
-    fn select_all_in(&mut self, expression: &str) -> Result<()> {
+    pub(crate) fn select_all_in(&mut self, expression: &str) -> Result<()> {
         let selected = format!(
             r#"(() => {{ const el = ({expression}); if (!el) return false; if ('value' in el) {{ el.focus(); el.select(); return true; }} el.focus(); const range = document.createRange(); range.selectNodeContents(el); const selection = window.getSelection(); if (!selection) return false; selection.removeAllRanges(); selection.addRange(range); return true; }})()"#
         );
@@ -588,16 +593,22 @@ impl<'a> Page<'a> {
         self.press_control_key("Backspace", 8)
     }
 
-    pub fn press_arrow_right(&mut self) -> Result<()> {
-        self.press_control_key("ArrowRight", 39)
-    }
-
     pub fn press_tab(&mut self) -> Result<()> {
         self.press_control_key("Tab", 9)
     }
 
     pub fn insert_text(&mut self, text: &str) -> Result<()> {
         self.call("Input.insertText", json!({"text": text}))?;
+        Ok(())
+    }
+
+    pub(crate) fn release_modified_pointer(&mut self, x: f64, y: f64) -> Result<()> {
+        let modifiers = if cfg!(target_os = "macos") { 4 } else { 2 };
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers}),
+        )?;
+        self.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1, "modifiers": modifiers}))?;
         Ok(())
     }
 
@@ -632,11 +643,28 @@ impl<'a> Page<'a> {
         self.cdp.requests.clear();
     }
 
+    pub(crate) fn awaiting_observed_response(&self) -> bool {
+        !self.cdp.requests.is_empty()
+    }
+
     pub fn observed_json(
         &mut self,
         methods: &[&str],
         url_matches: impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, Value)>> {
+        Ok(self
+            .observed_json_with_request(methods, url_matches, false)?
+            .into_iter()
+            .map(|(url, body, _)| (url, body))
+            .collect())
+    }
+
+    pub(crate) fn observed_json_with_request(
+        &mut self,
+        methods: &[&str],
+        url_matches: impl Fn(&str) -> bool,
+        capture_request: bool,
+    ) -> Result<Vec<(String, Value, Value)>> {
         self.call(
             "Runtime.evaluate",
             json!({"expression": "1", "returnByValue": true}),
@@ -667,6 +695,7 @@ impl<'a> Page<'a> {
                             NetworkRequest {
                                 method: method.to_owned(),
                                 response_url: None,
+                                request: if capture_request { json!({"headers": request["headers"], "postData": request["postData"]}) } else { Value::Null },
                             },
                         );
                     }
@@ -687,7 +716,7 @@ impl<'a> Page<'a> {
                             self.call("Network.getResponseBody", json!({"requestId": request_id}))
                         && let Some(body) = decode_json_body(&result)
                     {
-                        bodies.push((url, body));
+                        bodies.push((url, body, request.request));
                     }
                 }
                 Some("Network.loadingFailed") => {

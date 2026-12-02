@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use hound::{SampleFormat, WavSpec, WavWriter};
-use wordtts_protocol::VoiceParams;
+use wordtts_protocol::{
+    Job, Language, Manuscript, Segment, SourceFormat, Stage, VoiceParams, VoiceSettings,
+};
 
 use super::page;
 use super::plan::{Item, Row, plan};
@@ -18,21 +20,22 @@ const HTML: &str = r#"<!doctype html><meta charset="utf-8">
 body{margin:0;font:14px sans-serif}
 .ssml-editor{min-height:160px;border:1px solid #ccc;margin:60px 10px 10px}
 .fixed{position:fixed;top:40px;left:40px;width:420px;height:360px;background:#fff;border:1px solid #999;z-index:10}
+.draft{position:fixed;inset:0;z-index:40;background:#eee;display:grid;place-items:center}
 input.w-12{width:60px}
 </style>
 <script>
-document.cookie = 'uid=1001';
+window.getCookie = name => name === 'uid' ? '1001' : '';
 window.getSessid = () => 'mock-sessid';
 </script>
-<div class="ssml-editor" contenteditable="true" spellcheck="false"></div>
-<button onclick="togglePanel()">多人配音</button>
+<div class="ssml-editor" contenteditable="true" spellcheck="false"><p>Earlier draft.</p></div>
+<button id="voices" disabled onclick="togglePanel()">多人配音</button>
 <button onclick="insertPause()">2s</button>
 <button onclick="document.querySelector('.ant-modal').style.display='block'">生成音频</button>
 <div class="ant-modal" style="display:none">
   <label><input type="radio" name="format" checked>WAV</label>
   <label><input id="mp3" type="radio" name="format">MP3</label>
   <div><span>AI标识</span><div role="switch" aria-checked="false" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked')==='true'?'false':'true')" style="display:inline-block;width:36px;height:18px;border:1px solid #999;border-radius:9px;cursor:pointer"></div></div>
-  <button onclick="if(document.querySelector('#mp3').checked){this.parentElement.style.display='none';generate()}">确认合成</button>
+  <button onclick="if(document.querySelector('#mp3').checked){generate();setTimeout(()=>this.parentElement.style.display='none',950)}">确认合成</button>
 </div>
 <div class="fixed" id="panel" style="display:none">
   <input placeholder="搜索主播 / 标签">
@@ -49,6 +52,38 @@ window.getSessid = () => 'mock-sessid';
 const editor = document.querySelector('.ssml-editor');
 let picked = null;
 let savedRange = null;
+const queue = new Set();
+let toolbarTimer;
+let confirmCount = 0;
+const voiceButton = document.querySelector('#voices');
+const updateToolbar = () => {
+  voiceButton.disabled = true;
+  clearTimeout(toolbarTimer);
+  toolbarTimer = setTimeout(() => {
+    const selection = window.getSelection();
+    voiceButton.disabled = !(queue.size || (selection && !selection.isCollapsed && editor.contains(selection.anchorNode)));
+  }, 180);
+};
+document.addEventListener('selectionchange', updateToolbar);
+document.addEventListener('pointerup', event => {
+  if (!(event.metaKey || event.ctrlKey)) return;
+  const row = event.target.closest('.ssml-editor p');
+  if (!row || window.getSelection().isCollapsed) return;
+  queue.add(row);
+  row.classList.add('msq-pending-range');
+  updateToolbar();
+});
+function clearQueue() {
+  queue.forEach(row => row.classList.remove('msq-pending-range'));
+  queue.clear();
+}
+setTimeout(() => {
+  const overlay = document.createElement('div');
+  overlay.className = 'draft';
+  overlay.innerHTML = '<section><h2>检测到本地编辑缓存</h2><div>是否清空本地编辑缓存？</div><button>恢复本地缓存</button> <button>清空缓存</button></section>';
+  overlay.querySelector('button:last-child').onclick = () => setTimeout(() => { window.__clearedDraft = true; overlay.remove(); }, 230);
+  document.body.appendChild(overlay);
+}, 350);
 const esc = value => value.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function rebuild() {
   const rows = editor.innerText.split('\n').map(s => s.trim()).filter(Boolean);
@@ -65,17 +100,21 @@ function togglePanel() {
   }
 }
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') document.getElementById('panel').style.display = 'none';
+  if (event.key === 'Escape') {
+    document.getElementById('panel').style.display = 'none';
+    clearQueue();
+  }
 });
 function pick(el) { picked = { id: el.dataset.speakerId, name: el.dataset.name }; }
 function applyVoice() {
   if (!picked) return;
   const params = Array.from(document.querySelectorAll('#panel input.w-12')).map(input => input.value);
   const selected = savedRange ? savedRange.cloneContents().textContent : (window.getSelection()?.toString() || '');
-  if (!selected) return;
-  for (const paragraph of Array.from(editor.querySelectorAll('p'))) {
+  if (!selected && !queue.size) return;
+  const selectedRows = queue.size ? Array.from(queue) : Array.from(editor.querySelectorAll('p')).filter(row => selected.includes(row.textContent));
+  window.__queueUsed = (window.__queueUsed || 0) + (queue.size > 0 ? 1 : 0);
+  for (const paragraph of selectedRows) {
     const text = paragraph.textContent;
-    if (!selected.includes(text)) continue;
     paragraph.innerHTML = '';
     const outer = document.createElement('span');
     outer.className = 'ssml-text-mark-speaker';
@@ -89,6 +128,7 @@ function applyVoice() {
     outer.appendChild(inner);
     paragraph.appendChild(outer);
   }
+  clearQueue();
   document.getElementById('panel').style.display = 'none';
 }
 function insertPause() {
@@ -106,9 +146,11 @@ function insertPause() {
   paragraph.appendChild(pause);
 }
 function generate() {
+  confirmCount++;
   const paragraphs = Array.from(editor.querySelectorAll('p'));
   window.__report = {
-    rows: paragraphs.length,
+    rows: paragraphs.length, draftDismissed: window.__clearedDraft === true,
+    queueUsed: window.__queueUsed, confirmCount,
     marks: paragraphs.map(p => {
       const mark = p.querySelector('.ssml-text-mark-speaker');
       return mark ? {
@@ -123,8 +165,11 @@ function generate() {
   };
   window.__fetchState = 'pending';
   try {
-    fetch('/video-api/synth/makeMultipleSpeakerWork', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({worksId: 'mock-1'})})
-      .then(response => { window.__fetchState = `HTTP ${response.status}`; })
+    fetch('/video-api/synth/makeMultipleSpeakerWork', {method:'POST', headers:{'Content-Type':'application/json',authorization:'fixture-request-token'}, body: JSON.stringify({worksId: 'mock-1',base:{appid:'fixture-app',channelId:4096,osid:7,userId:'1001'}})})
+      .then(response => {
+        window.__fetchState = `HTTP ${response.status}`;
+        setTimeout(() => fetch('/video-api/synth/order_gen', {method:'POST', body:'{}'}), 1400);
+      })
       .catch(error => { window.__fetchState = String(error); });
   } catch (error) {
     window.__fetchState = `threw: ${error}`;
@@ -212,15 +257,28 @@ fn serve_connection(
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
+    if path == "/expired.mp3"
+        || (path.ends_with("qry_works_synth_list")
+            && !request.to_ascii_lowercase().contains("x-channel-no: 4096"))
+    {
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let (content_type, body) = if request.starts_with("POST /video-api/synth/get_work_sign_url") {
         (
             "application/json",
-            String::from(r#"{"code":"200","data":{}}"#),
+            format!(r#"{{"code":"200","data":{{"url":"{origin}/merged.mp3"}}}}"#),
         )
     } else if request.starts_with("POST /video-api/synth/makeMultipleSpeakerWork") {
         (
             "application/json",
-            r#"{"retCode":200,"worksId":"mock-1"}"#.to_owned(),
+            r#"{"retCode":200,"tempWorksId":"temp-mock-1"}"#.to_owned(),
+        )
+    } else if request.starts_with("POST /video-api/synth/order_gen") {
+        (
+            "application/json",
+            r#"{"code":0,"data":{"payOrder":{"worksId":"mock-1"}}}"#.to_owned(),
         )
     } else if request.starts_with("GET /video-api/synth/qry_works_synth_list")
         || request.starts_with("POST /video-api/synth/qry_works_synth_list")
@@ -228,7 +286,7 @@ fn serve_connection(
         (
             "application/json",
             format!(
-                r#"{{"code":"200","data":{{"userWorksList":[{{"id":"mock-1","audioUrl":"{origin}/merged.mp3"}}]}}}}"#
+                r#"{{"code":"200","data":{{"userWorksList":[{{"id":"unrelated","audioUrl":"{origin}/other.mp3"}},{{"id":"mock-1","audioUrl":"{origin}/expired.mp3"}}]}}}}"#
             ),
         )
     } else if path == "/merged.mp3" {
@@ -321,7 +379,7 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
     let fixture = Fixture::start(bytes)?;
 
     let amanda = Row {
-        text: "Hello world".into(),
+        text: "Hello world!".into(),
         label: "默认女声".into(),
         voice_id: "xunfei:common:10001009".into(),
         voice_name: "英语-Amanda".into(),
@@ -332,7 +390,7 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
         },
     };
     let george = Row {
-        text: "Good morning".into(),
+        text: "It’s 6:30 pm.".into(),
         label: "默认男声".into(),
         voice_id: "xunfei:common:10001011".into(),
         voice_name: "英语-George".into(),
@@ -342,9 +400,13 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
             volume: 65,
         },
     };
+    let final_row = Row {
+        text: "Good night!".into(),
+        ..amanda.clone()
+    };
     let works = plan(vec![
         Item::new(1, vec![amanda])?,
-        Item::new(2, vec![george.clone()])?,
+        Item::new(2, vec![george, final_row])?,
     ])?;
     let work = works.first().context("缺少作品")?.clone();
     let root = directory.path().join("state");
@@ -357,9 +419,10 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
         uuid::Uuid::new_v4(),
         &|| Ok(true),
         &fixture.url,
-        |page| {
+        |page, request_context| {
             works_id = page::prepare_and_submit(
                 page,
+                request_context,
                 &work,
                 &|| Ok(true),
                 |_| Ok(()),
@@ -373,10 +436,10 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
                 anyhow::anyhow!("{error:#}; fixture state: {state}; requests: {requests:?}")
             })?;
             let report = page.eval("window.__report")?;
-            assert_eq!(
-                report.get("rows").and_then(serde_json::Value::as_u64),
-                Some(2)
-            );
+            assert_eq!(report["rows"], 3);
+            assert_eq!(report["draftDismissed"], true);
+            assert_eq!(report["queueUsed"], 1);
+            assert_eq!(report["confirmCount"], 1);
             let marks = report
                 .get("marks")
                 .and_then(serde_json::Value::as_array)
@@ -387,7 +450,8 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
             assert_eq!(marks[1]["rate"], "35");
             assert_eq!(marks[1]["pitch"], "55");
             assert_eq!(marks[1]["volume"], "65");
-            assert_eq!(marks[1]["text"], "Good morning");
+            assert_eq!(marks[1]["text"], "It’s 6:30 pm.");
+            assert_eq!(marks[2]["id"], "sp-amanda");
             let pauses = report
                 .get("pauses")
                 .and_then(serde_json::Value::as_array)
@@ -395,20 +459,108 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
             assert_eq!(pauses.len(), 1);
             assert_eq!(pauses[0], "2000");
             let output = directory.path().join("download.mp3");
-            crate::speech::xunfei::download_work_audio(page, &works_id, &output, &|| Ok(true))?;
+            crate::speech::xunfei::download_work_audio(
+                page,
+                request_context,
+                &works_id,
+                &output,
+                &|| Ok(true),
+            )?;
             merged = Some(output);
             Ok(())
         },
     )?;
     assert_eq!(works_id, "mock-1");
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|line| line.contains("makeMultipleSpeakerWork"))
+            .count(),
+        1
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.contains("GET /expired.mp3"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.contains("get_work_sign_url"))
+    );
+    assert!(requests.iter().all(|line| !line.contains("GET /other.mp3")));
     let merged = merged.context("没有下载合并音频")?;
     ensure!(merged.metadata()?.len() > 100, "合并音频过小");
-    let wav_path = merged.with_extension("wav");
-    crate::speech::decode_to_wav(&merged, &wav_path)?;
-    let (samples, sample_rate) = crate::speech::read_mono_wav(&wav_path)?;
-    let (pieces, diagnostics) = super::cut::cut(&samples, sample_rate, 2, Some(&[11, 12]))?;
-    assert_eq!(pieces.len(), 2);
-    assert_eq!(diagnostics.strategy, "strong_markers");
-    let _ = fixture.mp3.len();
+    assert_eq!(std::fs::read(&merged)?, fixture.mp3);
+    let store = crate::store::Store::open(root)?;
+    let job = Job {
+        id: uuid::Uuid::new_v4(),
+        created_at: 0,
+        version: 1,
+        stage: Stage::Generating,
+        archived: false,
+        manuscript: Manuscript {
+            filename: "fixture.docx".into(),
+            title: "Fixture".into(),
+            format: SourceFormat::Docx,
+            segments: work
+                .items
+                .iter()
+                .map(|item| Segment {
+                    id: item.segment_id,
+                    location: item.segment_id.to_string(),
+                    text: item
+                        .rows
+                        .iter()
+                        .map(|row| row.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    language: Language::English,
+                    kind: Default::default(),
+                    included: true,
+                    filename_stem: None,
+                    voice_role: None,
+                    script: Vec::new(),
+                })
+                .collect(),
+            review: None,
+        },
+        settings: VoiceSettings::default(),
+        voice_snapshot: Vec::new(),
+        generation: 1,
+        generation_paused: false,
+        audio: Vec::new(),
+        error: None,
+    };
+    store.create(&job, Vec::new(), None, None)?;
+    let audio_dir = store.generation_dir(&job);
+    std::fs::create_dir_all(&audio_dir)?;
+    assert!(crate::jobs::cut_work(
+        &store,
+        &job,
+        &work,
+        &merged,
+        &audio_dir,
+        &Default::default()
+    )?);
+    let result = store.read(job.id)?;
+    assert_eq!(
+        result
+            .audio
+            .iter()
+            .map(|clip| clip.segment_id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    for clip in &result.audio {
+        let path = store.mp3_path(&result, clip.segment_id);
+        assert_eq!(
+            clip.sha256.as_deref(),
+            Some(crate::speech::sha256_file(&path)?.as_str())
+        );
+    }
+    assert_eq!(result.audio[0].voices.len(), 1);
+    assert_eq!(result.audio[1].voices.len(), 2);
     Ok(())
 }

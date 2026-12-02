@@ -58,6 +58,9 @@ static CHINESE_UNIT_HEADING: LazyLock<Regex> =
 static NUMBERED_SECTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^section\s*[0-9]+\s*(?:[a-z][a-z'-]{0,30})?\s*[.：:]?$").unwrap()
 });
+// 旧版 RE_SECTION_AB：新版 Section A/B 章节标记的证据。
+static SECTION_AB: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^section\s+([ab])\s*[：:]?\s*$").unwrap());
 static ROLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)^([A-Za-z\p{Han}][A-Za-z\p{Han} .'’-]{0,28})[ \t]*[:：]\s*(.+)$").unwrap()
 });
@@ -76,32 +79,57 @@ pub(super) fn parse(
     }));
     let mut name = "课文".to_owned();
     let mut current_unit: Option<&str> = None;
+    let mut last_reading: Option<Reading> = None;
+    let mut seen_section_ab = false;
     for (index, p) in paragraphs.iter().enumerate().skip(first) {
+        if let Some(kind) = reading(&p.text) {
+            last_reading = Some(kind);
+        }
         if is_unit_heading(p) {
             if index > first {
                 sections.push((name.clone(), &paragraphs[first..index]));
             }
             current_unit = Some(&p.text);
+            last_reading = None;
+            seen_section_ab = false;
             name = format!("{} / 课文", p.text);
             first = index + 1;
             continue;
         }
         // A section label inside an article can be the article's own title.
         // A chapter starts a new set of reading categories.
-        if is_section(p)
-            && paragraphs[index + 1..]
+        if is_section(p) {
+            if SECTION_AB.is_match(p.text.trim()) {
+                seen_section_ab = true;
+            }
+            let mut has_reading = false;
+            let mut has_payload = false;
+            for next in paragraphs[index + 1..]
                 .iter()
                 .take_while(|next| !is_section(next) && !is_unit_heading(next))
-                .any(|next| reading(&next.text).is_some())
-        {
-            if index > first {
-                sections.push((name.clone(), &paragraphs[first..index]));
+            {
+                has_reading |= reading(&next.text).is_some();
+                has_payload |= translation(&next.text).is_none()
+                    && next.text.chars().any(|c| c.is_ascii_alphabetic());
             }
-            name = match current_unit {
-                Some(unit) => format!("{unit} / {}", p.text),
-                None => p.text.clone(),
-            };
-            first = index;
+            // 旧版 Reading Plus 两种位置都算章节边界：后面紧跟新的跟读小标题，
+            // 或跟在语篇跟读文章之后、自己直接带英文正文（不再重复小标题）。
+            let boundary = has_reading
+                || (is_reading_plus(p)
+                    && seen_section_ab
+                    && has_payload
+                    && last_reading == Some(Reading::Discourse));
+            if boundary {
+                if index > first {
+                    sections.push((name.clone(), &paragraphs[first..index]));
+                }
+                name = match current_unit {
+                    Some(unit) => format!("{unit} / {}", p.text),
+                    None => p.text.clone(),
+                };
+                first = index;
+                last_reading = None;
+            }
         }
     }
     sections.push((name, &paragraphs[first..]));
@@ -113,7 +141,8 @@ pub(super) fn parse(
         };
         let mut chapter = ReviewGroup::named(&name, Some(source));
         let chapter_name = name.rsplit(" / ").next().unwrap_or(&name);
-        let prefix = match chapter_name.to_ascii_lowercase().as_str() {
+        let normalized = section_key(chapter_name);
+        let prefix = match normalized.as_str() {
             "understanding idea" => "U",
             "reading for writing" => "R",
             "section a" => "SA",
@@ -121,11 +150,15 @@ pub(super) fn parse(
             "reading plus" => "RP",
             _ => chapter_name,
         };
-        let sections: Vec<_> = content
+        let mut sections: Vec<_> = content
             .iter()
             .enumerate()
             .filter_map(|(index, p)| Some((index, reading(&p.text)?)))
             .collect();
+        // Reading Plus 章没有自己的跟读小标题时，整章按旧版规则归入语篇跟读。
+        if sections.is_empty() && prefix == "RP" && content.first().is_some_and(is_reading_plus) {
+            sections.push((0, Reading::Discourse));
+        }
         for (index, (start, kind)) in sections.iter().copied().enumerate() {
             let end = sections
                 .get(index + 1)
@@ -140,8 +173,10 @@ pub(super) fn parse(
                 let mut base = 0;
                 let mut article_start = 0;
                 let mut article_name = format!("{} 1", kind.label());
+                let mut article_conversation = None;
                 for (index, paragraph) in block.iter().enumerate() {
-                    let Some((name, has_heading)) = article_boundary(paragraph, kind) else {
+                    let Some((name, has_heading, conversation)) = article_boundary(paragraph, kind)
+                    else {
                         continue;
                     };
                     if index > article_start {
@@ -151,12 +186,14 @@ pub(super) fn parse(
                             kind,
                             prefix,
                             group.groups.len() + 1,
+                            article_conversation,
                             &mut base,
                             &mut next_id,
                             segments,
                         )?);
                     }
                     article_name = name;
+                    article_conversation = conversation;
                     article_start = index + usize::from(!has_heading);
                 }
                 if article_start < block.len() {
@@ -166,6 +203,7 @@ pub(super) fn parse(
                         kind,
                         prefix,
                         group.groups.len() + 1,
+                        article_conversation,
                         &mut base,
                         &mut next_id,
                         segments,
@@ -180,6 +218,7 @@ pub(super) fn parse(
                     "",
                     prefix,
                     0,
+                    None,
                     &mut base,
                     &mut next_id,
                     segments,
@@ -196,14 +235,15 @@ pub(super) fn parse(
     Ok((!chapters.is_empty()).then(|| ManuscriptReview::new(ReviewKind::Textbook, chapters)))
 }
 
-fn article_boundary(paragraph: &Paragraph, kind: Reading) -> Option<(String, bool)> {
+fn article_boundary(paragraph: &Paragraph, kind: Reading) -> Option<(String, bool, Option<u16>)> {
     if let Some(conversation) = CONVERSATION.captures(&paragraph.text) {
-        return Some((format!("Conversation {}", &conversation[1]), false));
+        let number = conversation[1].parse().ok();
+        return Some((format!("Conversation {}", &conversation[1]), false, number));
     }
     if let Some(article) = ARTICLE.captures(&paragraph.text) {
-        return Some((format!("语篇 {}", &article[1]), false));
+        return Some((format!("语篇 {}", &article[1]), false, None));
     }
-    numbered_article_heading(paragraph, kind).then(|| (paragraph.text.clone(), true))
+    numbered_article_heading(paragraph, kind).then(|| (paragraph.text.clone(), true, None))
 }
 
 fn numbered_article_heading(paragraph: &Paragraph, kind: Reading) -> bool {
@@ -235,12 +275,23 @@ fn reading_scope(
     kind: Reading,
     prefix: &str,
     number: usize,
+    conversation: Option<u16>,
     base: &mut usize,
     id: &mut u32,
     segments: &mut Segments,
 ) -> Result<ReviewGroup> {
     let mut group = ReviewGroup::named(name, span(paragraphs));
-    group.entries = entries(paragraphs, kind, name, prefix, number, base, id, segments)?;
+    group.entries = entries(
+        paragraphs,
+        kind,
+        name,
+        prefix,
+        number,
+        conversation,
+        base,
+        id,
+        segments,
+    )?;
     Ok(group)
 }
 
@@ -274,7 +325,7 @@ pub(crate) fn mentions_unit_range(text: &str) -> bool {
 }
 
 fn is_section(paragraph: &Paragraph) -> bool {
-    let name = paragraph.text.trim().to_ascii_lowercase();
+    let name = section_key(&paragraph.text);
     matches!(
         name.as_str(),
         "understanding idea"
@@ -285,6 +336,20 @@ fn is_section(paragraph: &Paragraph) -> bool {
     ) || (paragraph.text.chars().count() <= 60
         && SECTION.is_match(&name)
         && (paragraph.heading || !name.ends_with(['.', '?', '!'])))
+}
+
+// 旧版 RE_CONTENT_HEADING：整段精确匹配的 Reading Plus 标题。
+fn is_reading_plus(paragraph: &Paragraph) -> bool {
+    section_key(&paragraph.text) == "reading plus"
+}
+
+fn section_key(text: &str) -> String {
+    text.trim()
+        .trim_end_matches(['：', ':'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn translation(text: &str) -> Option<&str> {
@@ -308,6 +373,7 @@ fn entries(
     scope: &str,
     prefix: &str,
     article: usize,
+    conversation: Option<u16>,
     base: &mut usize,
     id: &mut u32,
     segments: &mut Segments,
@@ -390,6 +456,7 @@ fn entries(
             >= 2;
     let mut result = Vec::new();
     let mut track = 0;
+    let mut conversation_track = 0;
     for (index, item) in content.into_iter().enumerate() {
         let mut materials = Vec::new();
         let parts = if section_format && item.standalone_heading {
@@ -422,11 +489,25 @@ fn entries(
         };
         for (text, role) in parts {
             track += 1;
-            // 旧版 Section A/B/Reading Plus 一律顺序编号且不带分隔符（SA句子1、RP语篇1），
+            // 旧版命名：Section A/B/Reading Plus 下句子、语篇按顺序编号（SA句子1、
+            // RP语篇1）；带 Conversation 的段落按「SA-段-C1-1」全局连号，带
+            // Conversation 的语篇按「SB语篇-C1-1」逐对话从 1 计数；
             // Understanding Idea/Reading for writing 才按篇章分组（U-语篇1-1）。
             let stem = if section_format {
-                *base += 1;
-                format!("{prefix}{}{base}", kind.label())
+                match (kind, conversation) {
+                    (Reading::Discourse, Some(number)) => {
+                        conversation_track += 1;
+                        format!("{prefix}语篇-C{number}-{conversation_track}")
+                    }
+                    (Reading::Paragraph, Some(number)) => {
+                        *base += 1;
+                        format!("{prefix}-段-C{number}-{base}")
+                    }
+                    _ => {
+                        *base += 1;
+                        format!("{prefix}{}{base}", kind.label())
+                    }
+                }
             } else {
                 let suffix = if article > 0 {
                     format!("{}{article}-{track}", kind.label())
@@ -828,6 +909,133 @@ mod tests {
         );
         Ok(())
     }
+}
+
+// 基线：旧版 question_types 解析器对用户报障文档的实跑输出。
+// Reading Plus 直接跟在语篇跟读文章之后、没有自己的跟读小标题，
+// 必须独立成章且内容不并入 Section B；Conversation 段落沿用旧版
+// 「SA-段-C1-1」全局连号命名。
+#[test]
+fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
+    let file = "regression/课文跟读-7上-Unit6 Reading Practice.docx";
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
+    let parsed = crate::source::parse(
+        &directory.join(file),
+        file.to_owned(),
+        wordtts_protocol::SourceFormat::Docx,
+    )?;
+    let review = parsed
+        .manuscript
+        .review
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("{file} 未生成课文结构"))?;
+    let rows = review
+        .groups
+        .iter()
+        .flat_map(|chapter| {
+            chapter.groups.iter().map(|group| {
+                let stems = group
+                    .entries
+                    .iter()
+                    .chain(
+                        group
+                            .groups
+                            .iter()
+                            .flat_map(|article| article.entries.iter()),
+                    )
+                    .flat_map(|entry| entry.materials.iter())
+                    .filter_map(|material| {
+                        parsed
+                            .manuscript
+                            .segments
+                            .iter()
+                            .find(|segment| segment.id == material.segment_id)
+                    })
+                    .filter_map(|segment| segment.filename_stem.clone())
+                    .collect::<Vec<_>>();
+                (chapter.title.clone(), group.title.clone(), stems)
+            })
+        })
+        .collect::<Vec<_>>();
+    let summary = rows
+        .iter()
+        .map(|(chapter, group, stems)| {
+            (
+                chapter.as_str(),
+                group.as_str(),
+                stems.len(),
+                stems.first().map(String::as_str).unwrap_or_default(),
+                stems.get(1).map(String::as_str).unwrap_or_default(),
+                stems.last().map(String::as_str).unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        summary,
+        [
+            (
+                "Unit 6 Reading Practice / Section A",
+                "句子跟读",
+                10,
+                "SA句子1",
+                "SA句子2",
+                "SA句子10"
+            ),
+            (
+                "Unit 6 Reading Practice / Section A",
+                "段落跟读",
+                33,
+                "SA-段-C1-1",
+                "SA-段-C1-2",
+                "SA-段-C3-33"
+            ),
+            (
+                "Unit 6 Reading Practice / Section B",
+                "句子跟读",
+                10,
+                "SB句子1",
+                "SB句子2",
+                "SB句子10"
+            ),
+            (
+                "Unit 6 Reading Practice / Section B",
+                "语篇跟读",
+                22,
+                "SB语篇1",
+                "SB语篇2",
+                "SB语篇22"
+            ),
+            (
+                "Unit 6 Reading Practice / Reading Plus",
+                "语篇跟读",
+                18,
+                "RP语篇1",
+                "RP语篇2",
+                "RP语篇18"
+            ),
+        ]
+    );
+    assert_eq!(parsed.manuscript.segments.len(), 93);
+    // Reading Plus 正文按原句保留，时间与特殊字符不丢。
+    assert!(
+        parsed
+            .manuscript
+            .segments
+            .iter()
+            .any(|segment| segment.text.contains("6:30 pm"))
+    );
+    assert!(
+        parsed
+            .manuscript
+            .segments
+            .iter()
+            .any(|segment| segment.text.contains("4:00 am"))
+    );
+    // 中文翻译行挂回对应英文句子。
+    let sentence = &review.groups[0].groups[0].entries[0];
+    assert_eq!(sentence.translation.as_deref(), Some("图书馆午饭后开放。"));
+    Ok(())
 }
 
 // 基线：旧版 question_types 解析器实跑输出（examples/baselines）。

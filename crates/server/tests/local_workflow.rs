@@ -361,6 +361,61 @@ fn imports_real_documents_and_restores_history() -> Result<()> {
     Ok(())
 }
 
+// 复现样例：Reading Plus 直接跟在语篇跟读文章之后，
+// 必须整篇导入为独立章节，正文、译文和原文段落都不能少。
+#[test]
+fn imports_unit6_fixture_with_reading_plus_chapter() -> Result<()> {
+    let server = Server::start()?;
+    let name = "课文跟读-7上-Unit6 Reading Practice.docx";
+    let bytes = fs::read(sample(&format!("regression/{name}")))?;
+    let job = server.import_bytes(name, &bytes)?;
+    let review = job.manuscript.review.as_ref().unwrap();
+    assert_eq!(review.kind, ReviewKind::Textbook);
+    assert_eq!(
+        review
+            .groups
+            .iter()
+            .map(|group| group.title.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Unit 6 Reading Practice / Section A",
+            "Unit 6 Reading Practice / Section B",
+            "Unit 6 Reading Practice / Reading Plus",
+        ]
+    );
+    let reading_plus = review.groups.last().unwrap();
+    assert_eq!(reading_plus.groups[0].title, "语篇跟读");
+    let materials = reading_plus
+        .groups
+        .iter()
+        .flat_map(|group| group.entries.iter())
+        .flat_map(|entry| &entry.materials)
+        .count()
+        + reading_plus
+            .groups
+            .iter()
+            .flat_map(|group| &group.groups)
+            .flat_map(|article| &article.entries)
+            .flat_map(|entry| &entry.materials)
+            .count();
+    assert_eq!(materials, 18);
+    assert_eq!(job.manuscript.segments.len(), 93);
+    // 原文对照的段落里保留 Reading Plus 正文与时间字符。
+    assert!(
+        review
+            .paragraphs
+            .iter()
+            .any(|paragraph| paragraph.text.contains("6:30 pm"))
+    );
+    assert!(
+        review
+            .paragraphs
+            .iter()
+            .any(|paragraph| paragraph.text.contains("4:00 am"))
+    );
+    Ok(())
+}
+
 #[test]
 fn document_content_is_read_only_and_changes_arrive_through_a_new_import() -> Result<()> {
     let mut server = Server::start()?;

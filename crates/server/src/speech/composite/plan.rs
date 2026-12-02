@@ -53,7 +53,6 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    #[cfg(test)]
     pub fn item_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.items.iter().map(|item| item.segment_id)
     }

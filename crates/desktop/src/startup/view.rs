@@ -196,16 +196,12 @@ impl Desktop {
         let primary = if content.install {
             self.control(
                 "startup-download",
-                if downloading {
-                    "正在下载更新…"
-                } else {
-                    "下载并安装"
-                },
+                self.update_state.action_label(),
                 Tone::Primary,
                 !downloading,
                 palette,
                 cx,
-                |this, _, cx| this.install_update(cx),
+                |this, _, cx| this.advance_update(cx),
             )
         } else {
             self.control(
@@ -285,6 +281,17 @@ impl Desktop {
                             .text_color(palette.muted)
                             .child(detail)
                     }))
+                    .children(match (&self.update_state, content.install) {
+                        (UpdateState::Failed(error), true) => Some(caption(error, palette.error)),
+                        (UpdateState::Downloaded { release, error }, true) => Some(match error {
+                            Some(error) => caption(error, palette.error),
+                            None => caption(
+                                format!("v{} 已下载，重启后安装。", release.Version),
+                                palette.ink,
+                            ),
+                        }),
+                        _ => None,
+                    })
                     .child(
                         div()
                             .flex()

@@ -159,10 +159,7 @@ jobs:
           test -n "$(find "$dir" -maxdepth 1 -name '*-full.nupkg' -print -quit)"
           case "${{ matrix.platform }}" in
             macos) test -n "$(find "$dir" -maxdepth 1 -name '*.pkg' -print -quit)" ;;
-            windows)
-              test -n "$(find "$dir" -maxdepth 1 -name '*-Setup.exe' -print -quit)"
-              test -s "$dir/xiaozhu-wordtts-setup.exe"
-              ;;
+            windows) test -s "$dir/XiaozhuWordTTS-win-Setup.exe" ;;
             linux) test -n "$(find "$dir" -maxdepth 1 -name '*.AppImage' -print -quit)" ;;
           esac
           ls -la "$dir"
@@ -213,13 +210,13 @@ jobs:
       - name: Prepare release notes
         run: |
           cat > release-notes.md <<'EOF'
-          Rust + GPUI 桌面版，支持增量更新。
+          - Windows 安装与卸载改用天蓝色向导。安装时可选择目录和快捷方式，卸载时保留独立的用户数据目录。
+          - 应用内更新分两步进行。下载完成后，可选择稍后重启或立即安装。
+          - 修复讯飞恢复旧稿、按角色配音和下载链接续期，完善教材录入后的回读检查。
+          - 课文识别保留独立的 Reading Plus 章节，Word 原文对照补充中文和特殊字符字体回退。
+          - 窗口使用局部背景模糊，开屏 Logo 的移动时间调到 480 毫秒。
 
-          - Windows x64：毛玻璃安装器（背后真实桌面模糊），内部静默运行 Setup.exe（含便携 zip）
-          - macOS Apple Silicon：pkg 安装器（含便携 zip）
-          - Linux x64：自更新 AppImage
-
-          已安装旧版本的应用会通过 Velopack 自动下载差量包完成增量更新。macOS 包使用临时签名，尚未经过 Apple 公证。Windows 包尚未签名。Windows 和 Linux 的实际桌面环境仍需验收。
+          提供 Windows x64 安装包、macOS Apple Silicon 安装包和 Linux x64 AppImage。macOS 包使用临时签名，尚未经过 Apple 公证。Windows 包尚未签名。
           EOF
       - name: Create draft release
         env:

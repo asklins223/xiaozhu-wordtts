@@ -559,28 +559,31 @@ fn fill_sentence_card(
     let translation = format!(
         "({card})?.querySelectorAll('.editor-content[contenteditable=\"true\"]')[1] || null"
     );
-    page.fill_expression(&original, &item.text)?;
-    if !item.translation.is_empty() {
-        page.fill_expression(&translation, &item.translation)?;
-    }
+    replace_card_editor(page, &original, &item.text)
+        .with_context(|| format!("第 {} 条原文填写失败", index + 1))?;
+    replace_card_editor(page, &translation, &item.translation)
+        .with_context(|| format!("第 {} 条译文填写失败", index + 1))?;
     let audio = super::paper::ensure_audio_input(page, &card, "课文原文音频")?;
     page.set_files_expression(&audio, std::slice::from_ref(&item.audio))?;
     let stem = item.audio.file_stem().unwrap_or_default().to_string_lossy();
-    let expected = serde_json::to_string(stem.as_ref())?;
-    let editor_matches = |field: &str, value: &str| -> Result<String> {
-        let text = serde_json::to_string(&value.split_whitespace().collect::<Vec<_>>().join(" "))?;
-        Ok(format!(
-            r#"({field})?.innerText.replace(/\s+/g, ' ').trim() === {text}"#
-        ))
-    };
-    let original_check = editor_matches(&original, &item.text)?;
-    let translation_check = if item.translation.is_empty() {
-        String::new()
-    } else {
-        format!(" && {}", editor_matches(&translation, &item.translation)?)
-    };
+    let file = serde_json::to_string(stem.as_ref())?;
+    // The platform can normalize uploaded filenames. Exclude both rich-text fields
+    // so a date or number within the content cannot count as an upload receipt.
     let expression = format!(
-        "({original_check}) && ({card})?.innerText.includes({expected}){translation_check}"
+        r#"(() => {{
+        const root = ({card});
+        if (!root) return false;
+        const expected = {file};
+        const normalized = expected.replace(/[^\p{{L}}\p{{N}}_]+/gu, '_');
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {{
+            const owner = node.parentElement;
+            if (owner.closest('.editor-content,.characterItem') || !owner.getClientRects().length || getComputedStyle(owner).visibility === 'hidden') continue;
+            const tokens = (node.textContent || '').split(/[^\p{{L}}\p{{N}}_-]+/u);
+            if (tokens.includes(expected) || tokens.includes(normalized)) return true;
+        }}
+        return false;
+    }})()"#
     );
     let started = std::time::Instant::now();
     loop {
@@ -589,12 +592,47 @@ fn fill_sentence_card(
         }
         ensure!(
             started.elapsed() < Duration::from_secs(20),
-            "第 {} 条课文回读失败",
-            index + 1
+            "第 {} 条的音频上传后未回显文件名「{stem}」",
+            index + 1,
         );
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+fn replace_card_editor(
+    page: &mut crate::browser::Page<'_>,
+    field: &str,
+    value: &str,
+) -> Result<()> {
+    wait_for(page, &format!("!!({field})"))?;
+    page.click_expression(field)?;
+    ensure!(
+        page.eval(&format!("document.activeElement === ({field})"))?
+            .as_bool()
+            == Some(true),
+        "录入编辑器未获得焦点"
+    );
+    page.select_all_in(field)?;
+    page.press_backspace()?;
+    if !value.is_empty() {
+        page.insert_text(value)?;
+    }
+    page.press_tab()?;
+    let expected = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let expression = format!(r#"({field})?.innerText.replace(/\s+/g, ' ').trim()"#);
+    let started = std::time::Instant::now();
+    loop {
+        let actual = page.eval(&expression)?;
+        if actual.as_str() == Some(expected.as_str()) {
+            return Ok(());
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(4),
+            "编辑器提交后的文字与源文档不一致"
+        );
+        thread::sleep(Duration::from_millis(80));
+    }
 }
 
 fn fill_paragraph_title(
@@ -627,14 +665,18 @@ fn ensure_card_count(
     let quantity = format!("({cards}).length");
     let mut current = page.eval(&quantity)?.as_u64().unwrap_or(0) as usize;
     while current < count {
-        let mut clicked = false;
-        for label in add_labels {
-            if click_text_in_scope(page, scope, label).is_ok() {
-                clicked = true;
-                break;
-            }
-        }
-        ensure!(clicked, "未找到「{}」", add_labels[0]);
+        let labels = serde_json::to_string(add_labels)?;
+        let add = format!(
+            r#"(() => {{
+            const root = ({scope});
+            const labels = {labels};
+            return Array.from(root?.querySelectorAll('button,[role="button"],.el-button') || [])
+                .find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true' && el.getBoundingClientRect().width > 0 && labels.includes(el.textContent.trim())) || null;
+        }})()"#
+        );
+        wait_for(page, &format!("!!({add})"))
+            .with_context(|| format!("未找到「{}」", add_labels[0]))?;
+        page.click_expression(&add)?;
         wait_for(page, &format!("{quantity} > {current}"))?;
         current = page
             .eval(&quantity)?
@@ -704,6 +746,70 @@ mod tests {
             },
         ];
         assert_eq!(collect_roles(&paragraphs), ["Li Lei", "Han Meimei"]);
+    }
+
+    #[test]
+    fn reading_plus_stays_in_one_record_with_two_word_paragraphs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        let filename = "课文跟读-7上-Unit6 Reading Practice.docx";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/documents/regression")
+            .join(filename);
+        let parsed = crate::source::parse(&path, filename.to_owned(), SourceFormat::Docx)?;
+        let job = Job {
+            id: Uuid::new_v4(),
+            created_at: 0,
+            version: 1,
+            stage: wordtts_protocol::Stage::Draft,
+            archived: false,
+            manuscript: parsed.manuscript,
+            settings: VoiceSettings::default(),
+            voice_snapshot: Vec::new(),
+            generation: 0,
+            generation_paused: false,
+            audio: Vec::new(),
+            error: None,
+        };
+        let review = job.manuscript.review.as_ref().context("缺少文稿核对结构")?;
+        let units = super::super::plan::units(review);
+        let reading_plus = units
+            .iter()
+            .filter(|unit| unit.title.contains("Reading Plus"))
+            .collect::<Vec<_>>();
+        assert_eq!(reading_plus.len(), 1);
+        let unit = reading_plus[0];
+        assert_eq!(unit.segment_ids.len(), 18);
+        let paragraphs = unit_paragraphs(&store, &job, unit)?;
+        assert_eq!(paragraphs.len(), 2);
+        assert!(paragraphs[0].items[0].text.starts_with("My aunt repairs"));
+        assert!(
+            paragraphs[0]
+                .items
+                .iter()
+                .any(|item| item.text.contains("6:30 pm"))
+        );
+        assert!(
+            paragraphs[1].items[0]
+                .text
+                .starts_with("My neighbour looks")
+        );
+        assert!(
+            paragraphs[1]
+                .items
+                .iter()
+                .any(|item| item.text.contains("4:00 am"))
+        );
+        assert_eq!(
+            paragraphs
+                .iter()
+                .flat_map(|paragraph| &paragraph.items)
+                .map(|item| &item.audio)
+                .collect::<HashSet<_>>()
+                .len(),
+            18
+        );
+        Ok(())
     }
 
     #[test]
@@ -952,8 +1058,8 @@ document.querySelectorAll('.el-select__wrapper').forEach(field=>field.onclick=()
             &fixture,
             r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
 <template id="sentence"><div class="expandContent">
-<div class="editor-content" contenteditable="true"></div>
-<div class="editor-content" contenteditable="true"></div>
+<div class="editor-content" contenteditable="true">旧原文</div>
+<div class="editor-content" contenteditable="true">旧译文</div>
 <input type="file" onchange="this.closest('.expandContent').append(document.createTextNode(this.files[0].name))"></div></template>
 <template id="paragraph"><section class="paragraphContent">
 <input placeholder="请输入段落标题"><div class="sentences"></div>
@@ -980,7 +1086,10 @@ addParagraph();
         let paragraphs = [
             Paragraph {
                 title: "第一段".into(),
-                items: vec![item("One.")],
+                items: vec![TextbookItem {
+                    translation: String::new(),
+                    ..item("At 6:30 pm — “go!”")
+                }],
             },
             Paragraph {
                 title: "第二段".into(),
@@ -994,9 +1103,9 @@ addParagraph();
         assert_eq!(
             page.eval(&format!(r#"({PARAGRAPHS}).map(p => [
                 p.querySelector('input').value,
-                ...Array.from(p.querySelectorAll('.expandContent')).map(c => c.querySelector('.editor-content').innerText)
+                ...Array.from(p.querySelectorAll('.expandContent')).map(c => Array.from(c.querySelectorAll('.editor-content')).map(field => field.innerText.trim()))
             ])"#))?,
-            serde_json::json!([["第一段", "One."], ["第二段", "Two.", "Three."]])
+            serde_json::json!([["第一段", ["At 6:30 pm — “go!”", ""]], ["第二段", ["Two.", "译文 Two."], ["Three.", "译文 Three."]]])
         );
         browser.close()
     }

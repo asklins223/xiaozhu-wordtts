@@ -40,7 +40,7 @@ open "target/release/Xiaozhu WordTTS.app"
 
 脚本生成本机签名的应用，并在 `target/release/Releases` 下产出 pkg 安装器、便携包、更新包和频道索引。应用打包桌面端和后端，首次启动时桌面端会按需启动配套后端。
 
-Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与 `powershell -File scripts/bundle-windows.ps1` 生成 AppImage 与 Setup.exe。Windows 桌面构建使用本机 Windows SDK 编译 GPUI 的 DirectX 着色器。三平台均使用 Rust 音频解码试听；Windows 和 Linux 的桌面程序仍需实机验收。
+Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与 `powershell -File scripts/bundle-windows.ps1` 生成 AppImage 和 `XiaozhuWordTTS-win-Setup.exe`。Windows 安装向导内置安装组件。用户选好目录和所需快捷方式，点击「安装」后开始复制文件。从 Windows 设置的「已安装的应用」进入 WordTTS 卸载向导，确认后移除程序和快捷方式。默认用户数据目录独立于安装位置。Windows 桌面构建使用本机 Windows SDK 编译 GPUI 的 DirectX 着色器。Windows 和 Linux 的桌面程序仍需实机验收。
 
 ### 启动和版本检查
 
@@ -48,7 +48,7 @@ Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与
 
 启动时检查 GitHub 上的正式版本和发布策略，设置中的「版本」也可以手动重新检查。发现普通更新时，设置图标会显示角标；强制更新会阻止继续使用，只提供下载和退出操作。检查失败时，版本页会显示原因，并可重试。
 
-更新由 Velopack 完成：应用在设置中下载更新后自动重启安装。客户端优先下载差量包（只包含与上一版本的差异内容），差量包不可用时回退为完整包。首次发布的版本号与 Cargo 工作区一致。
+在设置的「版本」页选择「下载更新」。下载完成后，可选「稍后」或「重启并安装」。重新打开应用时也能继续安装已下载的更新。当前文稿任务仍在运行时，版本页会提示任务结束后再安装。客户端优先下载差量包（只包含与上一版本的差异内容），差量包不可用时回退为完整包。首次发布的版本号与 Cargo 工作区一致。
 
 发布策略保存在 [`release/rust-update.json`](release/rust-update.json)。`mode` 设为 `force` 且 `version` 指向已发布版本时，低于该版本的应用会进入更新页面。`mode` 为 `optional` 时，可通过 `minimumSupportedVersion` 指定最低支持版本。客户端会缓存已读取的强制更新策略，离线设备无法获知之后才发布的新策略。
 
@@ -119,7 +119,7 @@ cargo test --locked --workspace
 
 集成测试在临时目录运行真实后端，检查 DOCX/XLSX 预览、文稿只读、任务恢复、MP3 交付、录音试听与保存、旧任务迁移和录入回读。两份深圳真题转写夹具检查录音的匹配和切割边界。Chromium 模拟页覆盖讯飞登录、整批音色与停顿配置、作品下载及乐学平台录入。回归还覆盖部分成功后的批次合并重试，以及同长度音频损坏时拒绝验收。
 
-原文渲染只读取文档声明的字体，并用受限系统字体加 bundled fallback，不扫描整机字体库。可在 macOS 使用 `cargo test -p wordtts-server --test local_workflow measures_document_fixture_generation_and_export -- --ignored --nocapture` 测量样例的导入、音频编码和导出耗时。
+原文渲染从 Word 正文、样式、编号和字体表识别字族，并使用相应的系统字体。缺少本机中文字体时使用内置的 Noto Sans CJK SC。可在 macOS 使用 `cargo test -p wordtts-server --test local_workflow measures_document_fixture_generation_and_export -- --ignored --nocapture` 测量样例的导入、音频编码和导出耗时。
 
 原文对照回归覆盖武汉样例的题号、共享录音、嵌入配图和转述图位置，以及听后记录表和 U6 模板的 C2、H2、列宽和 41 行范围。复杂 Word 浮动图形可能与 Microsoft Word 的布局不同。早期历史任务可能只保存了文档摘录或工作表行文本，重新导入可获得最新的页面和单元格坐标。
 

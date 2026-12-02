@@ -117,17 +117,24 @@ pub fn prepare(
         .iter()
         .zip(&job.manuscript.segments)
         .all(|(edit, segment)| edit.included == segment.included);
-    let keep_verified = job.stage == Stage::Failed
+    let resume_generation = job.stage == Stage::Failed
         && same_selection
         && job.settings == settings
-        && !job.voice_snapshot.is_empty()
-        && job.audio.iter().all(|clip| clip_valid(store, &job, clip));
+        && !job.voice_snapshot.is_empty();
     for (edit, segment) in request.segments.iter().zip(&mut job.manuscript.segments) {
         segment.included = edit.included;
     }
     job.settings = settings;
-    job.voice_snapshot = snapshot;
-    if !keep_verified {
+    if resume_generation {
+        let verified = job
+            .audio
+            .iter()
+            .filter(|clip| clip_valid(store, &job, clip))
+            .map(|clip| clip.segment_id)
+            .collect::<HashSet<_>>();
+        job.audio.retain(|clip| verified.contains(&clip.segment_id));
+    } else {
+        job.voice_snapshot = snapshot;
         job.generation += 1;
         job.audio.clear();
     }
@@ -253,14 +260,13 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
         .map(|clip| clip.segment_id)
         .collect::<HashSet<_>>();
     let already = completed.len();
-    let included = job
+    let mut items = Vec::new();
+    for segment in job
         .manuscript
         .segments
         .iter()
-        .filter(|segment| segment.included && !completed.contains(&segment.id))
-        .collect::<Vec<_>>();
-    let mut items = Vec::new();
-    for segment in &included {
+        .filter(|segment| segment.included)
+    {
         let mut rows = Vec::new();
         for utterance in segment.utterances() {
             let voice = job
@@ -278,9 +284,18 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
         }
         items.push(composite::plan::Item::new(segment.id, rows)?);
     }
-    if !items.is_empty() {
-        let works = composite::plan::plan(items)?;
-        let total = works.iter().map(|work| work.items.len()).sum::<usize>();
+    if already < overall_total {
+        // Plan against the full selection so a partially published work keeps its
+        // submission key and cuts even when some of its clips already exist.
+        let mut works = composite::plan::plan(items)?
+            .into_iter()
+            .filter(|work| work.item_ids().any(|id| !completed.contains(&id)))
+            .collect::<Vec<_>>();
+        for work in &mut works {
+            let key = composite::submit::submission_key(job.id, job.generation, work);
+            work.name = format!("wordtts_{}", &key[..16]);
+        }
+        let total = overall_total - already;
         let merged_dir = directory.join("composite");
         let gate = || wait_for_generation(store, job);
         let results = composite::submit::synthesize(
@@ -313,10 +328,10 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
             if !gate()? {
                 return Ok(());
             }
-            let cut_result = cut_work(store, job, work, &merged, &directory);
+            let cut_result = cut_work(store, job, work, &merged, &directory, &completed);
             match cut_result {
                 Ok(true) => {
-                    encoded += work.items.len();
+                    encoded += work.item_ids().filter(|id| !completed.contains(id)).count();
                     set_live_progress(
                         job.id,
                         job.generation,
@@ -365,12 +380,13 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
     Ok(())
 }
 
-fn cut_work(
+pub(crate) fn cut_work(
     store: &Store,
     job: &Job,
     work: &composite::plan::Work,
     merged: &std::path::Path,
     directory: &std::path::Path,
+    completed: &HashSet<u32>,
 ) -> Result<bool> {
     let mut wav_path = merged.to_path_buf();
     if merged.extension().and_then(|value| value.to_str()) != Some("wav") {
@@ -388,6 +404,9 @@ fn cut_work(
     for (item, (start, end)) in work.items.iter().zip(pieces) {
         if !wait_for_generation(store, job)? {
             return Ok(false);
+        }
+        if completed.contains(&item.segment_id) {
+            continue;
         }
         let piece_path = directory.join(format!(".{}.cut.wav", item.segment_id));
         speech::write_mono_wav(&piece_path, rate, &samples[start..end])?;

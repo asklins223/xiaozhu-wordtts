@@ -13,6 +13,12 @@ mod system_input;
 mod tray;
 mod view;
 mod voices;
+#[cfg(windows)]
+#[path = "../../shared/windows_frame.rs"]
+mod windows_frame;
+#[cfg(windows)]
+#[path = "../../shared/windows_installation.rs"]
+mod windows_installation;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -137,6 +143,8 @@ struct Desktop {
 
 impl Desktop {
     fn new(pending_document: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(windows)]
+        windows_frame::install(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let appearance_observer = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
@@ -1285,7 +1293,20 @@ impl Desktop {
 }
 
 fn main() {
-    velopack::VelopackApp::build().run();
+    let mut package = velopack::VelopackApp::build().set_auto_apply_on_startup(false);
+    #[cfg(windows)]
+    {
+        // Velopack rewrites the native uninstall entry before running its update hook.
+        package = package.on_after_update_fast_callback(|_| {
+            if let Ok(app) = std::env::current_exe()
+                && let Some(root) = app.parent().and_then(std::path::Path::parent)
+                && let Err(error) = windows_installation::register_uninstaller(root)
+            {
+                eprintln!("无法更新卸载入口：{error:#}");
+            }
+        });
+    }
+    package.run();
     let argument = std::env::args_os().nth(1).map(PathBuf::from);
     let application = gpui_platform::application();
     application.on_reopen(tray::reopen);

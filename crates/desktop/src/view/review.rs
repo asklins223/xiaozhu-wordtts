@@ -498,7 +498,13 @@ impl Desktop {
             .flatten()
             .filter(|reading| reading.standalone_heading)
             .map(|reading| reading.text.as_str());
-        let branch_title = article_title.unwrap_or(&group.title).to_owned();
+        let chapter = (kind == ReviewKind::Textbook && depth == 0)
+            .then(|| group.title.split_once(" / "))
+            .flatten();
+        let branch_title = article_title
+            .or(chapter.map(|(_, label)| label))
+            .unwrap_or(&group.title)
+            .to_owned();
         let meta = match kind {
             ReviewKind::Paper if !counts.numbers.is_empty() => {
                 let range = number_range(&counts).unwrap();
@@ -534,7 +540,14 @@ impl Desktop {
                     .count();
                 format!("{paragraphs} 段")
             }
-            ReviewKind::Textbook => String::new(),
+            ReviewKind::Textbook => chapter
+                .and_then(|(unit, _)| {
+                    self.job
+                        .as_ref()
+                        .filter(|job| job.manuscript.title != unit)
+                        .map(|_| unit.to_owned())
+                })
+                .unwrap_or_default(),
             ReviewKind::Vocabulary => {
                 format!("{} 个单词 · {} 个例句", counts.words, counts.examples)
             }
@@ -953,7 +966,7 @@ fn review_summary(kind: ReviewKind, count: &ReviewCounts, roots: usize) -> Vec<S
         }
         ReviewKind::Textbook => vec![
             format!("{roots} 个章节"),
-            format!("{} 段音频", count.materials),
+            format!("{} 段朗读内容", count.materials),
         ],
         ReviewKind::Vocabulary => vec![
             format!("{} 个单词", count.words),

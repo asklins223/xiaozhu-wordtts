@@ -50,38 +50,38 @@ impl Palette {
         let color = |light, night| rgb(if dark { night } else { light });
         Self {
             dark,
-            canvas: color(0xeff2f7, 0x14161d),
-            tint: color(0xd8e5fb, 0x202c46),
-            ambient: color(0xe0eaff, 0x252d43),
-            paper: color(0xfcfdff, 0x20232b),
-            glass: color(0xf5f8fd, 0x282d39),
-            field: color(0xecf0f7, 0x2c303b),
-            ink: color(0x17202e, 0xf0f2f8),
-            muted: color(0x536176, 0xaeb7ca),
-            border: color(0xe1e7f0, 0x333947),
-            outline: color(0x77889e, 0x8491aa),
-            rim: alpha(color(0xffffff, 0xafc1ed), if dark { 0.18 } else { 0.84 }),
-            shadow: alpha(color(0x304c79, 0x060810), if dark { 0.52 } else { 0.16 }),
-            action: color(0x0063ee, 0x7cafff),
-            hover: color(0x0058da, 0x95beff),
-            pressed: color(0x004fca, 0x6a9ef2),
-            on_action: color(0xffffff, 0x10233f),
-            blue: color(0x1a73fc, 0x7cafff),
-            focus: color(0x0c64e1, 0x9bc3ff),
-            selected: color(0xe4eeff, 0x283d5f),
-            selected_text: color(0x045acb, 0xa6c9ff),
-            track: color(0xdce4f0, 0x3a4252),
-            success: color(0x176540, 0x99dab0),
-            warning: color(0x834c10, 0xf2c383),
-            warning_fill: color(0xfff4dc, 0x403329),
-            error: color(0xad2534, 0xffa3af),
-            scrim: alpha(color(0x253652, 0x0a0c12), if dark { 0.60 } else { 0.25 }),
+            canvas: color(0xe2edf7, 0x151e2a),
+            tint: color(0xc5e4fa, 0x22374e),
+            ambient: color(0xf2faff, 0x27364a),
+            paper: color(0xfafdff, 0x222d3b),
+            glass: color(0xf1f8fe, 0x28394a),
+            field: color(0xe9f3fb, 0x2e3d4f),
+            ink: color(0x18344e, 0xeaf4fe),
+            muted: color(0x435f79, 0xb5c9dc),
+            border: color(0xd0e1ee, 0x3a4c62),
+            outline: color(0x6787a3, 0x8faac4),
+            rim: alpha(color(0xffffff, 0xa2c6e9), if dark { 0.24 } else { 0.86 }),
+            shadow: alpha(color(0x385c80, 0x08121c), if dark { 0.56 } else { 0.17 }),
+            action: color(0x8acdf7, 0x97d3fa),
+            hover: color(0x75c1f2, 0xb0defd),
+            pressed: color(0x64b3e7, 0x7bbcea),
+            on_action: color(0x153a5b, 0x122f4c),
+            blue: color(0x206a9e, 0x9bcfff),
+            focus: color(0x2d7cb8, 0xb0d9fa),
+            selected: color(0xd8edfc, 0x324d67),
+            selected_text: color(0x195983, 0xc6e9ff),
+            track: color(0xd8e7f4, 0x425870),
+            success: color(0x236a99, 0xa8d9f8),
+            warning: color(0x784911, 0xf2c383),
+            warning_fill: color(0xf8edd2, 0x403528),
+            error: color(0xa33343, 0xffa3af),
+            scrim: alpha(color(0x20374e, 0x090f1a), if dark { 0.51 } else { 0.22 }),
             glass_alpha: if solid {
                 1.
             } else if dark {
-                0.88
+                0.83
             } else {
-                0.80
+                0.81
             },
         }
     }
@@ -96,15 +96,15 @@ impl Palette {
     }
 
     fn highlight(self) -> Rgba {
-        let highlight = rgb(if self.dark { 0x343b4b } else { 0xffffff });
-        alpha(highlight, (self.glass_alpha + 0.08).min(1.))
+        let highlight = rgb(if self.dark { 0x344558 } else { 0xfafdff });
+        alpha(highlight, (self.glass_alpha + 0.09).min(1.))
     }
 
     pub(super) fn indicator(self) -> Rgba {
         if self.dark {
             self.selected
         } else {
-            rgb(0xfdfdff)
+            rgb(0xfbfdff)
         }
     }
 
@@ -128,15 +128,14 @@ fn gradient(angle: f32, start: Rgba, end: Rgba, stop: f32) -> Background {
     )
 }
 
-/// Static ambient light behind the document and the window's controls.
 pub(crate) fn backdrop(palette: Palette) -> Div {
     div()
         .absolute()
         .inset_0()
-        .bg(gradient(132., palette.tint, palette.canvas, 0.68))
+        .bg(gradient(132., palette.tint, palette.canvas, 0.70))
         .child(div().absolute().inset_0().bg(gradient(
             324.,
-            alpha(palette.ambient, 0.66),
+            alpha(palette.ambient, 0.56),
             alpha(palette.ambient, 0.),
             0.65,
         )))
@@ -154,43 +153,21 @@ pub(crate) enum Surface {
 }
 
 pub(crate) fn surface(kind: Surface, palette: Palette) -> Div {
-    let (radius, depth, fill) = match kind {
-        Surface::Paper => (18., 0.6, palette.paper.into()),
-        Surface::Well => (13., 0., alpha(palette.field, palette.glass_alpha).into()),
-        Surface::Toolbar => (20., 0., palette.material()),
-        Surface::Dock => (18., 0.72, palette.material()),
-        Surface::Playback => (
-            18.,
-            0.82,
-            gradient(
-                154.,
-                alpha(palette.highlight(), palette.glass_alpha.max(0.97)),
-                alpha(palette.glass, palette.glass_alpha.max(0.94)),
-                1.,
-            ),
-        ),
-        Surface::Sheet => (
-            20.,
-            1.4,
-            gradient(
-                157.,
-                alpha(palette.highlight(), palette.glass_alpha.max(0.98)),
-                palette.glass,
-                0.80,
-            ),
-        ),
-        Surface::Popover => (
-            14.,
-            0.9,
-            gradient(
-                155.,
-                alpha(palette.highlight(), palette.glass_alpha.max(0.97)),
-                palette.glass,
-                0.84,
-            ),
-        ),
+    let (radius, depth, blur, fill) = match kind {
+        Surface::Paper => (17., 0.6, 0., palette.paper.into()),
+        Surface::Well => (11., 0., 0., palette.field.into()),
+        Surface::Toolbar => (14., 0., 0., palette.field.into()),
+        Surface::Dock => (16., 0.65, 15., palette.material()),
+        Surface::Playback => (18., 0.78, 19., palette.material()),
+        Surface::Sheet => (19., 1.25, 22., palette.material()),
+        Surface::Popover => (14., 0.88, 18., palette.material()),
     };
-    let face = div().rounded(px(radius)).bg(fill);
+    let face = div()
+        .rounded(px(radius))
+        .bg(fill)
+        .when(!palette.solid() && blur > 0., |face| {
+            face.backdrop_blur(px(blur))
+        });
     match kind {
         Surface::Well | Surface::Toolbar => face,
         Surface::Paper => face.shadow(shadows(palette, depth)),

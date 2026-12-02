@@ -150,107 +150,134 @@ pub(crate) fn synthesize(
     fs::create_dir_all(merged_dir)?;
     let total = works.len();
     let root = store.root.clone();
-    crate::speech::xunfei::with_page(&root, job_id, active, |page| {
-        let mut results = Vec::with_capacity(total);
-        let mut seen_works = HashSet::new();
-        for (index, work) in works.iter().enumerate() {
-            ensure!(active()?, "已停止生成");
-            let merged = merged_dir.join(format!("{}.mp3", work.id.replace(':', "-")));
-            let key = submission_key(job_id, generation, work);
-            let mut pending = load_pending(&root)?;
-            let works_id = match pending.get(&key) {
-                Some(entry) if entry.submission_uncertain => {
-                    bail!(
-                        "合并作品已点击生成但未确认 worksId，请先在讯飞作品页人工核对，避免重复计费"
-                    )
-                }
-                Some(entry) if !entry.works_id.is_empty() => entry.works_id.clone(),
-                _ => {
-                    let label = format!("{}（{} 段）", "正在准备合并作品", work.items.len());
-                    progress(
-                        index as f64 / total as f64,
-                        format!("{label} {}", index + 1),
-                    );
-                    let mut submission_started = false;
-                    let mut attempt = 0;
-                    let works_id = loop {
-                        let result = page::prepare_and_submit(
-                            page,
-                            work,
-                            active,
-                            |phase| {
-                                if phase == page::SubmitMark::AfterClick {
-                                    submission_started = true;
-                                }
-                                pending.insert(
-                                    key.clone(),
-                                    PendingWork {
-                                        works_id: String::new(),
-                                        submission_uncertain: phase == page::SubmitMark::AfterClick,
-                                    },
-                                );
-                                save_pending(&root, &pending)
-                            },
-                            &mut |fraction, label| {
-                                progress((index as f64 + fraction * 0.7) / total as f64, label);
-                            },
-                        );
-                        match result {
-                            Ok(id) => break id,
-                            Err(error)
-                                if !submission_started
-                                    && attempt < 3
-                                    && retryable_prepare(&error) =>
-                            {
-                                attempt += 1;
-                                std::thread::sleep(Duration::from_secs(2 * attempt as u64));
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    };
-                    pending.insert(
-                        key,
-                        PendingWork {
-                            works_id: works_id.clone(),
-                            submission_uncertain: false,
+    let mut results = Vec::with_capacity(total);
+    let mut seen_works = HashSet::new();
+    for (index, work) in works.iter().enumerate() {
+        ensure!(active()?, "已停止生成");
+        let merged = merged_dir.join(format!("{}.mp3", work.id.replace(':', "-")));
+        let key = submission_key(job_id, generation, work);
+        let mut pending = load_pending(&root)?;
+        let works_id = match pending.get(&key) {
+            Some(entry) if entry.submission_uncertain => {
+                bail!(
+                    "合并作品「{}」未确认 worksId，请先在讯飞作品页核对，避免重复计费",
+                    work.name
+                )
+            }
+            Some(entry) if !entry.works_id.is_empty() => entry.works_id.clone(),
+            _ => {
+                let label = format!("{}（{} 段）", "正在准备合并作品", work.items.len());
+                progress(
+                    index as f64 / total as f64,
+                    format!("{label} {}", index + 1),
+                );
+                let mut submission_started = false;
+                let mut attempt = 0;
+                let works_id = loop {
+                    let result = crate::speech::xunfei::with_page(
+                        &root,
+                        job_id,
+                        active,
+                        |page, request_context| {
+                            page::prepare_and_submit(
+                                page,
+                                request_context,
+                                work,
+                                active,
+                                |phase| {
+                                    let may_submit = phase == page::SubmitMark::MaySubmit;
+                                    if may_submit == submission_started {
+                                        return Ok(());
+                                    }
+                                    if may_submit {
+                                        pending.insert(
+                                            key.clone(),
+                                            PendingWork {
+                                                works_id: String::new(),
+                                                submission_uncertain: true,
+                                            },
+                                        );
+                                    } else {
+                                        pending.remove(&key);
+                                    }
+                                    save_pending(&root, &pending)?;
+                                    submission_started = may_submit;
+                                    Ok(())
+                                },
+                                &mut |fraction, label| {
+                                    progress((index as f64 + fraction * 0.7) / total as f64, label);
+                                },
+                            )
                         },
                     );
-                    save_pending(&root, &pending)?;
-                    works_id
-                }
-            };
-            ensure!(
-                seen_works.insert(works_id.clone()),
-                "批次内出现重复 worksId，已停止下载以避免音频错配"
-            );
-            ensure!(active()?, "已停止生成");
-            progress(
-                (index as f64 + 0.75) / total as f64,
-                format!("正在下载合并作品 {}/{}", index + 1, total),
-            );
-            let result = with_retries(3, Duration::from_secs(2), |_| {
-                crate::speech::xunfei::download_work_audio(page, &works_id, &merged, active)
-            });
-            results.push(match result {
-                Ok(()) => {
-                    progress(
-                        (index + 1) as f64 / total as f64,
-                        format!("已下载合并作品 {}/{}", index + 1, total),
-                    );
-                    MergedWork {
-                        audio: Some(merged),
-                        error: None,
+                    match result {
+                        Ok(id) => break id,
+                        Err(error)
+                            if !submission_started && attempt < 3 && retryable_prepare(&error) =>
+                        {
+                            attempt += 1;
+                            std::thread::sleep(Duration::from_secs(2 * attempt as u64));
+                        }
+                        Err(error) if submission_started => {
+                            let message = format!("「{}」的提交结果待核对：{error}", work.name);
+                            return Err(error.context(message));
+                        }
+                        Err(error) => return Err(error),
                     }
-                }
-                Err(error) => MergedWork {
-                    audio: None,
-                    error: Some(format!("{error:#}")),
-                },
-            });
+                };
+                pending.insert(
+                    key,
+                    PendingWork {
+                        works_id: works_id.clone(),
+                        submission_uncertain: false,
+                    },
+                );
+                save_pending(&root, &pending)?;
+                works_id
+            }
+        };
+        ensure!(
+            seen_works.insert(works_id.clone()),
+            "批次内出现重复 worksId，已停止下载以避免音频错配"
+        );
+        ensure!(active()?, "已停止生成");
+        progress(
+            (index as f64 + 0.75) / total as f64,
+            format!("正在下载合并作品 {}/{}", index + 1, total),
+        );
+        let result = with_retries(3, Duration::from_secs(2), |_| {
             ensure!(active()?, "已停止生成");
-        }
-        Ok(results)
-    })
+            // An expired session or a closed browser can be reopened between
+            // attempts. Keep using the recorded worksId after signing in again.
+            crate::speech::xunfei::with_page(&root, job_id, active, |page, request_context| {
+                crate::speech::xunfei::download_work_audio(
+                    page,
+                    request_context,
+                    &works_id,
+                    &merged,
+                    active,
+                )
+            })
+        });
+        results.push(match result {
+            Ok(()) => {
+                progress(
+                    (index + 1) as f64 / total as f64,
+                    format!("已下载合并作品 {}/{}", index + 1, total),
+                );
+                MergedWork {
+                    audio: Some(merged),
+                    error: None,
+                }
+            }
+            Err(error) => MergedWork {
+                audio: None,
+                error: Some(format!("{error:#}")),
+            },
+        });
+        ensure!(active()?, "已停止生成");
+    }
+    Ok(results)
 }
 
 #[cfg(test)]

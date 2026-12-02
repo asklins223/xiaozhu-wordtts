@@ -203,6 +203,7 @@ impl Desktop {
                 EntryKind::Paper => !self.system_input.paper_setup.templates.has_data(),
             };
         let preferred_height = match overlay {
+            Overlay::Settings if self.settings_tab == crate::SettingsTab::Version => 386.,
             Overlay::Settings => 330.,
             Overlay::ReadingSettings | Overlay::Voices(_) => 428.,
             Overlay::SystemInputReconcile(_) => 252.,

@@ -47,11 +47,14 @@ impl Desktop {
                 move |this, _, cx| this.select_settings_tab(tab, cx),
             ));
         }
-        let content = match self.settings_tab {
-            SettingsTab::General => self.settings_appearance(palette, cx),
-            SettingsTab::Extensions => self.settings_resources(palette, cx),
-            SettingsTab::Data => self.settings_collection(palette, cx),
-            SettingsTab::Version => self.settings_version(palette, cx),
+        let (content, footer) = match self.settings_tab {
+            SettingsTab::General => (self.settings_appearance(palette, cx), None),
+            SettingsTab::Extensions => (self.settings_resources(palette, cx), None),
+            SettingsTab::Data => (self.settings_collection(palette, cx), None),
+            SettingsTab::Version => {
+                let (content, footer) = self.settings_version(palette, cx);
+                (content, Some(footer))
+            }
         };
         let frame = self.view_motion.overlay_page.sample(
             "settings",
@@ -86,6 +89,7 @@ impl Desktop {
                         ),
                 ),
             )
+            .children(footer)
     }
 
     fn settings_appearance(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
@@ -341,9 +345,10 @@ impl Desktop {
         content
     }
 
-    fn settings_version(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+    fn settings_version(&mut self, palette: Palette, cx: &mut Context<Self>) -> (Div, Div) {
         let checking = matches!(self.update_state, UpdateState::Checking);
         let downloading = matches!(self.update_state, UpdateState::Downloading);
+        let downloaded = matches!(self.update_state, UpdateState::Downloaded { .. });
         let update = self.available_update.clone();
         let (status, explanation, mark, color) = match (&self.update_state, &update) {
             (UpdateState::Checking, _) => (
@@ -353,13 +358,21 @@ impl Desktop {
                 palette.muted,
             ),
             (UpdateState::Downloading, _) => (
-                "正在下载并安装更新",
-                "完成后应用会自动重启。".to_owned(),
+                "正在下载更新",
+                "下载期间可以继续使用 WordTTS。".to_owned(),
                 Icon::Download,
                 palette.blue,
             ),
+            (UpdateState::Downloaded { release, error }, _) => (
+                "更新已下载",
+                error.clone().unwrap_or_else(|| {
+                    format!("v{} 已就绪。选好时间后重启安装。", release.Version)
+                }),
+                Icon::Check,
+                palette.blue,
+            ),
             (UpdateState::Failed(error), Some(update)) => (
-                "检查失败，保留上次结果",
+                "暂未安装更新",
                 format!("可下载 v{} · {}", update.version, error),
                 Icon::Reset,
                 palette.warning,
@@ -383,40 +396,45 @@ impl Desktop {
                 palette.success,
             ),
         };
-        let check = self
-            .control(
+        let secondary = if downloaded {
+            self.control(
+                "settings-update-later",
+                "稍后",
+                Tone::Quiet,
+                true,
+                palette,
+                cx,
+                |this, window, cx| this.dismiss_overlay(window, cx),
+            )
+        } else {
+            self.control(
                 "settings-check-update",
-                if checking {
-                    "检查中"
-                } else {
-                    "检查更新"
-                },
-                Tone::Secondary,
+                "检查更新",
+                Tone::Quiet,
                 !checking && !downloading,
                 palette,
                 cx,
                 |this, _, cx| this.refresh_update(cx),
             )
-            .rounded_full();
-        let download = update.as_ref().map(|update| {
-            self.control(
-                "settings-download-update",
-                if downloading {
-                    "更新中…"
-                } else {
-                    "下载更新"
-                },
-                Tone::Primary,
-                update.installable && !downloading,
-                palette,
-                cx,
-                |this, _, cx| this.install_update(cx),
-            )
-        });
-        let logo = self
-            .brand
-            .clone()
-            .map(|image| img(image).size(px(42.)).rounded(px(11.)));
+        };
+        let primary = update
+            .as_ref()
+            .filter(|update| update.installable)
+            .map(|_| {
+                self.control(
+                    "settings-download-update",
+                    self.update_state.action_label(),
+                    Tone::Primary,
+                    !checking && !downloading,
+                    palette,
+                    cx,
+                    |this, _, cx| this.advance_update(cx),
+                )
+            });
+        let target_version = match &self.update_state {
+            UpdateState::Downloaded { release, .. } => Some(release.Version.clone()),
+            _ => update.as_ref().map(|update| update.version.to_string()),
+        };
         let mut content = div()
             .flex()
             .flex_col()
@@ -426,66 +444,46 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap(px(14.))
-                    .p(px(13.))
-                    .rounded(px(16.))
+                    .rounded(px(11.))
                     .bg(palette.field)
-                    .children(logo)
+                    .px(px(15.))
+                    .py(px(10.))
+                    .children(
+                        self.brand
+                            .clone()
+                            .map(|image| img(image).size(px(34.)).rounded(px(9.))),
+                    )
+                    .child(version_label(
+                        "当前版本",
+                        crate::startup::INSTALLED_VERSION,
+                        palette,
+                    ))
+                    .children(target_version.map(|version| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(div().w(px(1.)).h(px(24.)).bg(palette.border))
+                            .child(version_label("更新版本", &version, palette))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(4.))
+                    .child(icon(mark, color, 17.))
                     .child(
                         div()
                             .flex()
                             .flex_1()
                             .min_w_0()
                             .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("小猪 WordTTS"),
-                            )
-                            .child(caption(
-                                concat!("当前版本  v", env!("CARGO_PKG_VERSION")),
-                                palette.muted,
-                            )),
-                    )
-                    .child(
-                        caption("稳定版", palette.muted)
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded_full()
-                            .bg(palette.paper),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(4.))
-                    .child(
-                        div()
-                            .size(px(34.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(palette.field)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(mark, color, 16.)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w(px(150.))
-                            .flex_col()
-                            .gap(px(3.))
+                            .gap(px(4.))
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(status))
                             .child(caption(explanation, palette.muted).line_height(px(19.))),
-                    )
-                    .children(download)
-                    .child(check),
+                    ),
             );
         if let Some(update) = update
             && !update.message.is_empty()
@@ -513,8 +511,34 @@ impl Desktop {
                     ),
             );
         }
-        content.child(caption("启动时自动检查更新", palette.muted).px(px(4.)))
+        let footer = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(palette.border)
+            .pt(px(9.))
+            .child(secondary)
+            .children(primary);
+        (content, footer)
     }
+}
+
+fn version_label(label: &'static str, version: &str, palette: Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(caption(label, palette.muted))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("v{version}")),
+        )
 }
 
 fn preference_row(label: &str, palette: Palette) -> Div {

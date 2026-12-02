@@ -11,13 +11,17 @@ use serde_json::{Value, json};
 use wordtts_protocol::VoiceParams;
 
 use super::BOUNDARY_MS;
-use super::plan::{Row, Work};
+use super::plan::Work;
 use crate::browser::Page;
+use crate::speech::xunfei::RequestContext;
+
+mod editor;
+mod selection;
 
 const VISIBLE_JS: &str = r#"const visible = el => { const rect = el.getBoundingClientRect(); return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
 const norm = value => String(value || '').replace(/\s+/g, '').toLowerCase();"#;
 
-fn panel_expression() -> String {
+fn panel_expression(require_use: bool) -> String {
     format!(
         r#"(() => {{
             {VISIBLE_JS}
@@ -26,7 +30,7 @@ fn panel_expression() -> String {
             for (const root of roots) {{
                 if (!search(root)) continue;
                 const buttons = Array.from(root.querySelectorAll('button,[role="button"]'));
-                if (buttons.some(button => norm(button.innerText) === '使用')) return root;
+                if (!{require_use} || buttons.some(button => visible(button) && norm(button.innerText) === '使用')) return root;
             }}
             return null;
         }})()"#
@@ -46,14 +50,20 @@ fn card_expression(panel: &str, name: &str) -> Result<String> {
             {VISIBLE_JS}
             const panel = ({panel});
             if (!panel) return null;
-            const wanted = norm({name});
-            const controls = Array.from(panel.querySelectorAll('button,[role="button"],[data-speaker-id],.cursor-pointer')).filter(visible);
+            const nameKey = value => norm(value).replace(/[-－]/g, '');
+            const wanted = nameKey({name});
+            const controls = new Set(Array.from(panel.querySelectorAll('button,[role="button"],[data-speaker-id],.cursor-pointer')));
+            for (const image of panel.querySelectorAll('img[alt]')) {{
+                if (nameKey(image.alt) !== wanted) continue;
+                const card = image.closest('button,[role="button"],[data-speaker-id],.cursor-pointer,.w-full');
+                if (card && panel.contains(card)) controls.add(card);
+            }}
             const candidates = [];
             for (const el of controls) {{
-                if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-                const text = norm(el.innerText);
-                const alt = norm(el.querySelector('img[alt]')?.getAttribute('alt'));
-                const label = norm((el.querySelector('p,strong,[class*="name"],[class*="title"]')?.textContent) || '');
+                if (!visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                const text = nameKey(el.innerText);
+                const alt = nameKey(el.querySelector('img[alt]')?.getAttribute('alt'));
+                const label = nameKey(el.querySelector('p,strong,[class*="name"],[class*="title"]')?.textContent);
                 if (!text && !alt) continue;
                 if (text.includes('使用') || text === '多人配音') continue;
                 if (!(text.includes(wanted) || alt.includes(wanted) || label.includes(wanted))) continue;
@@ -97,37 +107,31 @@ fn param_expression(panel: &str, label: &str) -> String {
     )
 }
 
-fn control_expression(label: &str, scope: Option<&str>) -> Result<String> {
-    let label = serde_json::to_string(label)?;
+fn control_expression(labels: &[&str], scope: Option<&str>) -> Result<String> {
+    let labels = serde_json::to_string(labels)?;
     let scope = scope.unwrap_or("document");
     Ok(format!(
         r#"(() => {{
             {VISIBLE_JS}
             const scopeRoot = ({scope});
             if (!scopeRoot) return null;
-            const wanted = norm({label});
+            const wanted = new Set({labels}.map(norm));
             const controls = Array.from(scopeRoot.querySelectorAll('button,[role="button"],[data-speaker-id],.cursor-pointer')).filter(visible);
-            return controls.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true' && norm(el.innerText) === wanted) || null;
+            return controls.find(el => !el.closest('.ssml-editor') && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+                && [el.innerText, el.getAttribute('aria-label'), el.title].some(label => wanted.has(norm(label)))) || null;
         }})()"#
     ))
 }
 
-fn rows_expression() -> &'static str {
-    r#"(() => Array.from(document.querySelectorAll('.ssml-editor p')).map(p => {
-        const clone = p.cloneNode(true);
-        clone.querySelectorAll('.ssml-editor-placeholder').forEach(node => node.remove());
-        return clone.innerText;
-    }))()"#
-}
-
-fn selection_expression(first: usize, last: usize) -> String {
+fn selection_expression(first: usize, last: usize, caret_at_end: bool) -> String {
     format!(
-        r#"(([firstIndex, lastIndex]) => {{
+        r#"(([firstIndex, lastIndex, caretAtEnd]) => {{
             const paragraphs = Array.from(document.querySelectorAll('.ssml-editor p'));
             const first = paragraphs[Number(firstIndex)];
             const last = paragraphs[Number(lastIndex)];
             if (!first || !last) return null;
-            const isMetadata = node => Boolean(node?.parentElement?.closest('.ssml-tag, .ssml-editor-placeholder, [data-type="range_anchor"]'));
+            const metadata = '.ssml-tag, .ssml-editor-placeholder, [data-type="range_anchor"], [contenteditable="false"]';
+            const isMetadata = node => Boolean(node?.parentElement?.closest(metadata));
             const textNodes = root => {{
                 const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
                 const out = [];
@@ -143,17 +147,23 @@ fn selection_expression(first: usize, last: usize) -> String {
             if (!firstNodes.length || !lastNodes.length) return null;
             const editor = first.closest('.ssml-editor');
             if (!editor) return null;
-            editor.focus();
+            last.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});
+            editor.focus({{preventScroll:true}});
             const range = document.createRange();
             range.setStart(firstNodes[0], 0);
             const lastNode = lastNodes[lastNodes.length - 1];
             range.setEnd(lastNode, lastNode.textContent?.length || 0);
+            if (caretAtEnd) range.collapse(false);
             const selection = window.getSelection();
             if (!selection) return null;
             selection.removeAllRanges();
             selection.addRange(range);
-            return {{ text: range.cloneContents().textContent || '' }};
-        }})([{first}, {last}])"#
+            const content = range.cloneContents();
+            content.querySelectorAll(metadata).forEach(node => node.remove());
+            const rect = last.getBoundingClientRect();
+            return {{ text: content.textContent || '', focused: document.activeElement === editor,
+                x: rect.left + rect.width / 2, y: rect.top + Math.min(6, Math.max(3, rect.height * 0.12)) }};
+        }})([{first}, {last}, {caret_at_end}])"#
     )
 }
 
@@ -242,57 +252,12 @@ fn pause_expression(boundaries: &[(usize, u32)]) -> Result<String> {
 
 // 对齐旧版 page_scripts.DISMISS_LOCAL_DRAFT_PROMPT：持久化 profile 重新打开后
 // 页面会先弹「发现本地缓存」拦截层，必须先处理，否则录入落空。
-const DISMISS_LOCAL_DRAFT: &str = r#"() => {
-const normalize = value => String(value || '').replace(/\s+/g, '').trim();
-const visible = el => {
-  const style = window.getComputedStyle(el);
-  const rect = el.getBoundingClientRect();
-  return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-    && rect.width > 0 && rect.height > 0;
-};
-const roots = [];
-for (const element of document.querySelectorAll('body *')) {
-  if (!visible(element)) continue;
-  const text = normalize(element.innerText || element.textContent || '');
-  const cacheNotice = text.includes('发现本地缓存') || text.includes('检测到本地编辑缓存') || text.includes('本地编辑缓存');
-  const recoveryChoice = text.includes('恢复本地缓存') || text.includes('是否恢复') || text.includes('空白开始') || text.includes('使用云端缓存');
-  if (!cacheNotice || !recoveryChoice) continue;
-  roots.push({element, size: text.length});
-}
-roots.sort((left, right) => left.size - right.size);
-for (const {element} of roots) {
-  for (const control of element.querySelectorAll('button,[role="button"],[tabindex]')) {
-    if (!visible(control)) continue;
-    if (control.disabled || control.getAttribute('aria-disabled') === 'true') continue;
-    const label = normalize(control.innerText || control.textContent || '');
-    if (label === '空白开始' || label === '从空白开始' || label === '新建空白'
-        || label === '不恢复缓存' || label === '使用云端缓存') {
-      control.click();
-      return 'clicked';
-    }
-  }
-}
-return roots.length ? 'blocked' : 'none';
-}"#;
-
 pub(crate) fn normalize_text(value: &str) -> String {
     value
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect::<String>()
         .to_lowercase()
-}
-
-fn read_rows(page: &mut Page<'_>) -> Result<Vec<String>> {
-    let values = page.eval(rows_expression())?;
-    Ok(values
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .map(|row| row.as_str().unwrap_or_default().trim().to_owned())
-                .collect()
-        })
-        .unwrap_or_default())
 }
 
 fn wait_until(
@@ -314,7 +279,7 @@ fn wait_until(
 }
 
 fn click_control(page: &mut Page<'_>, label: &str, panel: Option<&str>) -> Result<()> {
-    let expression = control_expression(label, panel)?;
+    let expression = control_expression(&[label], panel)?;
     ensure!(
         page.eval(&format!("!!({expression})"))?.as_bool() == Some(true),
         "页面上找不到可用的「{label}」按钮"
@@ -323,102 +288,31 @@ fn click_control(page: &mut Page<'_>, label: &str, panel: Option<&str>) -> Resul
     Ok(())
 }
 
-fn editor_element(page: &mut Page<'_>) -> Result<()> {
-    page.click_expression("document.querySelector('.ssml-editor')")?;
-    Ok(())
-}
-
-fn dismiss_local_draft(page: &mut Page<'_>) -> Result<()> {
-    let result = page.eval(&format!("({DISMISS_LOCAL_DRAFT})()"))?;
-    ensure!(
-        result.as_str() != Some("blocked"),
-        "讯飞页面被本地编辑缓存弹窗遮挡"
-    );
-    Ok(())
-}
-
-pub(crate) fn clear_editor(page: &mut Page<'_>) -> Result<()> {
-    dismiss_local_draft(page)?;
-    let _ = page.press_escape();
-    editor_element(page)?;
-    page.select_all()?;
-    page.press_backspace()?;
-    wait_until(
-        || Ok(read_rows(page)?.iter().all(|row| row.trim().is_empty())),
-        Duration::from_secs(3),
-        Duration::from_millis(40),
-        "多人配音编辑器未能清空",
-    )
-}
-
-pub(crate) fn input_rows(
-    page: &mut Page<'_>,
-    rows: &[Row],
-    active: &dyn Fn() -> Result<bool>,
-    progress: &mut dyn FnMut(f64, String),
-) -> Result<Vec<String>> {
-    ensure!(!rows.is_empty(), "多人配音作品没有可录入的行");
-    let values = rows
-        .iter()
-        .flat_map(|row| {
-            row.text
-                .split('\n')
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    ensure!(!values.is_empty(), "多人配音作品没有可录入的文本");
-    ensure!(
-        values.iter().all(|value| !value.is_empty()),
-        "多人配音文本包含空行，无法安全定位选区"
-    );
-    clear_editor(page)?;
-    ensure!(active()?, "已停止生成");
-    editor_element(page)?;
-    page.insert_text(&values.join("\n"))?;
-    progress(0.05, format!("正在录入 {} 行", values.len()));
-    wait_until(
-        || {
-            let current = read_rows(page)?;
-            Ok(current.len() == values.len()
-                && current
-                    .iter()
-                    .zip(&values)
-                    .all(|(actual, expected)| normalize_text(actual) == normalize_text(expected)))
-        },
-        Duration::from_secs(8),
-        Duration::from_millis(60),
-        "多人配音编辑器行数与文本回读不一致",
-    )?;
-    Ok(values)
-}
-
-fn select_rows(page: &mut Page<'_>, rows: &[String], first: usize, last: usize) -> Result<()> {
+fn select_rows(page: &mut Page<'_>, rows: &[String], first: usize, last: usize) -> Result<Value> {
     let expected = rows[first..=last]
         .iter()
         .map(|row| normalize_text(row))
         .collect::<String>();
-    let selected = page.eval(&selection_expression(first, last))?;
+    let selected = page.eval(&selection_expression(first, last, false))?;
     let text = selected
         .get("text")
         .and_then(Value::as_str)
         .context("多人配音选区无法建立")?;
     ensure!(
-        normalize_text(text) == expected,
-        "多人配音选区校验失败：期望 {expected:?}，实际 {:?}；已停止以免误套用音色",
-        normalize_text(text)
+        selected["focused"].as_bool() == Some(true) && normalize_text(text) == expected,
+        "多人配音第 {}–{} 行的正文字段或焦点校验失败",
+        first + 1,
+        last + 1,
     );
-    Ok(())
+    Ok(selected)
 }
 
 fn wait_panel(page: &mut Page<'_>, timeout: Duration) -> Result<String> {
+    let expression = panel_expression(true);
     let started = Instant::now();
     loop {
-        let panel = page.eval(&panel_expression())?;
-        if panel.as_object().is_some() {
-            return Ok(format!("({})", panel_expression()));
+        if page.eval(&format!("!!({expression})"))?.as_bool() == Some(true) {
+            return Ok(expression);
         }
         if started.elapsed() >= timeout {
             bail!("“多人配音”面板未加载");
@@ -428,15 +322,55 @@ fn wait_panel(page: &mut Page<'_>, timeout: Duration) -> Result<String> {
 }
 
 fn open_panel(page: &mut Page<'_>) -> Result<String> {
-    if page.eval(&panel_expression())?.as_object().is_some() {
-        return Ok(format!("({})", panel_expression()));
+    let panel = panel_expression(true);
+    if page.eval(&format!("!!({panel})"))?.as_bool() == Some(true) {
+        return Ok(panel);
     }
-    click_control(page, "多人配音", None)?;
+    let button = control_expression(&["多人配音"], None)?;
+    // ProseMirror updates the toolbar after the native selectionchange event.
+    wait_until(
+        || Ok(page.eval(&format!("!!({button})"))?.as_bool() == Some(true)),
+        Duration::from_secs(3),
+        Duration::from_millis(40),
+        "多人配音工具栏尚未就绪",
+    )?;
+    page.click_expression(&button)?;
     wait_panel(page, Duration::from_secs(8))
 }
 
-fn close_panel(page: &mut Page<'_>) {
-    let _ = page.press_escape();
+fn close_panel(page: &mut Page<'_>, active: &dyn Fn() -> Result<bool>) -> Result<()> {
+    let panel = panel_expression(false);
+    let closed = format!("!({panel})");
+    if page.eval(&closed)?.as_bool() == Some(true) {
+        return Ok(());
+    }
+    page.press_escape()?;
+    if wait_until(
+        || {
+            ensure!(active()?, "已停止生成");
+            Ok(page.eval(&closed)?.as_bool() == Some(true))
+        },
+        Duration::from_millis(450),
+        Duration::from_millis(60),
+        "讯飞音色面板仍可见",
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    ensure!(active()?, "已停止生成");
+    let close = control_expression(&["关闭", "取消", "×", "✕", "close", "cancel"], Some(&panel))?;
+    page.click_expression(&close)
+        .context("讯飞多人配音面板遮挡编辑器，无法关闭")?;
+    wait_until(
+        || {
+            ensure!(active()?, "已停止生成");
+            Ok(page.eval(&closed)?.as_bool() == Some(true))
+        },
+        Duration::from_secs(2),
+        Duration::from_millis(60),
+        "讯飞多人配音面板关闭超时",
+    )
 }
 
 fn apply_voice(
@@ -444,18 +378,19 @@ fn apply_voice(
     voice_name: &str,
     params: VoiceParams,
     rows: &[String],
-    first: usize,
-    last: usize,
-) -> Result<()> {
+    indices: &[usize],
+    active: &dyn Fn() -> Result<bool>,
+) -> Result<String> {
     let panel = open_panel(page)?;
     let search = search_input_expression(&panel);
     page.fill_expression(&search, voice_name)?;
     wait_until(
         || {
+            ensure!(active()?, "已停止生成");
             Ok(page
-                .eval(&card_expression(&panel, voice_name)?)?
-                .as_object()
-                .is_some())
+                .eval(&format!("!!({})", card_expression(&panel, voice_name)?))?
+                .as_bool()
+                == Some(true))
         },
         Duration::from_secs(8),
         Duration::from_millis(80),
@@ -492,7 +427,10 @@ fn apply_voice(
         let expected = value.to_string();
         let field = param_expression(&panel, label);
         wait_until(
-            || Ok(page.eval(&field)?.as_object().is_some()),
+            || {
+                ensure!(active()?, "已停止生成");
+                Ok(page.eval(&format!("!!({field})"))?.as_bool() == Some(true))
+            },
             Duration::from_secs(8),
             Duration::from_millis(80),
             &format!("“多人配音”面板的{label}输入框未加载"),
@@ -512,14 +450,26 @@ fn apply_voice(
         )?;
     }
     click_control(page, "使用", Some(&panel))?;
+    let mut verified_speaker = String::new();
     wait_until(
-        || Ok(verify_marks(page, &speaker_id, params, rows, first, last).is_ok()),
+        || {
+            ensure!(active()?, "已停止生成");
+            if let Ok(id) = verify_marks(page, &speaker_id, params, rows, indices) {
+                verified_speaker = id;
+                return Ok(true);
+            }
+            Ok(false)
+        },
         Duration::from_secs(8),
         Duration::from_millis(120),
-        &format!("多人配音音色标记回读失败：行 {}-{}", first + 1, last + 1),
+        &format!(
+            "多人配音音色标记回读失败：{voice_name}，第 {} 行起共 {} 行",
+            indices[0] + 1,
+            indices.len()
+        ),
     )?;
-    close_panel(page);
-    Ok(())
+    close_panel(page, active)?;
+    Ok(verified_speaker)
 }
 
 fn verify_marks(
@@ -527,29 +477,29 @@ fn verify_marks(
     speaker_id: &str,
     params: VoiceParams,
     rows: &[String],
-    first: usize,
-    last: usize,
-) -> Result<()> {
-    let indices = (first..=last).collect::<Vec<_>>();
-    let snapshot = page.eval(&marks_expression(&indices)?)?;
+    indices: &[usize],
+) -> Result<String> {
+    let snapshot = page.eval(&marks_expression(indices)?)?;
     let items = snapshot.as_array().context("多人配音标记快照无效")?;
     ensure!(items.len() == indices.len(), "多人配音标记数量不符");
-    for (item, &index) in items.iter().zip(&indices) {
+    let mut chosen = speaker_id;
+    for (item, &index) in items.iter().zip(indices) {
         ensure!(
             item.get("markCount").and_then(Value::as_u64) == Some(1),
             "第 {} 行音色标记数量不为 1",
             index + 1
         );
         let actual_speaker = item.get("speakerId").and_then(Value::as_str).unwrap_or("");
-        if speaker_id.is_empty() {
+        if chosen.is_empty() {
             ensure!(
                 !actual_speaker.trim().is_empty(),
                 "第 {} 行音色标记缺少 speakerId",
                 index + 1
             );
+            chosen = actual_speaker;
         } else {
             ensure!(
-                actual_speaker == speaker_id,
+                actual_speaker == chosen,
                 "第 {} 行音色标记与所选音色不一致",
                 index + 1
             );
@@ -577,7 +527,7 @@ fn verify_marks(
             index + 1
         );
     }
-    Ok(())
+    Ok(chosen.to_owned())
 }
 
 fn insert_pause(page: &mut Page<'_>, row_index: usize) -> Result<()> {
@@ -594,28 +544,42 @@ fn insert_pause(page: &mut Page<'_>, row_index: usize) -> Result<()> {
             bail!("讯飞停顿标记位置或数量异常，拒绝重复插入");
         }
     }
-    let _ = page.eval(&selection_expression(row_index, row_index))?;
-    page.press_arrow_right()?;
-    thread::sleep(Duration::from_millis(30));
-    // 老页面把 2s 放在工具栏；新版本先点「停顿」再选时长菜单（旧版
-    // _click_composite_pause_control 的两条路径都要支持）。
-    if click_control(page, "2s", None).is_err() {
-        click_control(page, "停顿", None)?;
-        let mut chosen = false;
-        for label in ["2s", "2 秒", "2000ms"] {
-            if click_control(page, label, None).is_ok() {
-                chosen = true;
-                break;
-            }
-        }
-        ensure!(chosen, "页面上找不到可用的 2s 停顿选项");
+    let selection = selection_expression(row_index, row_index, true);
+    ensure!(
+        page.eval(&selection)?.is_object(),
+        "无法定位第 {} 行末尾的停顿",
+        row_index + 1
+    );
+    let duration = control_expression(&["2s", "2 秒", "2000ms"], None)?;
+    let trigger = control_expression(&["停顿", "插入停顿"], None)?;
+    wait_until(
+        || {
+            Ok(page
+                .eval(&format!("!!(({duration}) || ({trigger}))"))?
+                .as_bool()
+                == Some(true))
+        },
+        Duration::from_secs(2),
+        Duration::from_millis(40),
+        "停顿工具栏尚未就绪",
+    )?;
+    if page.eval(&format!("!!({duration})"))?.as_bool() != Some(true) {
+        page.click_expression(&trigger)?;
+        wait_until(
+            || Ok(page.eval(&format!("!!({duration})"))?.as_bool() == Some(true)),
+            Duration::from_secs(2),
+            Duration::from_millis(40),
+            "页面上找不到可用的 2s 停顿选项",
+        )?;
+        ensure!(page.eval(&selection)?.is_object(), "停顿的行尾选区已失效");
     }
+    page.click_expression(&duration)?;
     wait_until(
         || {
             Ok(page
                 .eval(&pause_expression(&boundaries)?)?
                 .as_array()
-                .is_none_or(|items| items.is_empty()))
+                .is_some_and(|items| items.is_empty()))
         },
         Duration::from_secs(3),
         Duration::from_millis(60),
@@ -625,13 +589,14 @@ fn insert_pause(page: &mut Page<'_>, row_index: usize) -> Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubmitMark {
-    BeforeClick,
-    AfterClick,
+    SettingsOpen,
+    MaySubmit,
 }
 
 /// 在已打开的编辑器里录入并配置一个作品，返回捕获到的 worksId。
 pub(crate) fn prepare_and_submit(
     page: &mut Page<'_>,
+    request_context: &mut RequestContext,
     work: &Work,
     active: &dyn Fn() -> Result<bool>,
     mut mark: impl FnMut(SubmitMark) -> Result<()>,
@@ -641,6 +606,7 @@ pub(crate) fn prepare_and_submit(
     let mut item_last_rows = Vec::new();
     let mut signatures = Vec::new();
     for item in &work.items {
+        let start = rows.len();
         for row in &item.rows {
             for line in row
                 .text
@@ -652,52 +618,15 @@ pub(crate) fn prepare_and_submit(
                 signatures.push((row.voice_id.clone(), row.voice_name.clone(), row.params));
             }
         }
+        ensure!(
+            rows.len() > start,
+            "第 {} 段没有可合成的文本",
+            item.segment_id
+        );
         item_last_rows.push(rows.len() - 1);
     }
-    ensure!(!rows.is_empty(), "作品没有可合成的文本");
-    let values = input_rows(page, &work_rows(work), active, progress)?;
-    ensure!(values.len() == rows.len(), "录入行数与计划不一致");
-
-    let base_signature = most_common(&signatures);
-    select_rows(page, &values, 0, values.len() - 1)?;
-    progress(0.15, "正在配置默认音色".into());
-    apply_voice(
-        page,
-        &base_signature.1,
-        base_signature.2,
-        &values,
-        0,
-        values.len() - 1,
-    )?;
-    let mut done = 0usize;
-    let mut index = 0usize;
-    while index < signatures.len() {
-        if signatures[index] == base_signature {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index + 1 < signatures.len() && signatures[index + 1] == signatures[start] {
-            index += 1;
-        }
-        let end = index;
-        ensure!(active()?, "已停止生成");
-        select_rows(page, &values, start, end)?;
-        apply_voice(
-            page,
-            &signatures[start].1,
-            signatures[start].2,
-            &values,
-            start,
-            end,
-        )?;
-        done += end - start + 1;
-        progress(
-            0.15 + 0.35 * done as f64 / signatures.len() as f64,
-            format!("已配置音色 {}/{} 行", done, signatures.len()),
-        );
-        index += 1;
-    }
+    editor::input_rows(page, &rows, active, progress)?;
+    selection::apply_voices(page, &rows, &signatures, active, progress)?;
     ensure!(active()?, "已停止生成");
     for (done, &row_index) in item_last_rows
         .iter()
@@ -712,41 +641,23 @@ pub(crate) fn prepare_and_submit(
         );
     }
     ensure!(active()?, "已停止生成");
-    // 只有真正派发了点击才把 pending 标成不确定；按钮没找到时允许重试。
-    mark(SubmitMark::BeforeClick)?;
+    let generate = control_expression(&["生成音频"], None)?;
+    wait_until(
+        || Ok(page.eval(&format!("!!({generate})"))?.as_bool() == Some(true)),
+        Duration::from_secs(5),
+        Duration::from_millis(100),
+        "讯飞生成音频按钮尚未就绪",
+    )?;
     page.clear_events();
-    if super::super::xunfei::click_exact(page, "生成音频").is_err() {
-        // 旧版回退 button.bg-blue-600，兼容按钮文案改版。
-        page.click_expression("(() => Array.from(document.querySelectorAll('button.bg-blue-600')).find(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0) || null)")?;
-    }
-    mark(SubmitMark::AfterClick)?;
-    let works_id = super::super::xunfei::submit_and_track(page, &work.name)?;
+    mark(SubmitMark::MaySubmit)?;
+    page.click_expression(&generate)?;
+    let works_id = super::super::xunfei::submit_and_track(
+        page,
+        request_context,
+        &work.name,
+        active,
+        &mut mark,
+    )?;
     progress(0.75, "已提交合并作品，等待合成".into());
     Ok(works_id)
-}
-
-fn work_rows(work: &Work) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for item in &work.items {
-        for row in &item.rows {
-            rows.push(row.clone());
-        }
-    }
-    rows
-}
-
-fn most_common(signatures: &[(String, String, VoiceParams)]) -> (String, String, VoiceParams) {
-    let mut counts: Vec<((String, String, VoiceParams), usize, usize)> = Vec::new();
-    for (index, signature) in signatures.iter().enumerate() {
-        if let Some(entry) = counts.iter_mut().find(|entry| entry.0 == *signature) {
-            entry.1 += 1;
-        } else {
-            counts.push((signature.clone(), 1, index));
-        }
-    }
-    counts
-        .into_iter()
-        .max_by(|left, right| left.1.cmp(&right.1).then(right.2.cmp(&left.2)))
-        .map(|entry| entry.0)
-        .unwrap_or_else(|| signatures[0].clone())
 }

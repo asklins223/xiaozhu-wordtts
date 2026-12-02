@@ -1,248 +1,312 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::process::{Child, Command};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    App, Bounds, Context, FontWeight, Render, RenderImage, Rgba, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    App, Bounds, Context, FocusHandle, KeyBinding, PathPromptOptions, Render, RenderImage,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions,
+    prelude::*, px, size,
 };
 
-#[derive(Default)]
-struct SetupState {
-    status: String,
-    failed: bool,
-    finished: bool,
+#[cfg(windows)]
+mod platform;
+mod removal;
+mod view;
+#[cfg(windows)]
+#[path = "../../shared/windows_frame.rs"]
+mod windows_frame;
+#[cfg(windows)]
+#[path = "../../shared/windows_installation.rs"]
+mod windows_installation;
+
+#[cfg(not(windows))]
+mod platform {
+    use std::path::Path;
+
+    use anyhow::Result;
+
+    use super::{InstallOptions, removal::RemovalTarget};
+
+    pub(super) const INSTALL_FOLDER: &str = "XiaozhuWordTTS";
+
+    pub(super) fn load() -> Result<InstallOptions> {
+        anyhow::bail!("安装向导仅支持 Windows")
+    }
+
+    pub(super) fn validate_destination(_: &Path) -> Result<()> {
+        anyhow::bail!("安装向导仅支持 Windows")
+    }
+
+    pub(super) fn install(_: &InstallOptions) -> Result<Vec<String>> {
+        anyhow::bail!("安装向导仅支持 Windows")
+    }
+
+    pub(super) fn launch(_: &Path) -> Result<()> {
+        anyhow::bail!("安装向导仅支持 Windows")
+    }
+
+    pub(super) fn load_removal() -> Result<RemovalTarget> {
+        anyhow::bail!("卸载向导仅支持 Windows")
+    }
+
+    pub(super) fn remove(_: &RemovalTarget) -> Result<()> {
+        anyhow::bail!("卸载向导仅支持 Windows")
+    }
+
+    pub(super) fn stage_removal() -> Result<()> {
+        anyhow::bail!("卸载向导仅支持 Windows")
+    }
 }
 
-struct SetupView {
-    state: Arc<Mutex<SetupState>>,
+actions!(setup, [TabNext, TabPrevious, Cancel]);
+
+#[derive(Clone)]
+struct InstallOptions {
+    destination: PathBuf,
+    existing: bool,
+    desktop: bool,
+    start_menu: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Destination,
+    Shortcuts,
+    Installing,
+    Complete,
+}
+
+struct Wizard {
+    options: Option<InstallOptions>,
+    step: Step,
+    error: Option<String>,
+    warnings: Vec<String>,
+    installing: Arc<AtomicBool>,
+    focus: HashMap<&'static str, FocusHandle>,
+    focus_next: Option<&'static str>,
     brand: Option<Arc<RenderImage>>,
 }
 
-impl SetupView {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let state = Arc::new(Mutex::new(SetupState {
-            status: "正在安装 小猪 WordTTS…".to_owned(),
-            ..SetupState::default()
-        }));
-        let view = Self {
-            state: state.clone(),
-            brand: brand(),
+impl Wizard {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(windows)]
+        windows_frame::install(window, cx);
+        let (options, error) = match platform::load() {
+            Ok(options) => (Some(options), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
         };
-        view.start(state, cx);
-        view
-    }
-
-    fn start(&self, state: Arc<Mutex<SetupState>>, cx: &mut Context<Self>) {
-        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let bg = cx.background_executor().clone();
-        let work_state = state.clone();
-        let work_child = child_slot.clone();
-        bg.spawn({
-            let bg = bg.clone();
-            async move {
-                let exe = std::env::current_exe().ok();
-                let setup = exe.as_ref().and_then(|exe| {
-                    let dir = exe.parent()?;
-                    std::fs::read_dir(dir)
-                        .ok()?
-                        .flatten()
-                        .map(|entry| entry.path())
-                        .find(|path| {
-                            let name = path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().to_lowercase())
-                                .unwrap_or_default();
-                            name.contains("setup")
-                                && name.ends_with(".exe")
-                                && path.as_path() != exe.as_path()
-                        })
-                });
-                let Some(setup) = setup else {
-                    let mut state = work_state.lock().unwrap();
-                    state.status = "未找到安装组件，请重新下载安装包".to_owned();
-                    state.failed = true;
-                    state.finished = true;
-                    return;
-                };
-                let mut command = Command::new(&setup);
-                command.arg("--silent");
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    command.creation_flags(0x08000000);
-                }
-                let child = match command.spawn() {
-                    Ok(child) => child,
-                    Err(_) => {
-                        let mut state = work_state.lock().unwrap();
-                        state.status = "无法启动安装，请重试".to_owned();
-                        state.failed = true;
-                        state.finished = true;
-                        return;
-                    }
-                };
-                *work_child.lock().unwrap() = Some(child);
-                loop {
-                    bg.timer(Duration::from_millis(150)).await;
-                    let outcome = {
-                        let mut guard = work_child.lock().unwrap();
-                        match guard.as_mut() {
-                            Some(child) => match child.try_wait() {
-                                Ok(Some(status)) => Some(status.success()),
-                                Ok(None) => None,
-                                Err(_) => Some(false),
-                            },
-                            None => Some(false),
-                        }
-                    };
-                    match outcome {
-                        Some(true) => {
-                            let mut state = work_state.lock().unwrap();
-                            state.status = "安装完成，正在启动应用…".to_owned();
-                            state.finished = true;
-                            break;
-                        }
-                        Some(false) => {
-                            let mut state = work_state.lock().unwrap();
-                            state.status = "安装未完成，请重新下载安装包后重试".to_owned();
-                            state.failed = true;
-                            state.finished = true;
-                            break;
-                        }
-                        None => {}
-                    }
-                }
-            }
-        })
-        .detach();
-
-        let poll_state = state.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                bg.timer(Duration::from_millis(150)).await;
-                let finished = poll_state.lock().unwrap().finished;
-                let _ = this.update(cx, |_, cx| cx.notify());
-                if finished {
-                    break;
-                }
-            }
-            bg.timer(Duration::from_millis(1400)).await;
-            let _ = this.update(cx, |_, cx| cx.quit());
-        })
-        .detach();
-    }
-}
-
-impl Render for SetupView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.state.lock().unwrap();
-        let veil = Rgba {
-            alpha: 0.62,
-            ..rgb(0xf2f5fa)
-        };
-        let status_color = if state.failed {
-            rgb(0xad2534)
-        } else {
-            rgb(0x536176)
-        };
-        let fill = if state.failed {
-            0.
-        } else if state.finished {
-            1.
-        } else {
-            0.62
-        };
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(14.))
-            .text_color(rgb(0x17202e));
-        if let Some(brand) = self.brand.clone() {
-            content = content.child(img(brand).size(px(64.)).rounded(px(16.)));
+        let installing = Arc::new(AtomicBool::new(false));
+        let busy = installing.clone();
+        window.on_window_should_close(cx, move |_, _| !busy.load(Ordering::Relaxed));
+        let focus_next = Some(if options.is_some() { "next" } else { "close" });
+        Self {
+            options,
+            step: Step::Destination,
+            error,
+            warnings: Vec::new(),
+            installing,
+            focus: [
+                "browse",
+                "desktop",
+                "start-menu",
+                "close",
+                "back",
+                "next",
+                "install",
+                "open",
+                "done",
+            ]
+            .into_iter()
+            .map(|id| (id, cx.focus_handle().tab_stop(true)))
+            .collect(),
+            focus_next,
+            brand: view::brand(),
         }
-        content = content
-            .child(
-                div()
-                    .text_size(px(21.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("小猪 WordTTS"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(status_color)
-                    .child(state.status.clone()),
-            )
-            .child(
-                div()
-                    .w(px(232.))
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(rgb(0xdce4f0))
-                    .child(
-                        div()
-                            .w(px(232. * fill))
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(0x1a73fc)),
-                    ),
-            );
-        div()
-            .size_full()
-            .bg(veil)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(content)
     }
-}
 
-fn brand() -> Option<Arc<RenderImage>> {
-    let bytes = include_bytes!("../../desktop/assets/brand.png");
-    let mut pixels = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    fn browse(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择安装位置".into()),
+        });
+        cx.spawn(async move |wizard, cx| {
+            let result = selected.await;
+            let _ = wizard.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next()
+                            && let Some(options) = this.options.as_mut()
+                        {
+                            options.destination = if path.ends_with(platform::INSTALL_FOLDER) {
+                                path
+                            } else {
+                                path.join(platform::INSTALL_FOLDER)
+                            };
+                            this.error = None;
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.error = Some(format!("无法打开文件夹选择窗口：{error:#}"))
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
-    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+
+    fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(options) = &self.options else { return };
+        match platform::validate_destination(&options.destination) {
+            Ok(()) => {
+                self.step = Step::Shortcuts;
+                self.error = None;
+                window.focus(&self.focus["desktop"], cx);
+            }
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+        cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step = Step::Destination;
+        self.error = None;
+        window.focus(&self.focus["next"], cx);
+        cx.notify();
+    }
+
+    fn install(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(options) = self.options.clone() else {
+            return;
+        };
+        self.error = None;
+        self.step = Step::Installing;
+        self.installing.store(true, Ordering::Relaxed);
+        let install = cx
+            .background_executor()
+            .spawn(async move { platform::install(&options) });
+        cx.spawn(async move |wizard, cx| {
+            let result = install.await;
+            let _ = wizard.update(cx, |this, cx| {
+                this.installing.store(false, Ordering::Relaxed);
+                match result {
+                    Ok(warnings) => {
+                        this.step = Step::Complete;
+                        this.warnings = warnings;
+                        this.focus_next = Some("open");
+                    }
+                    Err(error) => {
+                        this.step = Step::Shortcuts;
+                        this.error = Some(format!("{error:#}"));
+                        this.focus_next = Some("install");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_desktop(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(options) = &mut self.options {
+            options.desktop = !options.desktop;
+        }
+        cx.notify();
+    }
+
+    fn toggle_start_menu(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(options) = &mut self.options {
+            options.start_menu = !options.start_menu;
+        }
+        cx.notify();
+    }
+
+    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(options) = &self.options else { return };
+        match platform::launch(&options.destination) {
+            Ok(()) => window.remove_window(),
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        if self.step != Step::Installing {
+            window.remove_window();
+        }
+    }
 }
 
 fn main() {
-    let application = gpui_platform::application();
-    application.run(move |cx: &mut App| {
-        let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(420.), px(300.)),
-                        cx,
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("小猪 WordTTS 安装程序".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    if cfg!(target_os = "windows") {
-                        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-                    }
-                    cx.new(|cx| SetupView::new(cx))
-                },
+    use removal::RemovalWizard;
+
+    let target = match std::env::args_os().nth(1).as_deref() {
+        Some(value) if value == "--uninstall" => match platform::stage_removal() {
+            Ok(()) => return,
+            Err(error) => Some(Err(error)),
+        },
+        Some(value) if value == "--uninstall-ui" => Some(platform::load_removal()),
+        _ => None,
+    };
+    match target {
+        Some(target) => open_wizard("小猪 WordTTS 卸载程序", move |window, cx| {
+            cx.new(|cx| RemovalWizard::new(target, window, cx))
+        }),
+        None => open_wizard("小猪 WordTTS 安装程序", |window, cx| {
+            cx.new(|cx| Wizard::new(window, cx))
+        }),
+    }
+}
+
+fn open_wizard<T: Render + 'static>(
+    title: &'static str,
+    render: impl FnOnce(&mut Window, &mut App) -> gpui::Entity<T> + 'static,
+) {
+    gpui_platform::application().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("tab", TabNext, None),
+            KeyBinding::new("shift-tab", TabPrevious, None),
+            KeyBinding::new("escape", Cancel, None),
+        ]);
+        let preferred = size(px(610.), px(390.));
+        let window_size = cx.primary_display().map_or(preferred, |display| {
+            let visible = display.visible_bounds().size;
+            size(
+                preferred.width.min(visible.width - px(24.)),
+                preferred.height.min(visible.height - px(24.)),
             )
-            .expect("无法打开安装程序窗口");
-        let _ = handle;
+        });
+        let bounds = Bounds::centered(None, window_size, cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                is_resizable: false,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    appears_transparent: cfg!(windows),
+                    ..Default::default()
+                }),
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            },
+            render,
+        )
+        .expect("无法打开 WordTTS 向导");
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
+        cx.activate(true);
     });
 }

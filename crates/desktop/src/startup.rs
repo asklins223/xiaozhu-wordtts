@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
-use wordtts_protocol::{Job, Voice};
+use wordtts_protocol::{Job, Stage, Voice};
 
 use crate::{Client, Desktop};
 
@@ -9,17 +9,42 @@ mod check;
 mod view;
 
 use check::StartupCheck;
-pub(super) use check::UpdateNotice;
+pub(super) use check::{INSTALLED_VERSION, UpdateNotice};
 
 pub(super) enum UpdateState {
     Checking,
     Checked,
     Downloading,
+    Downloaded {
+        release: velopack::VelopackAsset,
+        error: Option<String>,
+    },
     Failed(String),
 }
 
-const LOGO_TRAVEL: Duration = Duration::from_millis(280);
+impl UpdateState {
+    fn from_download(release: Option<velopack::VelopackAsset>) -> Self {
+        match release {
+            Some(release) => Self::Downloaded {
+                release,
+                error: None,
+            },
+            None => Self::Checked,
+        }
+    }
+
+    pub(super) fn action_label(&self) -> &'static str {
+        match self {
+            Self::Downloading => "正在下载…",
+            Self::Downloaded { .. } => "重启并安装",
+            _ => "下载更新",
+        }
+    }
+}
+
+const LOGO_TRAVEL: Duration = Duration::from_millis(480);
 const PAGE_REVEAL: Duration = Duration::from_millis(150);
+const UPDATE_WAIT_FOR_WORK: &str = "请等当前文稿任务结束后再安装更新";
 
 pub(crate) struct Startup(LaunchState);
 
@@ -165,16 +190,19 @@ impl Desktop {
         self.launch_phase(Phase::Release);
         Self::request(
             cx,
-            move || check.check_update(),
+            move || check.update_offer(),
             |this, result, cx| match result {
-                Ok(Some(update)) if update.required => {
-                    this.update_state = UpdateState::Checked;
-                    this.finish_launch(Outcome::Issue(LaunchIssue::RequiredUpdate(update)));
-                }
-                Ok(update) => {
-                    this.update_state = UpdateState::Checked;
-                    this.available_update = update;
-                    this.connect_at_launch(cx);
+                Ok(offer) => {
+                    this.update_state = UpdateState::from_download(offer.downloaded);
+                    match offer.notice {
+                        Some(update) if update.required => {
+                            this.finish_launch(Outcome::Issue(LaunchIssue::RequiredUpdate(update)));
+                        }
+                        update => {
+                            this.available_update = update;
+                            this.connect_at_launch(cx);
+                        }
+                    }
                 }
                 Err(error) => {
                     this.update_state = UpdateState::Failed(error.to_string());
@@ -185,26 +213,30 @@ impl Desktop {
     }
 
     pub(crate) fn refresh_update(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Checking) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::Downloaded { .. }
+        ) {
             return;
         }
         self.update_state = UpdateState::Checking;
         Self::request(
             cx,
-            || StartupCheck::new().check_update(),
+            || StartupCheck::new().update_offer(),
             |this, result, cx| {
                 match result {
-                    Ok(Some(update)) if update.required => {
-                        this.update_state = UpdateState::Checked;
-                        this.overlay = None;
-                        this.startup.0 = LaunchState::Issue {
-                            issue: LaunchIssue::RequiredUpdate(update),
-                            opened: Instant::now(),
-                        };
-                    }
-                    Ok(update) => {
-                        this.available_update = update;
-                        this.update_state = UpdateState::Checked;
+                    Ok(offer) => {
+                        this.update_state = UpdateState::from_download(offer.downloaded);
+                        match offer.notice {
+                            Some(update) if update.required => {
+                                this.overlay = None;
+                                this.startup.0 = LaunchState::Issue {
+                                    issue: LaunchIssue::RequiredUpdate(update),
+                                    opened: Instant::now(),
+                                };
+                            }
+                            update => this.available_update = update,
+                        }
                     }
                     Err(error) => this.update_state = UpdateState::Failed(error.to_string()),
                 }
@@ -214,22 +246,77 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Downloading) {
+    pub(crate) fn advance_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Downloaded { .. }) {
+            self.install_downloaded_update(cx);
             return;
         }
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading
+        ) {
+            return;
+        }
+        let offered = match &self.startup.0 {
+            LaunchState::Issue {
+                issue: LaunchIssue::RequiredUpdate(update),
+                ..
+            } => Some(update),
+            _ => self.available_update.as_ref(),
+        };
+        let Some(version) = offered
+            .filter(|update| update.installable)
+            .map(|update| update.version.clone())
+        else {
+            return;
+        };
         self.update_state = UpdateState::Downloading;
         Self::request(
             cx,
-            || StartupCheck::new().download_and_apply_update(),
-            |this, result, cx| {
-                if let Err(error) = result {
-                    this.update_state = UpdateState::Failed(error.to_string());
-                    cx.notify();
-                }
+            move || StartupCheck::new().download_update(&version),
+            |this, result, _| {
+                this.update_state = match result {
+                    Ok(release) => UpdateState::from_download(Some(release)),
+                    Err(error) => UpdateState::Failed(error.to_string()),
+                };
             },
         );
         cx.notify();
+    }
+
+    fn install_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let busy = self.work_in_progress();
+        let UpdateState::Downloaded { release, error } = &mut self.update_state else {
+            return;
+        };
+        if busy {
+            *error = Some(UPDATE_WAIT_FOR_WORK.into());
+            cx.notify();
+            return;
+        }
+        match StartupCheck::new().schedule_update(release) {
+            Ok(()) => {
+                self.stop_audio();
+                cx.quit();
+            }
+            Err(error) => {
+                self.update_state = UpdateState::Failed(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn work_in_progress(&self) -> bool {
+        self.busy.is_some()
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.stage == Stage::Generating)
+            || self
+                .system_input
+                .state
+                .as_ref()
+                .is_some_and(|state| state.status.is_active())
     }
 
     fn connect_at_launch(&mut self, cx: &mut Context<Self>) {

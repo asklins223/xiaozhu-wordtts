@@ -52,6 +52,11 @@ pub(crate) struct UpdateNotice {
     pub installable: bool,
 }
 
+pub(super) struct UpdateOffer {
+    pub notice: Option<UpdateNotice>,
+    pub downloaded: Option<velopack::VelopackAsset>,
+}
+
 pub(crate) struct StartupCheck {
     agent: Agent,
     repository_files: String,
@@ -89,7 +94,15 @@ impl StartupCheck {
         validate_key(&key)
     }
 
-    pub fn check_update(&self) -> Result<Option<UpdateNotice>> {
+    pub(super) fn update_offer(&self) -> Result<UpdateOffer> {
+        let local = self
+            .installed_update_manager()
+            .ok()
+            .and_then(|manager| manager.get_update_pending_restart());
+        update_offer(self.check_update(), local)
+    }
+
+    fn check_update(&self) -> Result<Option<UpdateNotice>> {
         let installed = parse_version(INSTALLED_VERSION)?;
         let build_policy: ReleasePolicy =
             serde_json::from_str(BUILD_RELEASE_POLICY).context("安装包的更新策略无效")?;
@@ -155,23 +168,36 @@ impl StartupCheck {
         Ok(latest)
     }
 
-    pub fn download_and_apply_update(&self) -> Result<()> {
-        let Some(source) = &self.package_source else {
-            bail!("当前运行方式不支持自动更新");
-        };
-        let manager = update_manager(source)?;
+    pub fn download_update(&self, offered: &Version) -> Result<velopack::VelopackAsset> {
+        let manager = self.installed_update_manager()?;
         let check = manager
             .check_for_updates()
             .map_err(|_| anyhow::anyhow!("无法检查更新，请检查网络"))?;
         let velopack::UpdateCheck::UpdateAvailable(info) = check else {
             bail!("未发现可安装的更新");
         };
+        ensure!(
+            parse_version(&info.TargetFullRelease.Version)? >= *offered,
+            "发布版本已变化，请重新检查更新"
+        );
         manager
             .download_updates(&info, None)
             .map_err(|_| anyhow::anyhow!("更新下载失败，请检查网络后重试"))?;
-        manager
-            .apply_updates_and_restart(&info.TargetFullRelease)
+        Ok(info.TargetFullRelease)
+    }
+
+    pub fn schedule_update(&self, release: &velopack::VelopackAsset) -> Result<()> {
+        self.installed_update_manager()?
+            .wait_exit_then_apply_updates(release, false, true, Vec::<String>::new())
             .map_err(|_| anyhow::anyhow!("更新安装失败，请重新启动应用后重试"))
+    }
+
+    fn installed_update_manager(&self) -> Result<velopack::UpdateManager> {
+        let source = self
+            .package_source
+            .as_deref()
+            .context("当前运行方式不支持自动更新")?;
+        Ok(update_manager(source)?)
     }
 
     fn check_packages(&self) -> Result<Option<Version>> {
@@ -248,6 +274,39 @@ impl StartupCheck {
             .map(Some)
             .map_err(|_| anyhow::anyhow!("GitHub 返回的文件格式无效"))
     }
+}
+
+fn update_offer(
+    check: Result<Option<UpdateNotice>>,
+    local: Option<velopack::VelopackAsset>,
+) -> Result<UpdateOffer> {
+    if let Some(local) = local
+        && let Ok(version) = parse_version(&local.Version)
+    {
+        let remote = check.unwrap_or_default();
+        if remote
+            .as_ref()
+            .is_none_or(|notice| notice.version <= version)
+        {
+            return Ok(UpdateOffer {
+                notice: Some(UpdateNotice {
+                    version,
+                    required: remote.as_ref().is_some_and(|notice| notice.required),
+                    message: remote.map_or_else(String::new, |notice| notice.message),
+                    installable: true,
+                }),
+                downloaded: Some(local),
+            });
+        }
+        return Ok(UpdateOffer {
+            notice: remote,
+            downloaded: None,
+        });
+    }
+    Ok(UpdateOffer {
+        notice: check?,
+        downloaded: None,
+    })
 }
 
 fn update_manager(source: &str) -> std::result::Result<velopack::UpdateManager, velopack::Error> {
@@ -327,6 +386,33 @@ fn available_update(policy: ReleasePolicy, installed: &Version) -> Result<Option
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn downloaded_update_is_restored_offline_and_respects_a_new_required_version() -> Result<()> {
+        let local = velopack::VelopackAsset {
+            Version: "0.1.4".into(),
+            ..Default::default()
+        };
+        let offline = update_offer(Err(anyhow::anyhow!("offline")), Some(local.clone()))?;
+        assert_eq!(offline.downloaded.unwrap().Version, "0.1.4");
+        assert!(offline.notice.unwrap().installable);
+
+        let mut policy = UpdateNotice {
+            version: Version::parse("0.1.4")?,
+            required: true,
+            message: "更新".into(),
+            installable: false,
+        };
+        let ready = update_offer(Ok(Some(policy.clone())), Some(local.clone()))?;
+        assert!(ready.downloaded.is_some());
+        assert!(ready.notice.unwrap().required);
+
+        policy.version = Version::parse("0.1.5")?;
+        let blocked = update_offer(Ok(Some(policy)), Some(local))?;
+        assert!(blocked.downloaded.is_none());
+        assert_eq!(blocked.notice.unwrap().version, Version::parse("0.1.5")?);
+        Ok(())
+    }
 
     #[test]
     fn startup_key_is_read_from_repository_root_and_validated() -> Result<()> {

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `wordtts-desktop` | GPUI 窗口、用户操作、展示状态、文件选择与 MP3 播放 | `main` 组装窗口与工作流，`view` 绘制界面，`client` 处理 HTTP 与本机服务发现。`startup/` 管理启动检查与开屏。`review`、`voices` 和 `system_input` 管理相应的界面状态。 |
 | `wordtts-protocol` | `/api/v1` 请求与响应、文稿与任务类型、两端一致的取值和状态定义 | `review` 定义原文定位、题目和音频片段关系，`system_input` 定义录入计划、进度和回执。运行与构建依赖限于 `serde`、`uuid` 和本机目录定位所用的 `directories`。 |
-| `wordtts-setup` | Windows 毛玻璃安装器外壳，静默拉起 Velopack Setup | `main` 打开真模糊小窗、展示品牌与进度，找到同目录 Setup.exe 后以 `--silent` 执行并等待退出。 |
+| `wordtts-setup` | Windows 安装和卸载向导 | 安装向导处理目录、快捷方式和安装结果，卸载向导展示确认与结果。两者通过 `platform` 调用 Velopack 并校验 Windows 的安装登记。 |
 | `wordtts-server` | 文稿解析、任务持久化、讯飞合成、录音识别、MP3 交付和平台录入 | `main` 装配 Axum、`source` 解析文档、`jobs` 管理生成、`store` 保存任务。`audio_import` 管理本机录音与匹配，`speech` 和 `system_input` 对接外部平台。 |
 
 桌面端和后端分别依赖 `wordtts-protocol`。本机安装包包含两个可执行文件；Windows 另有不依赖协议的安装器外壳。桌面端通过 `Client` 发现或启动后端，经环回 HTTP 上传源文件、获取结构化数据、读取图片或下载音频。任务目录由后端读写，桌面端拥有自己的偏好和播放缓存。

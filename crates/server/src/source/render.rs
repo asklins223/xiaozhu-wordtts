@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use oxml_layout::{Rect, Transform, walk};
 use rdocx_layout::{PositionedElement, SourceNodeId, WordLayoutResult, WordStory};
 use roxmltree::Document as XmlDocument;
@@ -12,9 +13,18 @@ use wordtts_protocol::{
     ManuscriptReview, ReviewDocumentBlock, ReviewDocumentPage, ReviewDocumentRender,
     ReviewFigureContent,
 };
-use zip::ZipArchive;
+use zip::{ZipArchive, result::ZipError};
 
-use super::ExtractedImage;
+use super::{ExtractedImage, MAX_XML_BYTES};
+
+const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const CJK: &str = "CJK";
+// Noto Sans CJK SC, Sans2.004. License: assets/fonts/NotoSansCJK-OFL.txt.
+const FALLBACK_CJK: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf");
+type CallerFonts = (
+    Vec<(&'static str, Cow<'static, [u8]>)>,
+    Vec<(String, &'static str)>,
+);
 
 pub struct ReviewPageAsset {
     pub pages: Vec<Vec<u8>>,
@@ -64,11 +74,11 @@ pub fn render(
     let (fonts, aliases) = caller_fonts(path)?;
     let font_refs = fonts
         .iter()
-        .map(|(family, bytes)| (family.as_str(), bytes.as_slice()))
+        .map(|(family, bytes)| (*family, bytes.as_ref()))
         .collect::<Vec<_>>();
     let alias_refs = aliases
         .iter()
-        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .map(|(from, to)| (from.as_str(), *to))
         .collect::<Vec<_>>();
     let layout =
         document.layout_with_fonts_aliases_and_bundled_fallback(&font_refs, &alias_refs)?;
@@ -83,13 +93,18 @@ pub fn render(
     Ok(Some(ReviewPageAsset { pages: images }))
 }
 
-fn caller_fonts(path: &Path) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, String)>)> {
-    let names = declared_fonts(path)?;
+fn caller_fonts(path: &Path) -> Result<CallerFonts> {
+    Ok(select_fonts(declared_fonts(path)?, font_path))
+}
+
+fn select_fonts(names: BTreeSet<String>, locate: impl Fn(&str) -> Option<PathBuf>) -> CallerFonts {
     let mut selected = BTreeMap::<&str, Vec<String>>::new();
+    // Theme defaults and Word files without a font table still need a CJK fallback.
+    selected.insert(CJK, Vec::new());
     for name in names {
         if let Some(family) = font_family(&name) {
             let aliases = selected.entry(family).or_default();
-            if name != family && !aliases.contains(&name) {
+            if name != family {
                 aliases.push(name);
             }
         }
@@ -97,37 +112,60 @@ fn caller_fonts(path: &Path) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, Str
     let mut fonts = Vec::new();
     let mut aliases = Vec::new();
     for (family, names) in selected {
-        let Some(path) = font_path(family) else {
+        let bytes = locate(family).and_then(|path| std::fs::read(path).ok());
+        let bytes = if let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) {
+            Cow::Owned(bytes)
+        } else if family == CJK {
+            Cow::Borrowed(FALLBACK_CJK)
+        } else {
             continue;
         };
-        if !path.is_file() {
-            continue;
-        }
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("无法读取原文所需字体：{}", path.display()))?;
-        fonts.push((family.to_owned(), bytes));
-        aliases.extend(names.into_iter().map(|name| (name, family.to_owned())));
+        fonts.push((family, bytes));
+        aliases.extend(names.into_iter().map(|name| (name, family)));
     }
-    Ok((fonts, aliases))
+    (fonts, aliases)
 }
 
-fn declared_fonts(path: &Path) -> Result<Vec<String>> {
+fn declared_fonts(path: &Path) -> Result<BTreeSet<String>> {
     let mut archive = ZipArchive::new(File::open(path)?)?;
-    let mut xml = String::new();
-    if let Some(file) = archive.by_name("word/fontTable.xml").ok() {
-        file.take(4 * 1024 * 1024).read_to_string(&mut xml)?;
+    let mut names = BTreeSet::new();
+    for name in [
+        "word/fontTable.xml",
+        "word/document.xml",
+        "word/styles.xml",
+        "word/numbering.xml",
+    ] {
+        let file = match archive.by_name(name) {
+            Ok(file) => file,
+            Err(ZipError::FileNotFound) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut xml = String::new();
+        file.take(MAX_XML_BYTES + 1).read_to_string(&mut xml)?;
+        ensure!(
+            xml.len() as u64 <= MAX_XML_BYTES,
+            "原文字体定义过大：{name}"
+        );
+        let document = XmlDocument::parse(&xml)?;
+        for node in document
+            .descendants()
+            .filter(|node| node.tag_name().namespace() == Some(WORD_NS))
+        {
+            let attributes: &[&str] = match node.tag_name().name() {
+                "font" => &["name"],
+                "rFonts" => &["ascii", "hAnsi", "eastAsia", "cs"],
+                "sym" => &["font"],
+                _ => continue,
+            };
+            names.extend(
+                attributes
+                    .iter()
+                    .filter_map(|attr| node.attribute((WORD_NS, *attr)))
+                    .map(str::to_owned),
+            );
+        }
     }
-    if xml.is_empty() {
-        return Ok(Vec::new());
-    }
-    let document = XmlDocument::parse(&xml)?;
-    let namespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-    Ok(document
-        .descendants()
-        .filter(|node| node.tag_name().name() == "font")
-        .filter_map(|node| node.attribute((namespace, "name")))
-        .map(str::to_owned)
-        .collect())
+    Ok(names)
 }
 
 fn font_family(name: &str) -> Option<&'static str> {
@@ -138,52 +176,103 @@ fn font_family(name: &str) -> Option<&'static str> {
         "courier new" => Some("Courier New"),
         "tahoma" => Some("Tahoma"),
         "wingdings" => Some("Wingdings"),
-        _ if name == "宋体" || lower.contains("simsun") => Some("CJK"),
-        _ if name == "黑体"
-            || name == "微软雅黑"
-            || lower.contains("simhei")
-            || lower.contains("yahei")
-            || lower.contains("pingfang")
-            || lower.contains("stheiti") =>
-        {
-            Some("CJK")
-        }
+        "wingdings 2" => Some("Wingdings 2"),
+        "wingdings 3" => Some("Wingdings 3"),
+        "webdings" => Some("Webdings"),
+        "symbol" => Some("Symbol"),
+        "segoe ui symbol" | "apple symbols" => Some("Unicode Symbols"),
+        _ if is_cjk_family(name, &lower) => Some(CJK),
         _ => None,
     }
 }
 
+// 样例文档实际用到的中文、日文中文字体名统一收敛到一个系统 CJK 兜底：
+// 缺字回退只覆盖子集内字符，中文整段方框都来自没加载中文字体。
+fn is_cjk_family(name: &str, lower: &str) -> bool {
+    [
+        "宋体",
+        "黑体",
+        "楷体",
+        "等线",
+        "汉仪",
+        "仿宋",
+        "苹方",
+        "明朝",
+        "ゴシック",
+        "微软雅黑",
+    ]
+    .iter()
+    .any(|marker| name.contains(marker))
+        || [
+            "simsun",
+            "simhei",
+            "kaiti",
+            "fangsong",
+            "noto sans cjk",
+            "noto serif cjk",
+            "yahei",
+            "pingfang",
+            "stheiti",
+            "arial unicode",
+            "hiragino",
+            "yu gothic",
+            "ms gothic",
+            "ｍｓ ゴシック",
+            "dengxian",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 #[cfg(target_os = "macos")]
 fn font_path(family: &str) -> Option<PathBuf> {
-    let path = match family {
-        "Times New Roman" => "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
-        "Arial" => "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "Courier New" => "/System/Library/Fonts/Supplemental/Courier New.ttf",
-        "Tahoma" => "/System/Library/Fonts/Supplemental/Tahoma.ttf",
-        "Wingdings" => "/System/Library/Fonts/Supplemental/Wingdings.ttf",
-        "CJK" => "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        "Songti" => "/System/Library/Fonts/Supplemental/Songti.ttc",
-        "STHeiti" => "/System/Library/Fonts/STHeiti Medium.ttc",
+    let candidates: &[&str] = match family {
+        "Times New Roman" => &["/System/Library/Fonts/Supplemental/Times New Roman.ttf"],
+        "Arial" => &["/System/Library/Fonts/Supplemental/Arial.ttf"],
+        "Courier New" => &["/System/Library/Fonts/Supplemental/Courier New.ttf"],
+        "Tahoma" => &["/System/Library/Fonts/Supplemental/Tahoma.ttf"],
+        "Wingdings" => &["/System/Library/Fonts/Supplemental/Wingdings.ttf"],
+        "Wingdings 2" => &["/System/Library/Fonts/Supplemental/Wingdings 2.ttf"],
+        "Wingdings 3" => &["/System/Library/Fonts/Supplemental/Wingdings 3.ttf"],
+        "Webdings" => &["/System/Library/Fonts/Supplemental/Webdings.ttf"],
+        "Symbol" => &["/System/Library/Fonts/Symbol.ttf"],
+        "Unicode Symbols" => &["/System/Library/Fonts/Apple Symbols.ttf"],
+        CJK => &[
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+        ],
         _ => return None,
     };
-    Some(PathBuf::from(path))
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
 }
 
 #[cfg(target_os = "windows")]
 fn font_path(family: &str) -> Option<PathBuf> {
     let root =
         std::env::var_os("WINDIR").map_or_else(|| PathBuf::from("C:/Windows"), PathBuf::from);
-    let file = match family {
-        "Times New Roman" => "times.ttf",
-        "Arial" => "arial.ttf",
-        "Courier New" => "cour.ttf",
-        "Tahoma" => "tahoma.ttf",
-        "Wingdings" => "wingding.ttf",
-        "CJK" => "arialuni.ttf",
-        "Songti" => "simsun.ttc",
-        "STHeiti" => "simhei.ttf",
+    let files: &[&str] = match family {
+        "Times New Roman" => &["times.ttf"],
+        "Arial" => &["arial.ttf"],
+        "Courier New" => &["cour.ttf"],
+        "Tahoma" => &["tahoma.ttf"],
+        "Wingdings" => &["wingding.ttf"],
+        "Wingdings 2" => &["WINGDNG2.TTF"],
+        "Wingdings 3" => &["WINGDNG3.TTF"],
+        "Webdings" => &["webdings.ttf"],
+        "Symbol" => &["symbol.ttf"],
+        "Unicode Symbols" => &["seguisym.ttf"],
+        CJK => &["simsun.ttc", "msyh.ttc", "simhei.ttf", "arialuni.ttf"],
         _ => return None,
     };
-    Some(root.join("Fonts").join(file))
+    files
+        .iter()
+        .map(|file| root.join("Fonts").join(file))
+        .find(|path| path.is_file())
 }
 
 #[cfg(target_os = "linux")]
@@ -201,26 +290,17 @@ fn font_path(family: &str) -> Option<PathBuf> {
             "/usr/share/fonts/truetype/msttcorefonts/Courier_New.ttf",
             "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
         ],
-        "CJK" => &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/unifont/unifont.otf",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        ],
-        "Songti" => &[
-            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        ],
-        "STHeiti" => &[
+        CJK => &[
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
         ],
+        "Unicode Symbols" => &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
         _ => return None,
     };
     candidates
         .iter()
         .map(PathBuf::from)
         .find(|path| path.is_file())
-        .or_else(|| Some(PathBuf::from(candidates[0])))
 }
 
 fn render_pages(
@@ -490,11 +570,67 @@ mod tests {
             "SimHei",
             "微软雅黑",
             "Microsoft YaHei",
+            "楷体",
+            "等线",
+            "宋体-简",
+            "苹方-简",
+            "汉仪书宋二KW",
+            "Arial Unicode MS",
+            "Yu Gothic",
+            "ＭＳ 明朝",
         ] {
             assert_eq!(font_family(name), Some("CJK"), "{name}");
         }
         assert_eq!(font_family("Times New Roman"), Some("Times New Roman"));
         assert_eq!(font_family("Unknown Font"), None);
+    }
+
+    #[test]
+    fn renders_mixed_chinese_and_symbols_without_any_system_font() -> Result<()> {
+        let (fonts, _) = select_fonts(BTreeSet::new(), |_| None);
+        let font_refs = fonts
+            .iter()
+            .map(|(name, data)| (*name, data.as_ref()))
+            .collect::<Vec<_>>();
+        let mut document = rdocx::Document::new();
+        let text = "English 中文跟读：钟铮，6:30 pm — ‘✓’ · ① ㎡。";
+        document.add_paragraph(text);
+        let layout = document.layout_with_fonts_aliases_and_bundled_fallback(&font_refs, &[])?;
+        let mut drawn = String::new();
+        for page in &layout.layout.pages {
+            walk(&page.elements, &mut |element, _| {
+                let (text, ids) = match element {
+                    PositionedElement::Text(run) => (&run.text, &run.glyph_ids),
+                    PositionedElement::MultilingualText(run) => (&run.logical_text, &run.glyph_ids),
+                    _ => return,
+                };
+                assert!(ids.iter().all(|&id| id != 0), "缺字：{text}");
+                drawn.push_str(text);
+            });
+        }
+        assert_eq!(drawn, text);
+        let pages = oxml_pdf::render_all_pages(&layout.layout, 144.0);
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].starts_with(b"\x89PNG"));
+        Ok(())
+    }
+
+    #[test]
+    fn declared_chinese_fonts_load_with_or_without_system_fonts() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/documents/课文跟读-G7-1.docx");
+        let (fonts, aliases) = caller_fonts(&path)?;
+        assert!(
+            fonts
+                .iter()
+                .any(|(family, bytes)| *family == CJK && !bytes.is_empty()),
+        );
+        assert!(
+            aliases
+                .iter()
+                .any(|(from, to)| from == "宋体" && *to == CJK)
+        );
+        Ok(())
     }
 
     #[test]

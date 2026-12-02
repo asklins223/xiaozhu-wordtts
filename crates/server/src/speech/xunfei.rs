@@ -12,14 +12,59 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(crate) mod login;
+use super::composite::page::SubmitMark;
 
 const HOME: &str = "https://peiyin.xunfei.cn/make";
 
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 
+#[derive(Debug)]
+struct LoginExpired;
+
+impl std::fmt::Display for LoginExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("讯飞配音登录信息已失效，请在浏览器中重新登录")
+    }
+}
+
+impl std::error::Error for LoginExpired {}
+
 struct Session {
     browser: Browser,
     url: String,
+    request_context: RequestContext,
+}
+
+/// Defaults observed on the provider page itself. The session token stays in memory.
+#[derive(Default)]
+pub(crate) struct RequestContext {
+    base: Value,
+    authorization: Option<String>,
+}
+
+impl RequestContext {
+    fn observe(&mut self, request: &Value) {
+        if let Some(base) = request["postData"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .and_then(|body| body.get("base").cloned())
+            .filter(Value::is_object)
+        {
+            self.base = base;
+        }
+        if let Some(value) = request["headers"]
+            .as_object()
+            .and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+            })
+            .and_then(|(_, value)| value.as_str())
+            .filter(|value| !value.is_empty())
+        {
+            self.authorization = Some(value.to_owned());
+        }
+    }
 }
 
 impl Drop for Session {
@@ -46,7 +91,7 @@ pub(crate) fn with_page<T>(
     root: &Path,
     job: Uuid,
     active: &dyn Fn() -> Result<bool>,
-    run: impl FnOnce(&mut Page<'_>) -> Result<T>,
+    run: impl FnOnce(&mut Page<'_>, &mut RequestContext) -> Result<T>,
 ) -> Result<T> {
     with_page_url(root, job, active, HOME, false, run)
 }
@@ -57,7 +102,7 @@ pub(crate) fn with_page_at<T>(
     job: Uuid,
     active: &dyn Fn() -> Result<bool>,
     url: &str,
-    run: impl FnOnce(&mut Page<'_>) -> Result<T>,
+    run: impl FnOnce(&mut Page<'_>, &mut RequestContext) -> Result<T>,
 ) -> Result<T> {
     with_page_url(root, job, active, url, true, run)
 }
@@ -68,7 +113,7 @@ fn with_page_url<T>(
     active: &dyn Fn() -> Result<bool>,
     url: &str,
     headless: bool,
-    run: impl FnOnce(&mut Page<'_>) -> Result<T>,
+    run: impl FnOnce(&mut Page<'_>, &mut RequestContext) -> Result<T>,
 ) -> Result<T> {
     let mut guard = match SESSION.get_or_init(|| Mutex::new(None)).lock() {
         Ok(guard) => guard,
@@ -80,7 +125,10 @@ fn with_page_url<T>(
             guard
         }
     };
-    if guard.as_ref().is_some_and(|session| session.url != url) {
+    if guard
+        .as_mut()
+        .is_some_and(|session| session.url != url || session.browser.page().browser_closed())
+    {
         guard.take();
     }
     if guard.is_none() {
@@ -93,6 +141,7 @@ fn with_page_url<T>(
         *guard = Some(Session {
             browser,
             url: url.to_owned(),
+            request_context: RequestContext::default(),
         });
     }
     let session = guard.as_mut().context("讯飞会话未启动")?;
@@ -105,11 +154,20 @@ fn with_page_url<T>(
     }
     let session = guard.as_mut().context("讯飞会话未启动")?;
     let mut page = session.browser.page();
-    run(&mut page)
+    let result = run(&mut page, &mut session.request_context);
+    if page.browser_closed()
+        || result
+            .as_ref()
+            .is_err_and(|error| error.is::<LoginExpired>())
+    {
+        guard.take();
+    }
+    result
 }
 
 pub(crate) fn download_work_audio(
     page: &mut Page<'_>,
+    request_context: &RequestContext,
     works_id: &str,
     output: &Path,
     active: &dyn Fn() -> Result<bool>,
@@ -123,14 +181,23 @@ pub(crate) fn download_work_audio(
     let sign_url = format!("{origin}/video-api/synth/get_work_sign_url");
     let url = wait_for_audio_url(
         page,
+        request_context,
         works_id,
         ready_timeout(),
         &works_url,
         &sign_url,
         active,
     )?;
-    ensure!(active()?, "已停止生成");
-    download(&url, output, &origin, active)
+    let referer = format!("{origin}/");
+    let result = download(&url, output, &referer, active);
+    if result.is_err()
+        && active()?
+        && let Some(fresh) = signed_url(page, request_context, &sign_url, works_id)?
+        && fresh != url
+    {
+        return download(&fresh, output, &referer, active);
+    }
+    result
 }
 
 struct SubmittedWork {
@@ -139,26 +206,44 @@ struct SubmittedWork {
 }
 
 pub(crate) fn submit_and_track(
-    page: &mut crate::browser::Page<'_>,
+    page: &mut Page<'_>,
+    request_context: &mut RequestContext,
     works_name: &str,
+    active: &dyn Fn() -> Result<bool>,
+    mark: &mut dyn FnMut(SubmitMark) -> Result<()>,
 ) -> Result<String> {
     let started = Instant::now();
     let mut name_filled = false;
-    let mut confirm_clicked = false;
-    let mut second_clicked = false;
-    let mut temporary_id = None;
+    let mut confirmations = 0;
+    let mut followup_after_notice = false;
+    let mut settings_open = false;
+    let mut warning_clicked = false;
+    let mut ai_switch_clicked = false;
+    let mut temporary_id_observed = false;
+    let origin = page
+        .eval("location.origin")?
+        .as_str()
+        .context("讯飞页面缺少来源地址")?
+        .to_owned()
+        + "/";
     loop {
-        let responses = page.observed_json(&["POST"], |url| {
-            url.contains("makeMultipleSpeakerWork") || url.contains("order_gen")
-        })?;
-        for (url, body) in &responses {
+        ensure!(active()?, "已停止生成");
+        let responses = page.observed_json_with_request(
+            &["POST"],
+            |url| {
+                url.starts_with(&origin)
+                    && (url.contains("makeMultipleSpeakerWork") || url.contains("order_gen"))
+            },
+            true,
+        )?;
+        for (url, body, request) in &responses {
+            request_context.observe(request);
             if let Some(work) = works_id_from_response(url, body) {
                 if !work.temporary {
-                    let _ = page.eval(&format!("({})([])", CLOSE_MODALS));
-                    let _ = page.fill(".ssml-editor", "");
+                    let _ = page.eval(&format!("({CLOSE_MODALS})()"));
                     return Ok(work.id);
                 }
-                temporary_id = Some(work.id);
+                temporary_id_observed = true;
             }
         }
         let state = page
@@ -174,7 +259,7 @@ pub(crate) fn submit_and_track(
             anyhow::bail!("讯飞配音额度不足");
         }
         if text.contains("登录失效") || text.contains("请先登录") {
-            anyhow::bail!("讯飞配音登录已失效，请重新登录");
+            return Err(LoginExpired.into());
         }
         if text.contains("频繁") || text.contains("限流") {
             anyhow::bail!("讯飞配音触发频控，本次不自动重复提交");
@@ -185,12 +270,21 @@ pub(crate) fn submit_and_track(
             .cloned()
             .unwrap_or_default();
         let click = |label: &str| buttons.iter().any(|button| button.as_str() == Some(label));
-        if text.contains("英文发音人提示") && click("继续提交") {
-            click_modal_button(page, "继续提交")?;
-            thread::sleep(Duration::from_millis(300));
+        if !warning_clicked
+            && text.contains("英文发音人提示")
+            && click("继续提交")
+            && let Some(button) = modal_button(page, "继续提交")?
+        {
+            mark(SubmitMark::MaySubmit)?;
+            page.click_expression(&button)?;
+            warning_clicked = true;
             continue;
         }
-        if !name_filled {
+        if !settings_open && confirmations == 0 && !temporary_id_observed && click("确认合成") {
+            mark(SubmitMark::SettingsOpen)?;
+            settings_open = true;
+        }
+        if confirmations == 0 && !name_filled {
             let name_json = serde_json::to_string(works_name)?;
             if page
                 .eval(&format!("({SET_WORKS_NAME})({name_json})"))?
@@ -203,15 +297,23 @@ pub(crate) fn submit_and_track(
         // 合规/水印说明弹窗优先关闭，否则后续点击会被遮罩吞掉。
         let dismissed = page.eval(&format!("({DISMISS_COMPLIANCE})()"))?;
         if dismissed.as_str().is_some_and(|value| value != "none") {
+            followup_after_notice |= confirmations == 1 && dismissed.as_str() == Some("watermark");
             thread::sleep(Duration::from_millis(300));
             continue;
         }
+        // Some accounts return to settings after a separate AI notice. Only
+        // allow the follow-up when the first click has not started an order.
+        let can_confirm = confirmations == 0
+            || (confirmations == 1
+                && followup_after_notice
+                && !temporary_id_observed
+                && !page.awaiting_observed_response());
         // MP3 必须真实回读为勾选；缺失或禁用都停止提交（旧版同规则）。
-        let mp3 = page
-            .eval(&format!("({SET_MP3_FORMAT})()"))?
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+        let mp3 = if can_confirm {
+            page.eval(&format!("({SET_MP3_FORMAT})()"))?
+        } else {
+            Value::Null
+        };
         let mp3_status = mp3
             .get("status")
             .and_then(Value::as_str)
@@ -229,29 +331,32 @@ pub(crate) fn submit_and_track(
             .unwrap_or("not_found");
         let ai_off = ai_switch == "off";
         match ai_switch {
-            "on" => {
+            "on" if can_confirm && !ai_switch_clicked => {
                 page.eval(&format!("({CLICK_AI_SWITCH})()"))?;
-                thread::sleep(Duration::from_millis(150));
+                ai_switch_clicked = true;
+                // Changing this switch can mount a separate confirmation dialog.
+                thread::sleep(Duration::from_millis(350));
+                continue;
             }
             "off" => {}
             _ => {
-                if !confirm_clicked && started.elapsed() > Duration::from_secs(12) {
+                if confirmations == 0 && started.elapsed() > Duration::from_secs(12) {
                     anyhow::bail!("讯飞作品设置的 AI 标识无法确认关闭，已停止提交");
                 }
             }
         }
-        if !confirm_clicked && !mp3_confirmed && started.elapsed() > Duration::from_secs(10) {
+        if confirmations == 0 && !mp3_confirmed && started.elapsed() > Duration::from_secs(15) {
             anyhow::bail!("作品设置中没有可用的 MP3 选项，已停止提交");
         }
-        if mp3_confirmed && ai_off && click("确认合成") {
-            // 合规提示可能吃掉第一次点击；确认后再点一次并等到 worksId。
-            if !confirm_clicked {
-                click_modal_button(page, "确认合成")?;
-                confirm_clicked = true;
-            } else if !second_clicked {
-                click_modal_button(page, "确认合成")?;
-                second_clicked = true;
-            }
+        if can_confirm
+            && mp3_confirmed
+            && ai_off
+            && click("确认合成")
+            && let Some(button) = modal_button(page, "确认合成")?
+        {
+            mark(SubmitMark::MaySubmit)?;
+            page.click_expression(&button)?;
+            confirmations += 1;
         }
         let timeout = if cfg!(test) {
             Duration::from_secs(10)
@@ -259,18 +364,13 @@ pub(crate) fn submit_and_track(
             Duration::from_secs(120)
         };
         if started.elapsed() >= timeout {
-            if !confirm_clicked && !mp3_confirmed {
+            if confirmations == 0 && !mp3_confirmed {
                 anyhow::bail!("作品设置中没有可用的 MP3 选项，已停止提交");
             }
-            if !confirm_clicked && !ai_off {
+            if confirmations == 0 && !ai_off {
                 anyhow::bail!("讯飞作品设置的 AI 标识无法确认关闭，已停止提交");
             }
-            if temporary_id.is_some() {
-                anyhow::bail!(
-                    "讯飞已返回临时作品编号但未确认正式 worksId，请先在作品页人工核对，避免重复计费"
-                );
-            }
-            anyhow::bail!("讯飞已点击生成但未拿到 worksId，请勿直接重复提交");
+            anyhow::bail!("讯飞未确认 worksId，请先在作品页核对「{works_name}」，避免重复计费");
         }
         thread::sleep(Duration::from_millis(500));
     }
@@ -278,6 +378,7 @@ pub(crate) fn submit_and_track(
 
 fn wait_for_audio_url(
     page: &mut crate::browser::Page<'_>,
+    request_context: &RequestContext,
     works_id: &str,
     timeout: Duration,
     works_url: &str,
@@ -293,6 +394,7 @@ fn wait_for_audio_url(
         // 每轮都重试签名 URL（旧版 _wait_for_works_ready 的同款路径）。
         let data = match api_post(
             page,
+            request_context,
             works_url,
             &json!({
                 "needCount": 1,
@@ -303,7 +405,9 @@ fn wait_for_audio_url(
         ) {
             Ok(data) => Some(data),
             Err(error) => {
-                eprintln!("查询讯飞作品列表失败：{error:#}");
+                if error.is::<LoginExpired>() || page.browser_closed() {
+                    return Err(error);
+                }
                 None
             }
         };
@@ -326,14 +430,12 @@ fn wait_for_audio_url(
             {
                 return Ok(url.to_owned());
             }
-            if let Ok(signed) = api_post(
-                page,
-                sign_url,
-                &json!({"worksId": works_id, "worksType": 1}),
-            ) && let Some(url) = signed.pointer("/data/url").and_then(Value::as_str)
-                && !url.is_empty()
-            {
-                return Ok(url.to_owned());
+            match signed_url(page, request_context, sign_url, works_id) {
+                Ok(Some(url)) => return Ok(url),
+                Err(error) if error.is::<LoginExpired>() || page.browser_closed() => {
+                    return Err(error);
+                }
+                _ => {}
             }
         }
         let finished = data
@@ -354,29 +456,54 @@ fn wait_for_audio_url(
     }
 }
 
-fn api_post(page: &mut crate::browser::Page<'_>, url: &str, param: &Value) -> Result<Value> {
+fn signed_url(
+    page: &mut Page<'_>,
+    request_context: &RequestContext,
+    url: &str,
+    works_id: &str,
+) -> Result<Option<String>> {
+    let data = api_post(
+        page,
+        request_context,
+        url,
+        &json!({"worksId": works_id, "worksType": 1}),
+    )?;
+    Ok(data
+        .pointer("/data/url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned))
+}
+
+fn api_post(
+    page: &mut Page<'_>,
+    request_context: &RequestContext,
+    url: &str,
+    param: &Value,
+) -> Result<Value> {
     let credentials = page.eval(&format!("({GET_CREDENTIALS})()"))?;
     let user_id = credentials
         .get("userId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+        .and_then(work_id)
+        .or_else(|| work_id(&request_context.base["userId"]));
     let authorization = credentials
         .get("sessid")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    ensure!(
-        !user_id.is_empty() && !authorization.is_empty(),
-        "讯飞配音登录信息已失效"
-    );
+        .filter(|token| !token.is_empty())
+        .or(request_context.authorization.as_deref());
+    let (Some(user_id), Some(authorization)) = (user_id, authorization) else {
+        return Err(LoginExpired.into());
+    };
+    let channel = work_id(&request_context.base["channelId"]).unwrap_or(Cow::Borrowed("40000001"));
     let base = json!({
-        "appid": "xfpy",
+        "appid": request_context.base["appid"].as_str().filter(|id| !id.is_empty()).unwrap_or("xfpy"),
         "sid": uuid::Uuid::new_v4().simple().to_string(),
-        "channelId": "40000001",
+        "channelId": channel,
         "userId": user_id,
-        "osid": 0,
+        "osid": request_context.base.get("osid").filter(|value| !value.is_null()).cloned().unwrap_or(json!(0)),
     });
     let headers = json!({
-        "X-Channel-No": "40000001",
+        "X-Channel-No": channel,
         "authorization": authorization,
         "sign": api_sign(param, &base),
         "x-accept-language": "zh_CN",
@@ -387,10 +514,17 @@ fn api_post(page: &mut crate::browser::Page<'_>, url: &str, param: &Value) -> Re
         .get("httpStatus")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if matches!(status, 401 | 403) {
-        anyhow::bail!("讯飞配音登录信息已失效，请重新登录");
+    let data = result.get("data").cloned().unwrap_or(Value::Null);
+    let code = data
+        .get("code")
+        .filter(|code| !code.is_null())
+        .or_else(|| data.get("retCode"));
+    if matches!(status, 401 | 403)
+        || matches!(code.and_then(work_id).as_deref(), Some("401" | "403"))
+    {
+        return Err(LoginExpired.into());
     }
-    let body = format!("{result}");
+    let body = format!("{result}").to_ascii_lowercase();
     if [
         "登录失效",
         "登录过期",
@@ -398,18 +532,18 @@ fn api_post(page: &mut crate::browser::Page<'_>, url: &str, param: &Value) -> Re
         "请登录",
         "需要登录",
         "未登录",
+        "会话过期",
+        "未授权",
+        "session expired",
+        "login required",
     ]
     .iter()
     .any(|marker| body.contains(marker))
     {
-        anyhow::bail!("讯飞配音登录信息已失效，请重新登录");
+        return Err(LoginExpired.into());
     }
     ensure!(status / 100 == 2, "讯飞作品服务暂时不可用");
-    let data = result.get("data").cloned().unwrap_or(Value::Null);
-    ensure!(
-        success_code(data.get("code").or_else(|| data.get("retCode"))),
-        "讯飞未返回可用的作品数据"
-    );
+    ensure!(success_code(code), "讯飞未返回可用的作品数据");
     Ok(data)
 }
 
@@ -491,21 +625,20 @@ fn works_id_from_response(url: &str, value: &Value) -> Option<SubmittedWork> {
     None
 }
 
-pub(crate) fn click_exact(page: &mut crate::browser::Page<'_>, label: &str) -> Result<()> {
+fn modal_button(page: &mut Page<'_>, label: &str) -> Result<Option<String>> {
     let label = serde_json::to_string(label)?;
-    page.click_expression(&format!("(() => Array.from(document.querySelectorAll('button,[role=\"button\"]')).find(el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && el.textContent.trim() === {label}; }}) || null)()"))
-}
-
-fn click_modal_button(page: &mut crate::browser::Page<'_>, label: &str) -> Result<()> {
-    let label = serde_json::to_string(label)?;
-    // 优先弹窗内精确文案；找不到时回退全页扫描（旧版 CLICK_BTN_IN_MODAL）。
     let modal = format!(
-        "(() => {{ const modals = Array.from(document.querySelectorAll('.ant-modal,.ant-modal-content,[role=\"dialog\"]')).filter(el => el.getBoundingClientRect().width > 0); for (const modal of modals) {{ const button = Array.from(modal.querySelectorAll('button,[role=\"button\"]')).find(el => el.textContent.trim() === {label}); if (button) return button; }} return null; }})()"
+        r#"(() => {{
+            for (const el of document.querySelectorAll('.ant-modal button,.el-dialog button,.el-message-box button,[role="dialog"] button,[role="dialog"] [role="button"]')) {{
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.textContent.replace(/\s+/g, '') !== {label}) continue;
+                const r = el.getBoundingClientRect();
+                const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                if (r.width > 0 && r.height > 0 && el.contains(top)) return el;
+            }}
+            return null;
+        }})()"#
     );
-    if page.click_expression(&modal).is_ok() {
-        return Ok(());
-    }
-    page.click_expression(&format!("(() => Array.from(document.querySelectorAll('button,[role=\"button\"]')).find(el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && el.textContent.trim() === {label}; }}) || null)()"))
+    Ok((page.eval(&format!("!!({modal})"))?.as_bool() == Some(true)).then_some(modal))
 }
 
 fn download(
@@ -517,19 +650,20 @@ fn download(
     const MAX_WORK_BYTES: u64 = 128 * 1024 * 1024;
     let response = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(300)))
+        .http_status_as_error(false)
         .build()
         .new_agent()
         .get(url)
         // 对齐旧版 downloads.py：签名地址同样要 UA/Referer，且 401/403 按登录失效。
         .header("User-Agent", "Mozilla/5.0 WordTTS/1.0")
         .header("Referer", referer)
-        .call()?;
-    if matches!(
-        response.status(),
-        ureq::http::StatusCode::UNAUTHORIZED | ureq::http::StatusCode::FORBIDDEN
-    ) {
-        anyhow::bail!("讯飞配音登录信息已失效，请重新登录");
-    }
+        .call()
+        .map_err(|_| anyhow::anyhow!("无法连接讯飞音频下载地址"))?;
+    ensure!(
+        response.status().is_success(),
+        "讯飞音频下载失败（HTTP {}）",
+        response.status().as_u16()
+    );
     let mut body = response.into_body();
     let mut staged = tempfile::NamedTempFile::new_in(path.parent().context("缺少音频目录")?)?;
     let mut reader = body.as_reader();
@@ -585,9 +719,10 @@ return closed;
 const PROBE_STATE: &str = r#"() => {
 const normalize = value => String(value || '').replace(/\s+/g, '');
 const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-const modals = Array.from(document.querySelectorAll('.ant-modal,.ant-modal-content,[role="dialog"]')).filter(visible);
-const text = modals.map(el => el.innerText || '').join('\n') + '\n' + (document.body?.innerText || '');
-const buttons = modals.flatMap(el => Array.from(el.querySelectorAll('button,[role="button"]')).filter(visible).map(button => button.textContent.trim()));
+const modals = Array.from(document.querySelectorAll('.ant-modal,.ant-modal-content,[role="dialog"],.el-dialog,.el-message-box')).filter(visible);
+const alerts = Array.from(document.querySelectorAll('.ant-message-notice,.ant-notification-notice,[role="alert"],.el-message')).filter(visible);
+const text = modals.concat(alerts).map(el => normalize(el.innerText)).join('\n');
+const buttons = modals.flatMap(el => Array.from(el.querySelectorAll('button,[role="button"]')).filter(visible).map(button => normalize(button.textContent)));
 const mp3Labels = modals.flatMap(el => Array.from(el.querySelectorAll('label')).filter(label => visible(label) && label.textContent.trim().toUpperCase() === 'MP3'));
 const hasMp3 = mp3Labels.length > 0;
 const mp3 = hasMp3 && mp3Labels.some(label => label.querySelector('input[type="radio"]:checked'));
@@ -621,7 +756,7 @@ return {text, buttons, hasMp3, mp3, ai_switch: aiSwitch};
 const CLICK_AI_SWITCH: &str = r#"() => {
 const normalize = value => String(value || '').replace(/\s+/g, '');
 const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-const modals = Array.from(document.querySelectorAll('.ant-modal,.ant-modal-content,[role="dialog"]')).filter(visible);
+const modals = Array.from(document.querySelectorAll('.ant-modal,.ant-modal-content,[role="dialog"],.el-dialog,.el-message-box')).filter(visible);
 const switchSelector = '[role="switch"], .ant-switch, button[aria-pressed]';
 const findSwitch = modal => {
 const aiLabel = Array.from(modal.querySelectorAll('span,div,label')).find(el => el.children.length === 0 && normalize(el.textContent) === 'AI标识');
@@ -658,8 +793,8 @@ const confirmLabels = new Set(['确认', '确定', '知道了', '我知道了', 
 const watermarkLabels = new Set(['已明确并使用', '明确并使用', '我已知悉并使用', '已知悉并使用']);
 for (const modal of modals) {
   const text = normalize(modal.textContent || '');
-  if (text.includes('不再提示')) {
-    const inputs = modal.querySelectorAll('input[type="checkbox"],.ant-checkbox-input');
+  if (text.includes('不再提示') && /(AI标识|标识说明|关闭标识|水印)/i.test(text)) {
+    const inputs = Array.from(modal.querySelectorAll('input[type="checkbox"],.ant-checkbox-input'));
     for (const input of inputs) {
       if (!input.checked) {
         input.click();
@@ -668,7 +803,7 @@ for (const modal of modals) {
         return 'checkbox';
       }
     }
-    for (const control of modal.querySelectorAll('.ant-checkbox-wrapper,label,[role="checkbox"],button')) {
+    for (const control of inputs.length ? [] : modal.querySelectorAll('.ant-checkbox-wrapper,label,[role="checkbox"]')) {
       if (!visible(control)) continue;
       if (!normalize(control.textContent || '').includes('不再提示')) continue;
       const checked = control.getAttribute('aria-checked') === 'true' || control.classList.contains('ant-checkbox-checked');
@@ -742,10 +877,16 @@ return false;
 }"#;
 
 const GET_CREDENTIALS: &str = r#"() => {
-const readCookie = name => { const prefix = `${name}=`; const item = document.cookie.split('; ').find(value => value.startsWith(prefix)); return item ? decodeURIComponent(item.slice(prefix.length)) : ''; };
+const readCookie = name => {
+  try { if (typeof window.getCookie === 'function') { const value = window.getCookie(name); if (value) return String(value); } } catch (_) {}
+  const prefix = `${name}=`;
+  const item = document.cookie.split('; ').find(value => value.startsWith(prefix));
+  if (!item) return '';
+  try { return decodeURIComponent(item.slice(prefix.length)); } catch (_) { return ''; }
+};
 let sessid = '';
 try { if (typeof window.getSessid === 'function') sessid = window.getSessid() || ''; } catch (_) {}
-return {userId: readCookie('uid'), sessid};
+return {userId: readCookie('uid'), sessid: String(sessid)};
 }"#;
 
 const POST_API_JSON: &str = r#"async ([url, param, base, headers]) => {
@@ -784,7 +925,13 @@ mod tests {
             page.eval(&format!("({PROBE_STATE})()"))?["ai_switch"],
             "off"
         );
-        let result = submit_and_track(&mut page, "test");
+        let result = submit_and_track(
+            &mut page,
+            &mut RequestContext::default(),
+            "test",
+            &|| Ok(true),
+            &mut |_| Ok(()),
+        );
         assert!(result.is_err());
         assert_ne!(page.eval("window.confirmed === true")?, true);
         browser.close()?;
