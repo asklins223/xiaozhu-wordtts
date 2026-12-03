@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use gpui::{ColorExt, Context, Div, FontWeight, div, prelude::*, px};
-use wordtts_protocol::{Manuscript, ReviewEntry, ReviewMaterial, SourceSpan};
+use wordtts_protocol::{Manuscript, ReviewEntry, ReviewMaterial, ReviewScoringField};
 
 use crate::Desktop;
 use crate::components::motion::revealing;
@@ -284,70 +284,53 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if entry.keywords.is_empty() && entry.wrong_answers.is_empty() {
-            return None;
-        }
-        let weight = entry
-            .keyword_weight
-            .map(|weight| format!("关键词权重 {:.0}%", weight * 100.));
-        let mut details = div().flex().flex_col().gap(px(5.)).px(px(8.)).pb(px(1.));
-        if !entry.keywords.is_empty() {
-            details = details.child(self.scoring_line(
-                "关键词",
-                "关键词原文",
-                &entry.keywords,
-                entry.keyword_source,
-                palette,
-                cx,
-            ));
-        }
-        if !entry.wrong_answers.is_empty() {
-            details = details.child(self.scoring_line(
-                "错误回答",
-                "错误回答原文",
-                &entry.wrong_answers,
-                entry.wrong_answer_source,
-                palette,
-                cx,
-            ));
-        }
-        Some(details.children(weight.map(|weight| caption(weight, palette.muted))))
+        let scoring = &entry.scoring;
+        (!scoring.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .px(px(8.))
+                .pb(px(1.))
+                .children(
+                    [
+                        ("关键词", "关键词原文", &scoring.keyword),
+                        ("错误回答", "错误回答原文", &scoring.wrong_answer),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, source_label, field)| {
+                        Some(self.scoring_line(label, source_label, field.as_ref()?, palette, cx))
+                    }),
+                )
+        })
     }
 
     fn scoring_line(
         &mut self,
-        field: &'static str,
+        label: &'static str,
         source_label: &'static str,
-        values: &[String],
-        source: Option<SourceSpan>,
+        field: &ReviewScoringField,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let original = source.map(|span| self.source_button(span, source_label, palette, cx));
         div()
             .flex()
             .items_center()
             .flex_wrap()
             .gap(px(6.))
-            .child(caption(field, palette.muted).flex_none().w(px(55.)))
+            .child(caption(label, palette.muted).flex_none().w(px(55.)))
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
-                    .children(values.iter().map(|value| {
-                        div()
-                            .rounded(px(5.))
-                            .bg(palette.field)
-                            .px(px(7.))
-                            .py(px(3.))
-                            .text_size(px(13.))
-                            .child(value.clone())
-                    })),
+                    .rounded(px(5.))
+                    .bg(palette.field)
+                    .px(px(7.))
+                    .py(px(3.))
+                    .text_size(px(13.))
+                    .child(field.text.clone()),
             )
-            .children(original)
+            .child(self.source_button(field.source, source_label, palette, cx))
     }
 
     fn question_recordings(

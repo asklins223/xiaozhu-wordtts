@@ -549,8 +549,12 @@ fn index_groups<'a>(
             for span in [
                 entry.source,
                 entry.answer_source,
-                entry.keyword_source,
-                entry.wrong_answer_source,
+                entry.scoring.keyword.as_ref().map(|field| field.source),
+                entry
+                    .scoring
+                    .wrong_answer
+                    .as_ref()
+                    .map(|field| field.source),
             ]
             .into_iter()
             .flatten()

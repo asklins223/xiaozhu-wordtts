@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use wordtts_protocol::{ReviewEntry, SourceSpan};
+use wordtts_protocol::{ReviewScoring, ReviewScoringField, SourceSpan};
 
 use super::{Paragraph, answer_label, is_tech, number_and_text, script_label};
 
@@ -10,9 +10,6 @@ static ORDERED_ANSWER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^answer\s*[0-9]+\s*[:：.]\s*").unwrap());
 static INLINE_NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|\s)([0-9]{1,3})\s*[.．、)）：:]\s*").unwrap());
-static SCORING_ROW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(关键词|关键字|错误回答|错误答案)\s*\d{0,3}\s*[:：]\s*(\S.*?)\s*$").unwrap()
-});
 
 #[derive(Default)]
 pub(super) struct Answers {
@@ -45,47 +42,38 @@ impl Answers {
     }
 }
 
-#[derive(Default)]
-pub(super) struct ScoringRows {
-    keywords: Answers,
-    wrong_answers: Answers,
+pub(super) fn scoring_annotation(line: &str) -> Option<(&str, &str)> {
+    let (label, text) = line.split_once([':', '：'])?;
+    let label = label.trim();
+    ["关键词", "错误回答", "错误答案", "关键字"]
+        .iter()
+        .any(|prefix| label.starts_with(prefix))
+        .then_some((label, text.trim()))
 }
 
-impl ScoringRows {
-    fn record(&mut self, heading: &str, value: &str, span: SourceSpan) {
-        let rows = match heading {
-            "关键词" | "关键字" => &mut self.keywords,
-            _ => &mut self.wrong_answers,
-        };
-        rows.record(value, span);
-    }
-
-    pub fn extend_from(&mut self, other: &Self) {
-        self.keywords.extend_from(&other.keywords);
-        self.wrong_answers.extend_from(&other.wrong_answers);
-    }
-
-    pub fn apply(self, entry: &mut ReviewEntry, weight: f32) {
-        if !self.keywords.values.is_empty() || !self.wrong_answers.values.is_empty() {
-            entry.keyword_weight = Some(weight);
-            entry.keywords = self.keywords.values;
-            entry.keyword_source = self.keywords.source;
-            entry.wrong_answers = self.wrong_answers.values;
-            entry.wrong_answer_source = self.wrong_answers.source;
-        }
+fn record_scoring(scoring: &mut ReviewScoring, label: &str, text: &str, source: SourceSpan) {
+    // 每个字段使用文稿中的一整条表达式，编号行和权重标注只用于隔离正文。
+    let field = match label {
+        "关键词" => &mut scoring.keyword,
+        "错误回答" | "错误答案" => &mut scoring.wrong_answer,
+        _ => return,
+    };
+    if !text.is_empty() {
+        field.get_or_insert_with(|| ReviewScoringField {
+            text: text.to_owned(),
+            source,
+        });
     }
 }
 
-pub(super) fn scoring_rows(paragraphs: &[Paragraph]) -> ScoringRows {
-    let mut rows = ScoringRows::default();
+pub(super) fn scoring_fields(paragraphs: &[Paragraph]) -> ReviewScoring {
+    let mut scoring = ReviewScoring::default();
     for paragraph in paragraphs {
-        for line in paragraph.text.lines() {
-            if let Some(fields) = SCORING_ROW.captures(line) {
-                rows.record(&fields[1], &fields[2], paragraph.span());
-            }
+        for (label, text) in paragraph.text.lines().filter_map(scoring_annotation) {
+            record_scoring(&mut scoring, label, text, paragraph.span());
         }
     }
-    rows
+    scoring
 }
 
 fn answer_blocks(paragraphs: &[Paragraph]) -> impl Iterator<Item = (SourceSpan, &str, bool)> {
@@ -110,7 +98,7 @@ pub(super) fn answer_lines(paragraphs: &[Paragraph]) -> impl Iterator<Item = (So
     answer_blocks(paragraphs).flat_map(|(span, text, _)| {
         text.lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !SCORING_ROW.is_match(line))
+            .filter(|line| !line.is_empty() && scoring_annotation(line).is_none())
             .map(move |line| (span, line))
     })
 }
@@ -156,13 +144,18 @@ pub(super) fn reference_answers(paragraphs: &[Paragraph]) -> Answers {
 #[derive(Default)]
 pub(super) struct NumberedAnswers {
     pub references: Answers,
-    pub scoring: ScoringRows,
+    pub scoring: ReviewScoring,
 }
 
 impl NumberedAnswers {
-    pub fn merge_into(&self, answers: &mut Answers, scoring: &mut ScoringRows) {
+    pub fn merge_into(&self, answers: &mut Answers, scoring: &mut ReviewScoring) {
         answers.extend_from(&self.references);
-        scoring.extend_from(&self.scoring);
+        if scoring.keyword.is_none() {
+            scoring.keyword.clone_from(&self.scoring.keyword);
+        }
+        if scoring.wrong_answer.is_none() {
+            scoring.wrong_answer.clone_from(&self.scoring.wrong_answer);
+        }
     }
 }
 
@@ -174,10 +167,9 @@ pub(super) fn numbered_answers(paragraphs: &[Paragraph]) -> BTreeMap<u16, Number
             current = None;
         }
         for line in text.lines() {
-            if let Some(fields) = SCORING_ROW.captures(line) {
+            if let Some((label, text)) = scoring_annotation(line) {
                 if let Some(rows) = current.and_then(|number| answers.get_mut(&number)) {
-                    // The suffix of "错误回答1" is a row index within the current question.
-                    rows.scoring.record(&fields[1], &fields[2], span);
+                    record_scoring(&mut rows.scoring, label, text, span);
                 }
                 continue;
             }

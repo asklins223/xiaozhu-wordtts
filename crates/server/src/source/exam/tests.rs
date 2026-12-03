@@ -435,26 +435,28 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
 }
 
 #[test]
-fn info_answer_questions_use_the_platform_keyword_weight() -> Result<()> {
+fn info_answer_questions_keep_alternatives_in_one_field() -> Result<()> {
     let paragraphs = vec![
         paragraph(1, "第一节 回答问题（1.5 分）"),
         paragraph(2, "听下面一段独白，请口头回答问题。"),
-        paragraph(3, "7. How old is Tommy?"),
-        paragraph(4, "关键词：thirteen"),
-        paragraph(5, "错误回答：twelve"),
-        paragraph(6, "参考答案：Thirteen."),
-        paragraph(7, "录音稿：M: Tommy is thirteen."),
+        paragraph(3, "9. How long did it take her?"),
+        paragraph(
+            4,
+            "参考答案：One hour. / An hour.\n关键词：one hour||an hour",
+        ),
+        paragraph(5, "录音稿：W: It took me one hour."),
     ];
     let mut group = ReviewGroup::default();
     info_acquisition(&paragraphs, &mut group, &[], &mut Segments::default())?;
     assert_eq!(group.groups[0].entries.len(), 1);
     let entry = &group.groups[0].entries[0];
-    assert_eq!(entry.number, Some(7));
+    assert_eq!(entry.number, Some(9));
     assert_eq!(entry.score, Some(1.5));
-    assert_eq!(entry.keyword_weight, Some(0.7));
-    assert_eq!(entry.keywords, ["thirteen"]);
-    assert_eq!(entry.keyword_source, Some(SourceSpan::paragraph(4)));
-    assert_eq!(entry.wrong_answers, ["twelve"]);
+    assert_eq!(entry.answers, ["One hour.", "An hour."]);
+    let keyword = entry.scoring.keyword.as_ref().unwrap();
+    assert_eq!(keyword.text, "one hour||an hour");
+    assert_eq!(keyword.source, SourceSpan::paragraph(4));
+    assert!(entry.scoring.wrong_answer.is_none());
     Ok(())
 }
 
@@ -470,9 +472,9 @@ fn rubric_appendix_binds_to_the_numbered_answer_above_each_rule() -> Result<()> 
         "听力原文：W: I'm going to the zoo.",
         "参考答案：",
         "1. To the zoo. / The zoo.",
-        "关键词：zoo",
-        "错误回答1：park",
-        "错误回答1：museum",
+        "关键词：go*zoo||visit*zoo",
+        "错误回答：park||visit*museum",
+        "错误回答1：ignored legacy row",
         "2. The boy's parents.",
         "关键词：boy's parents",
         "错误答案：Lucy",
@@ -494,27 +496,25 @@ fn rubric_appendix_binds_to_the_numbered_answer_above_each_rule() -> Result<()> 
         panic!("听选信息应保留两道题");
     };
     assert_eq!(first.answers, ["To the zoo.", "The zoo."]);
-    assert_eq!(first.keywords, ["zoo"]);
-    assert_eq!(first.wrong_answers, ["park", "museum"]);
-    assert_eq!(first.keyword_source, Some(SourceSpan::paragraph(10)));
-    assert_eq!(
-        first.wrong_answer_source,
-        Some(SourceSpan {
-            first: 11,
-            last: 12
-        })
-    );
-    assert_eq!(first.keyword_weight, Some(0.8));
+    let keyword = first.scoring.keyword.as_ref().unwrap();
+    let wrong_answer = first.scoring.wrong_answer.as_ref().unwrap();
+    assert_eq!(keyword.text, "go*zoo||visit*zoo");
+    assert_eq!(keyword.source, SourceSpan::paragraph(10));
+    assert_eq!(wrong_answer.text, "park||visit*museum");
+    assert_eq!(wrong_answer.source, SourceSpan::paragraph(11));
     assert_eq!(first.score, Some(1.5));
     assert_eq!(second.answers, ["The boy's parents."]);
-    assert_eq!(second.keywords, ["boy's parents"]);
-    assert_eq!(second.wrong_answers, ["Lucy"]);
-    assert_eq!(second.wrong_answer_source, Some(SourceSpan::paragraph(15)));
+    assert_eq!(
+        second.scoring.keyword.as_ref().unwrap().text,
+        "boy's parents"
+    );
+    let wrong_answer = second.scoring.wrong_answer.as_ref().unwrap();
+    assert_eq!(wrong_answer.text, "Lucy");
+    assert_eq!(wrong_answer.source, SourceSpan::paragraph(15));
     let third = &group.groups[1].entries[0];
     assert_eq!(third.answers, ["Thirteen.", "He is thirteen."]);
-    assert_eq!(third.keywords, ["thirteen"]);
-    assert_eq!(third.keyword_weight, Some(0.7));
-    assert!(third.wrong_answers.is_empty());
+    assert_eq!(third.scoring.keyword.as_ref().unwrap().text, "thirteen");
+    assert!(third.scoring.wrong_answer.is_none());
     assert!(
         segments.items.iter().all(|item| {
             !item.text.contains("关键词") && !item.text.contains("错误回答")
@@ -531,7 +531,7 @@ fn preserves_paper_scoring_keywords_and_wrong_answers() {
         paragraph(3, "W: I went to the library."),
         paragraph(4, "Q: What did the woman do last night?"),
         paragraph(5, "关键词：library"),
-        paragraph(6, "错误回答：She watched TV."),
+        paragraph(6, "错误回答：watched*TV||stayed*home"),
         paragraph(7, "参考答案：She went to the library."),
     ];
     let mut group = ReviewGroup::default();
@@ -540,9 +540,11 @@ fn preserves_paper_scoring_keywords_and_wrong_answers() {
     assert_eq!(group.entries.len(), 1);
     let entry = &group.entries[0];
     assert_eq!(entry.score, Some(5.0));
-    assert_eq!(entry.keywords, ["library"]);
-    assert_eq!(entry.wrong_answers, ["She watched TV."]);
-    assert_eq!(entry.keyword_weight, Some(0.8));
+    assert_eq!(entry.scoring.keyword.as_ref().unwrap().text, "library");
+    assert_eq!(
+        entry.scoring.wrong_answer.as_ref().unwrap().text,
+        "watched*TV||stayed*home"
+    );
     assert_eq!(entry.answers, ["She went to the library."]);
     assert_eq!(entry.answer_source, Some(SourceSpan::paragraph(7)));
 }
@@ -556,19 +558,29 @@ fn retelling_preserves_question_specific_scoring_and_rubrics() {
             "录音原文：M: Our school will hold a sports meeting on Friday.",
         ),
         paragraph(3, "请根据以下要点转述：school sports meeting"),
-        paragraph(4, "关键词：Friday, sports meeting"),
-        paragraph(5, "错误回答：The meeting was on Sunday."),
+        paragraph(4, "关键词：Friday*sports meeting"),
+        paragraph(5, "错误回答：Sunday||canceled"),
         paragraph(
             6,
             "参考答案：Our school will hold a sports meeting on Friday.",
         ),
     ];
-    let entry = retelling(&paragraphs, "听后转述", &[], &mut Segments::default(), None).unwrap();
+    let mut segments = Segments::default();
+    let entry = retelling(&paragraphs, "听后转述", &[], &mut segments, None).unwrap();
     assert_eq!(entry.score, Some(10.0));
-    assert_eq!(entry.keywords, ["Friday, sports meeting"]);
-    assert_eq!(entry.wrong_answers, ["The meeting was on Sunday."]);
-    assert_eq!(entry.keyword_weight, Some(0.8));
+    assert_eq!(
+        entry.scoring.keyword.as_ref().unwrap().text,
+        "Friday*sports meeting"
+    );
+    assert_eq!(
+        entry.scoring.wrong_answer.as_ref().unwrap().text,
+        "Sunday||canceled"
+    );
     assert_eq!(entry.materials.len(), 1);
+    assert_eq!(
+        segments.items[0].text,
+        "M: Our school will hold a sports meeting on Friday."
+    );
     assert_eq!(
         entry.answers,
         ["Our school will hold a sports meeting on Friday."]

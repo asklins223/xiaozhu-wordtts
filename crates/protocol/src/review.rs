@@ -263,16 +263,8 @@ pub struct ReviewEntry {
     pub answer_source: Option<SourceSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub keywords: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keyword_source: Option<SourceSpan>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub wrong_answers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrong_answer_source: Option<SourceSpan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keyword_weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "ReviewScoring::is_empty")]
+    pub scoring: ReviewScoring,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +286,26 @@ impl ReviewEntry {
             .iter()
             .any(|option| option.correct && option.text == *answer)
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ReviewScoring {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<ReviewScoringField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrong_answer: Option<ReviewScoringField>,
+}
+
+impl ReviewScoring {
+    pub fn is_empty(&self) -> bool {
+        self.keyword.is_none() && self.wrong_answer.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReviewScoringField {
+    pub text: String,
+    pub source: SourceSpan,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

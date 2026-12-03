@@ -3,10 +3,9 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    Job, ReviewEntry, ReviewGroup, answer_selected_expression, card_expression, card_prompt,
-    choice_answer, keyword_weight_input, labeled_editor, labeled_editor_in_scope,
-    labeled_input_in_scope, option_editor_expression, response, row_inputs_expression,
-    visit_sections,
+    Job, ReviewEntry, ReviewGroup, answer_rows_expression, answer_selected_expression,
+    card_expression, card_prompt, choice_answer, labeled_editor, labeled_editor_in_scope,
+    labeled_input_in_scope, option_editor_expression, response, scoring, visit_sections,
 };
 use crate::browser::Page;
 
@@ -93,23 +92,15 @@ pub(super) fn verify_card(
             "保存后的正确选项应为 {answer}"
         );
     } else {
-        for (label, expected) in [
-            ("答案", &entry.answers),
-            ("关键词", &entry.keywords),
-            ("错误回答", &entry.wrong_answers),
-        ] {
-            let expression = row_inputs_expression(&card, label);
-            let actual: Vec<String> = serde_json::from_value(
-                page.eval(&format!("({expression}).map(input => input.value)"))?,
-            )?;
-            ensure!(
-                same_rows(&actual, expected),
-                "保存后的「{label}」与文稿不一致"
-            );
-        }
-        if let Some(weight) = entry.keyword_weight {
-            expect_number(page, &keyword_weight_input(&card), weight, "关键词得分权重")?;
-        }
+        let expression = answer_rows_expression(&card);
+        let actual: Vec<String> = serde_json::from_value(
+            page.eval(&format!("({expression}).map(row => row.input.value)"))?,
+        )?;
+        ensure!(
+            same_rows(&actual, &entry.answers),
+            "保存后的「答案」与文稿不一致"
+        );
+        scoring::verify(page, &card, &entry.scoring)?;
     }
     if let Some(score) = entry.score {
         expect_number(

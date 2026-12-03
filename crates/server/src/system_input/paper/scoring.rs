@@ -1,0 +1,79 @@
+use anyhow::{Context, Result, ensure};
+use wordtts_protocol::ReviewScoring;
+
+use crate::browser::Page;
+
+pub(super) fn fill(page: &mut Page<'_>, card: &str, scoring: &ReviewScoring) -> Result<()> {
+    for (label, expected) in fields(scoring) {
+        let inputs = field_inputs(card, label);
+        let actual = read_value(page, &inputs, label)?;
+        if let Some(actual) = actual {
+            if actual != expected {
+                page.fill_expression(&format!("({inputs})[0]"), expected)
+                    .with_context(|| format!("填写「{label}」"))?;
+            }
+        } else {
+            ensure!(expected.is_empty(), "试题缺少「{label}」输入框");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify(page: &mut Page<'_>, card: &str, scoring: &ReviewScoring) -> Result<()> {
+    for (label, expected) in fields(scoring) {
+        let actual = read_value(page, &field_inputs(card, label), label)?;
+        ensure!(
+            actual.as_deref().unwrap_or_default() == expected,
+            "保存后的「{label}」与文稿不一致"
+        );
+    }
+    Ok(())
+}
+
+fn fields(scoring: &ReviewScoring) -> [(&'static str, &str); 2] {
+    [
+        (
+            "关键词",
+            scoring.keyword.as_ref().map_or("", |field| &field.text),
+        ),
+        (
+            "错误回答",
+            scoring
+                .wrong_answer
+                .as_ref()
+                .map_or("", |field| &field.text),
+        ),
+    ]
+}
+
+fn read_value(page: &mut Page<'_>, inputs: &str, label: &str) -> Result<Option<String>> {
+    let values: Vec<String> =
+        serde_json::from_value(page.eval(&format!("({inputs}).map(input => input.value)"))?)?;
+    ensure!(values.len() <= 1, "试题有多个「{label}」输入框");
+    Ok(values.into_iter().next())
+}
+
+fn field_inputs(card: &str, label: &str) -> String {
+    format!(
+        r#"(() => {{
+            const card = ({card});
+            if (!card) return [];
+            const label = {label:?};
+            const visible = el => el.getBoundingClientRect().width > 0
+                && el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility === 'visible';
+            const controls = Array.from(card.querySelectorAll('input:not([type="file"]), textarea')).filter(visible);
+            const prompted = controls.filter(input => input.placeholder === '请输入' + label);
+            if (prompted.length) return prompted;
+            const labeled = new Set();
+            for (const node of card.querySelectorAll('*')) {{
+                if (node.children.length || node.textContent.trim() !== label || !visible(node)) continue;
+                for (let row = node.parentElement; row && row !== card; row = row.parentElement) {{
+                    const inputs = controls.filter(input => row.contains(input));
+                    if (inputs.length === 1) labeled.add(inputs[0]);
+                    if (inputs.length) break;
+                }}
+            }}
+            return Array.from(labeled);
+        }})()"#
+    )
+}

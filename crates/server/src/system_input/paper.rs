@@ -15,6 +15,7 @@ use crate::store::Store;
 mod audio;
 mod base;
 mod response;
+mod scoring;
 mod verify;
 pub(super) use audio::ensure_input as ensure_audio_input;
 pub(super) use verify::verify_saved_groups;
@@ -207,7 +208,7 @@ fn visit_sections(
             let _ = click_any_text(page, &["信息获取"]);
         }
     } else {
-        let (kind, info_acquisition) = open_section(page, title)?;
+        let (kind, info_acquisition) = open_section(page, title, group.entries.len())?;
         wait_for_cards(page, kind, group.entries.len())?;
         visit(page, &group.entries, kind, info_acquisition)?;
     }
@@ -217,8 +218,15 @@ fn visit_sections(
     Ok(())
 }
 
-fn open_section(page: &mut crate::browser::Page<'_>, title: &str) -> Result<(&'static str, bool)> {
+fn open_section(
+    page: &mut crate::browser::Page<'_>,
+    title: &str,
+    count: usize,
+) -> Result<(&'static str, bool)> {
     let info_acquisition = matches!(title, "听选信息" | "回答问题");
+    if info_acquisition && response::open_outline_subsection(page, "信息获取", title, count)? {
+        return Ok(("录音题", true));
+    }
     match title {
         "听选信息" => click_any_text(
             page,
@@ -438,19 +446,9 @@ fn fill_answer_fields(
     card: &str,
     number: &str,
 ) -> Result<()> {
-    if let Some(weight) = entry.keyword_weight {
-        let expression = keyword_weight_input(card);
-        let value = weight.to_string();
-        page.fill_expression(&expression, &value)?;
-        let actual = page.eval(&format!("({expression})?.value || ''"))?;
-        ensure!(
-            actual.as_str() == Some(value.as_str()),
-            "第{number}题关键词得分权重回读不一致：期望 {value}，实际 {actual}"
-        );
-    }
-    fill_rows(page, card, "答案", "添加答案", &entry.answers)?;
-    fill_rows(page, card, "关键词", "添加关键词", &entry.keywords)?;
-    fill_rows(page, card, "错误回答", "添加错误回答", &entry.wrong_answers)
+    fill_answer_rows(page, card, &entry.answers)
+        .with_context(|| format!("第{number}题参考答案"))?;
+    scoring::fill(page, card, &entry.scoring).with_context(|| format!("第{number}题"))
 }
 
 fn fill_figure_fields(
@@ -536,13 +534,6 @@ fn choice_answer<'a>(entry: &'a ReviewEntry, number: &str) -> Result<&'a str> {
         .with_context(|| format!("第{number}题没有正确答案，请先核对"))
 }
 
-fn keyword_weight_input(card: &str) -> String {
-    format!(
-        "(({card})?.querySelector('.weightInputContent input') || ({}))",
-        labeled_input_in_scope(card, &["关键词得分权重(0-1对应0-100分)", "关键词得分权重"])
-    )
-}
-
 fn fill_labeled_input(page: &mut crate::browser::Page<'_>, label: &str, value: &str) -> Result<()> {
     page.fill_expression(&labeled_input(&[label], 0), value)?;
     let actual = page.eval(&format!("({})?.value || ''", labeled_input(&[label], 0)))?;
@@ -607,18 +598,24 @@ fn fill_labeled_editor_occurrence(
     Ok(())
 }
 
-fn fill_rows(
+fn fill_answer_rows(
     page: &mut crate::browser::Page<'_>,
     scope: &str,
-    label: &str,
-    add: &str,
     values: &[String],
 ) -> Result<()> {
+    let rows = answer_rows_expression(scope);
     let expected = values.len();
-    let mut current = labeled_row_count(page, scope, label)?;
+    let count = |page: &mut crate::browser::Page<'_>| {
+        page.eval(&format!("({rows}).length"))?
+            .as_u64()
+            .map(|count| count as usize)
+            .context("无法读取答案行")
+    };
+    let input_at = |index| format!("({rows})[{index}]?.input || null");
+    let mut current = count(page)?;
     if expected == 0 {
         for index in 0..current {
-            let expression = row_input_expression(scope, label, index);
+            let expression = input_at(index);
             let value = page.eval(&format!("({expression})?.value || ''"))?;
             if value.as_str().is_some_and(|value| !value.is_empty()) {
                 page.fill_expression(&expression, "")?;
@@ -627,48 +624,55 @@ fn fill_rows(
         return Ok(());
     }
     while current > expected {
-        page.click_expression(&row_delete_expression(scope, label, current - 1))?;
-        current = labeled_row_count(page, scope, label)?;
+        let index = current - 1;
+        let delete = format!(
+            r#"(() => {{
+                const row = ({rows})[{index}]?.row;
+                const visible = el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+                if (!row) return null;
+                return Array.from(row.querySelectorAll('.deleteBtn, button, [role="button"], span, div')).find(el =>
+                    visible(el) && (el.matches('.deleteBtn') || (!el.children.length && el.textContent.trim() === '删除'))
+                ) || null;
+            }})()"#
+        );
+        page.click_expression(&delete)
+            .context("无法删除多余的答案行")?;
+        let next = count(page)?;
+        ensure!(next == index, "删除后答案行数未按预期减少");
+        current = next;
     }
     while current < expected {
-        page.click_expression(&button_in_scope(scope, add))?;
-        let next = labeled_row_count(page, scope, label)?;
-        ensure!(next > current, "点击{add}后没有新增输入行");
+        page.click_expression(&button_in_scope(scope, "添加答案"))?;
+        let next = count(page)?;
+        ensure!(next == current + 1, "点击添加答案后输入行数未按预期增加");
         current = next;
     }
     for (index, value) in values.iter().enumerate() {
-        page.fill_expression(&row_input_expression(scope, label, index), value)?;
+        page.fill_expression(&input_at(index), value)?;
     }
     Ok(())
 }
 
-fn labeled_row_count(
-    page: &mut crate::browser::Page<'_>,
-    scope: &str,
-    label: &str,
-) -> Result<usize> {
-    page.eval(&format!(
-        "({})?.length || 0",
-        row_inputs_expression(scope, label)
-    ))?
-    .as_u64()
-    .map(|value| value as usize)
-    .context("无法读取答案行")
-}
-
-fn row_inputs_expression(scope: &str, label: &str) -> String {
+fn answer_rows_expression(scope: &str) -> String {
     format!(
-        "(() => {{ const scope = ({scope}); if (!scope) return []; const result = []; for (const el of scope.querySelectorAll('*')) {{ if (el.children.length || !new RegExp('^{label}\\\\s*[0-9０-９]*$').test(el.textContent.trim())) continue; let row = el; for (let i = 0; i < 5 && row; i++, row = row.parentElement) {{ const input = Array.from(row.querySelectorAll('input:not([type=\"file\"])')).filter(n => n.getBoundingClientRect().width > 0); if (input.length === 1) {{ result.push(input[0]); break; }} }} }} return result; }})()"
-    )
-}
-
-fn row_input_expression(scope: &str, label: &str, index: usize) -> String {
-    format!("({})[{index}] || null", row_inputs_expression(scope, label))
-}
-
-fn row_delete_expression(scope: &str, label: &str, index: usize) -> String {
-    format!(
-        "(() => {{ const scope = ({scope}); const labels = Array.from(scope.querySelectorAll('*')).filter(el => el.children.length === 0 && new RegExp('^{label}\\\\s*[0-9０-９]*$').test(el.textContent.trim())); let row = labels[{index}]; for (let i = 0; i < 5 && row; i++, row = row.parentElement) {{ const del = Array.from(row.querySelectorAll('*')).find(el => el.children.length === 0 && el.textContent.trim() === '删除'); if (del) return del; }} return null; }})()"
+        r#"(() => {{
+            const scope = ({scope});
+            if (!scope) return [];
+            const visible = el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0
+                && getComputedStyle(el).visibility !== 'hidden';
+            const result = [];
+            for (const label of scope.querySelectorAll('*')) {{
+                if (label.children.length || !visible(label) || !/^答案\s*[0-9０-９]*$/.test(label.textContent.trim())) continue;
+                for (let row = label.parentElement; row && row !== scope; row = row.parentElement) {{
+                    const inputs = Array.from(row.querySelectorAll('input:not([type="file"])')).filter(visible);
+                    if (inputs.length === 1 && !result.some(answer => answer.input === inputs[0])) {{
+                        result.push({{ row, input: inputs[0] }});
+                    }}
+                    if (inputs.length) break;
+                }}
+            }}
+            return result;
+        }})()"#
     )
 }
 
@@ -712,8 +716,30 @@ fn labeled_file_in_scope(scope: &str, labels: &[&str]) -> String {
 }
 
 fn card_expression(kind: &str, index: usize) -> String {
+    format!("({})[{index}] || null", cards_expression(kind))
+}
+
+fn cards_expression(kind: &str) -> String {
+    let title = format!(r"^(?:小题|第)\s*\d+\s*(?:题\s*)?[（(]\s*{kind}\s*[）)]$");
     format!(
-        "(() => {{ const headings = Array.from(document.querySelectorAll('*')).filter(el => el.children.length === 0 && el.getBoundingClientRect().width > 0 && new RegExp('^(?:小题|第)\\\\s*\\\\d+\\\\s*(?:题\\\\s*)?[（(]\\\\s*{kind}\\\\s*[）)]$').test(el.textContent.trim())); const cards = headings.map(heading => {{ let node = heading; while (node && node !== document.body) {{ if (node.querySelector('.editor-content[contenteditable=\"true\"]') && (node.querySelector('.answerNormal,.answerSelected') || node.textContent.includes('添加答案')) && node.querySelectorAll('input:not([type=\"file\"])').length <= 24) return node; node = node.parentElement; }} return null; }}).filter(Boolean); return cards[{index}] || null; }})()"
+        r#"(() => {{
+            const title = new RegExp({title:?});
+            const headings = Array.from(document.querySelectorAll('*')).filter(el =>
+                !el.children.length && !el.closest('.qBox') && title.test(el.textContent.trim())
+                && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0
+                && getComputedStyle(el).visibility !== 'hidden');
+            const cards = headings.map(heading => {{
+                const question = heading.closest('.optionBack');
+                if (question) return question;
+                for (let node = heading.parentElement; node && node !== document.body; node = node.parentElement) {{
+                    if (node.querySelector('.editor-content[contenteditable="true"]')
+                        && (node.querySelector('.answerNormal,.answerSelected') || node.textContent.includes('添加答案'))
+                        && node.querySelectorAll('input:not([type="file"])').length <= 24) return node;
+                }}
+                return null;
+            }});
+            return [...new Set(cards.filter(Boolean))];
+        }})()"#
     )
 }
 
@@ -911,12 +937,10 @@ fn wait_for_expression(
 fn wait_for_cards(page: &mut crate::browser::Page<'_>, kind: &str, count: usize) -> Result<()> {
     let expression = card_expression(kind, count.saturating_sub(1));
     wait_for_expression(page, &expression, Duration::from_secs(60))?;
-    // 旧版填写前拒绝页面题卡数与输入不一致（懒加载单节，可见卡即本节）。
-    // 转义与 card_expression 保持一致：JS 字符串里的 \\s 才会变成正则 \s。
-    let counted = format!(
-        r#"(() => {{ const re = new RegExp('^(?:小题|第)\\s*\\d+\\s*(?:题\\s*)?[（(]\\s*{kind}\\s*[）)]$'); const visible = el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }}; return Array.from(document.querySelectorAll('*')).filter(el => el.children.length === 0 && visible(el) && re.test(el.textContent.trim())).length; }})()"#
-    );
-    let actual = page.eval(&format!("({counted})"))?.as_u64().unwrap_or(0);
+    let actual = page
+        .eval(&format!("({}).length", cards_expression(kind)))?
+        .as_u64()
+        .unwrap_or(0);
     ensure!(
         actual == count as u64,
         "当前页面有 {actual} 个{kind}，输入提供 {count} 个；请按页面实际题卡补齐后再执行"

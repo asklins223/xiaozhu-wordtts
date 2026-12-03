@@ -2,6 +2,172 @@ use super::*;
 
 #[test]
 #[ignore = "requires an installed Chromium browser"]
+fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_to_the_section()
+-> Result<()> {
+    let body = r#"<!doctype html><meta charset="utf-8">
+                <style>
+                    .editor-content {min-height: 25px; border: 1px solid silver; white-space: pre-wrap}
+                    .qBox,.addOptionBtn,.deleteBtn {cursor: pointer}
+                    .deleteBtn {width: 24px; height: 20px; background: silver}
+                </style>
+                <body><main>
+                <nav>
+                    <div class="partName">一、模仿朗读</div><div class="qBox">第1题(录音题)</div>
+                    <div class="partName">二、信息获取</div>
+                    <div class="oneWord">第一节 听选信息（共3分）</div>
+                    <div class="qBox" onclick="document.getElementById('questions').hidden=false">第2题(录音题)</div>
+                    <div class="qBox">第3题(录音题)</div>
+                    <div class="oneWord">第二节 回答问题（共1.5分）</div><div class="qBox">第4题(录音题)</div>
+                </nav>
+                <div id="questions" hidden>
+                <section hidden><div><span>原文音频</span><div class="examAudioContent"><input type="file"></div></div></section>
+                <section><div><span>听力原文</span><div id="recording" class="editor-content" contenteditable="true"></div></div>
+                <div><span>原文音频</span><div class="examAudioContent"><input id="shared" type="file" onchange="document.getElementById('shared-name').textContent=this.files[0]?.name||'';document.getElementById('shared-count').textContent=String(Number(document.getElementById('shared-count').textContent)+1)"><span class="showNameContent" id="shared-name"></span></div></div>
+                <span id="shared-count" style="display:none">0</span></section>
+                <section class="optionBack"><div class="topContent"><span class="twoWord">小题 2(录音题)</span></div>
+                <div><span>题干</span><div id="question" class="editor-content" contenteditable="true"></div></div>
+                <div><label>题干音频<span>*</span></label><div class="examAudioContent"><input id="stem" type="file" onchange="document.getElementById('stem-name').textContent=this.files[0]?.name||''"><span class="showNameContent" id="stem-name"></span></div></div>
+                <div><span>参考答案</span><div id="answers1"></div>
+                <div class="addOptionBtn" onclick="document.getElementById('answers1').innerHTML='<div><span class=oneWord>答案1</span><input id=answer placeholder=请输入></div>'">添加答案</div></div>
+                <div class="weightInputContent"><span>关键词得分权重</span><input id="weight" value="0.8"></div>
+                <div><span>关键词</span><input id="keyword" placeholder="请输入关键词"></div>
+                <div><span>错误回答</span><input id="wrong" placeholder="请输入错误回答"></div>
+                <div><span>分数</span><input></div>
+                <div><span>答题时长(秒)</span><input id="timing" value="8"></div></section>
+                <section class="optionBack"><div class="topContent"><span class="twoWord">小题 3(录音题)</span></div>
+                <div><span>题干</span><div id="question2" class="editor-content" contenteditable="true"></div></div>
+                <div><span>参考答案</span><div><span class="oneWord">答案1</span><input id="answer2" placeholder="请输入"></div>
+                <div><span class="oneWord">答案2</span><div class="el-input"><input id="extra-answer" value="stale" placeholder="请输入"></div>
+                <div class="deleteBtn" onclick="this.parentElement.remove()"></div></div><div class="addOptionBtn">添加答案</div></div>
+                <div class="weightInputContent"><span>关键词得分权重</span><input id="weight2" value="0.6"></div>
+                <div><span>关键词</span><input id="keyword2" value="stale"></div>
+                <div><span>错误回答</span><input id="wrong2" value="stale"></div>
+                <div><span>分数</span><input></div>
+                <div><span>答题时长(秒)</span><input id="timing2" value="8"></div></section>
+                </div></main>"#;
+    let (address, stop, page_fixture) = serve_fixture(body.to_owned())?;
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_path_buf())?;
+    let shared_material = || ReviewMaterial {
+        segment_id: 1,
+        source: None,
+        plays: None,
+        part: None,
+        sheet_column: None,
+        role: None,
+        question_prompt: false,
+    };
+    let group = ReviewGroup {
+        title: "听选信息".into(),
+        entries: vec![
+            ReviewEntry {
+                number: Some(1),
+                prompt: "What did you hear?".into(),
+                options: vec![ReviewOption {
+                    label: "A".into(),
+                    text: "A duck.".into(),
+                    correct: true,
+                }],
+                answers: vec!["A duck.".into()],
+                scoring: test_scoring(
+                    "report*messages||reporting*messages",
+                    Some("teacher||parents"),
+                ),
+                score: Some(1.5),
+                answer_seconds: Some(9),
+                materials: vec![
+                    shared_material(),
+                    ReviewMaterial {
+                        segment_id: 2,
+                        question_prompt: true,
+                        ..shared_material()
+                    },
+                ],
+                ..Default::default()
+            },
+            ReviewEntry {
+                number: Some(2),
+                prompt: "What did the girl say?".into(),
+                answers: vec!["A duck.".into()],
+                scoring: test_scoring("one hour||an hour", None),
+                score: Some(1.0),
+                answer_seconds: Some(8),
+                materials: vec![shared_material()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let job = test_paper_job(&store, Uuid::new_v4(), group.clone())?;
+    let result = (|| -> Result<()> {
+        let mut browser = Browser::open_headless(
+            &directory.path().join("browser"),
+            &format!("http://{address}/"),
+        )?;
+        let mut page = browser.page();
+        page.wait_for_text_timeout("第一节 听选信息（共3分）", Duration::from_secs(10))?;
+        fill_group(&mut page, &store, &job, &group)?;
+        let actual = page.eval(
+            r#"[
+                document.querySelector('#recording').innerText,
+                document.querySelector('#question').innerText,
+                document.querySelector('#shared').files[0]?.name,
+                document.querySelector('#stem').files[0]?.name,
+                document.querySelector('#shared-name').textContent,
+                document.querySelector('#shared-count').textContent,
+                document.querySelector('#stem-name').textContent,
+                document.querySelector('#answer').value,
+                document.querySelector('#timing').value,
+                document.querySelector('#weight').value,
+                document.querySelector('#keyword').value,
+                document.querySelector('#wrong').value,
+                document.querySelector('#question2').innerText,
+                document.querySelector('#answer2').value,
+                document.querySelector('#extra-answer') === null,
+                document.querySelector('#keyword2').value,
+                document.querySelector('#wrong2').value,
+                document.querySelector('#weight2').value,
+                Array.from(document.querySelectorAll('.examAudioContent')).filter(el => el.getBoundingClientRect().width > 0).length,
+            ]"#,
+        )?;
+        assert_eq!(
+            actual,
+            json!([
+                "Recording 1.",
+                "What did you hear?\nA. A duck.",
+                "0001.mp3",
+                "0002.mp3",
+                "0001.mp3",
+                "1",
+                "0002.mp3",
+                "A duck.",
+                "8",
+                "0.8",
+                "report*messages||reporting*messages",
+                "teacher||parents",
+                "What did the girl say?",
+                "A duck.",
+                true,
+                "one hour||an hour",
+                "",
+                "0.6",
+                2
+            ])
+        );
+        verify_saved_groups(&mut page, &job, &group)?;
+        page.fill_expression("document.querySelector('#wrong')", "teacher|parents")?;
+        let error = verify_saved_groups(&mut page, &job, &group).unwrap_err();
+        assert!(format!("{error:#}").contains("「错误回答」与文稿不一致"));
+        let _ = browser.close();
+        Ok(())
+    })();
+    stop.store(true, Ordering::Relaxed);
+    page_fixture.join().unwrap()?;
+    result
+}
+
+#[test]
+#[ignore = "requires an installed Chromium browser"]
 fn missing_stem_audio_field_does_not_borrow_a_sibling_card_region() -> Result<()> {
     let body = r#"<!doctype html><meta charset="utf-8">
                 <style>.editor-content {min-height: 25px; border: 1px solid silver; white-space: pre-wrap}</style>
@@ -13,9 +179,6 @@ fn missing_stem_audio_field_does_not_borrow_a_sibling_card_region() -> Result<()
                 <div><span>题干</span><div id="q1" class="editor-content" contenteditable="true"></div></div>
                 <div><label>题干音频<span>*</span></label><div class="examAudioContent"><input id="stem1" type="file" onchange="document.getElementById('stem1-name').textContent=this.files[0]?.name||''"><span class="showNameContent" id="stem1-name"></span></div></div>
                 <div><span>答案1</span><input id="a1"></div><button>添加答案</button>
-                <div class="weightInputContent"><span>关键词得分权重</span><input id="w1"></div>
-                <div><span>关键词 1</span><input id="k1"></div><button>添加关键词</button>
-                <div><span>错误回答1</span><input id="e1"></div><button>添加错误回答</button>
                 <div><span>分数</span><input></div>
                 <div><span>答题时长(秒)</span><input id="t1" value="8"></div></div>
                 <div class="card"><span>小题 2(录音题)</span>
@@ -42,9 +205,6 @@ fn missing_stem_audio_field_does_not_borrow_a_sibling_card_region() -> Result<()
                 number: Some(1),
                 prompt: "What did you hear?".into(),
                 answers: vec!["A duck.".into()],
-                keywords: vec!["duck".into()],
-                wrong_answers: vec!["dog".into()],
-                keyword_weight: Some(0.8),
                 score: Some(1.0),
                 answer_seconds: Some(8),
                 materials: vec![material(1, false), material(2, true)],
@@ -54,9 +214,6 @@ fn missing_stem_audio_field_does_not_borrow_a_sibling_card_region() -> Result<()
                 number: Some(2),
                 prompt: "What did the girl say?".into(),
                 answers: vec!["A duck.".into()],
-                keywords: vec!["quack".into()],
-                wrong_answers: vec!["meow".into()],
-                keyword_weight: Some(0.5),
                 score: Some(1.0),
                 answer_seconds: Some(8),
                 materials: vec![material(3, true)],

@@ -331,6 +331,43 @@ fn subsection_offset(section: &OutlineSection, keyword: &str) -> Option<usize> {
     (offsets.len() == 1).then(|| offsets[0])
 }
 
+pub(super) fn open_outline_subsection(
+    page: &mut Page<'_>,
+    part: &str,
+    title: &str,
+    expected: usize,
+) -> Result<bool> {
+    let Some(outline) = outline(page)? else {
+        return Ok(false);
+    };
+    let mut sections = outline
+        .sections
+        .iter()
+        .filter(|section| section.title.contains(part));
+    let Some(section) = sections.next() else {
+        return Ok(false);
+    };
+    ensure!(sections.next().is_none(), "试卷大纲有多处「{part}」");
+    let start = subsection_offset(section, title)
+        .with_context(|| format!("试卷大纲无法唯一定位「{part}」中的「{title}」"))?;
+    let end = section
+        .subsections
+        .iter()
+        .map(|(_, offset)| *offset)
+        .find(|offset| *offset > start)
+        .unwrap_or(section.cards.len());
+    let cards = &section.cards[start..end];
+    ensure!(
+        cards.len() == expected && cards.iter().all(|card| card.kind == KIND),
+        "「{title}」大纲有 {} 张题卡，文稿需要 {expected} 张录音题卡",
+        cards.len()
+    );
+    let target = outline.card_target(section.card_offset + start)?;
+    page.click_expression(&outline_click_expression(&target))
+        .with_context(|| format!("无法打开「{title}」的题目导航"))?;
+    Ok(true)
+}
+
 fn panels<'a>(
     outline: &Outline,
     first: &'a ReviewGroup,
@@ -640,7 +677,7 @@ struct Outline {
 
 impl Outline {
     fn card_target(&self, position: usize) -> Result<Target> {
-        let card = self.cards.get(position).context("听后应答卡片导航不存在")?;
+        let card = self.cards.get(position).context("题卡导航不存在")?;
         let occurrence = self.cards[..position]
             .iter()
             .filter(|other| other.number == card.number && other.kind == card.kind)

@@ -544,10 +544,10 @@ impl Desktop {
         }
         let scoring_current = source_figure.is_none()
             && source.is_some_and(|source| {
-                [entry.keyword_source, entry.wrong_answer_source]
+                [&entry.scoring.keyword, &entry.scoring.wrong_answer]
                     .into_iter()
                     .flatten()
-                    .any(|span| span.contains(source.first))
+                    .any(|field| field.source.contains(source.first))
             });
         if let Some(scoring) = self.question_scoring(entry, palette, cx) {
             body = body.child(scoring.when(scoring_current, |scoring| {

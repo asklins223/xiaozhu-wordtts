@@ -11,12 +11,23 @@ use uuid::Uuid;
 use wordtts_protocol::InputUnitStatus;
 use wordtts_protocol::{
     AudioClip, AudioFormat, EntryKind, Language, Manuscript, ManuscriptReview, ReviewEntry,
-    ReviewGroup, ReviewKind, ReviewMaterial, ReviewOption, Segment, SourceFormat,
-    SystemInputRequest, VoiceSettings,
+    ReviewGroup, ReviewKind, ReviewMaterial, ReviewOption, ReviewScoring, ReviewScoringField,
+    Segment, SourceFormat, SourceSpan, SystemInputRequest, VoiceSettings,
 };
 
 mod audio;
 mod controls;
+
+fn test_scoring(keyword: &str, wrong_answer: Option<&str>) -> ReviewScoring {
+    let field = |text: &str| ReviewScoringField {
+        text: text.into(),
+        source: SourceSpan::paragraph(1),
+    };
+    ReviewScoring {
+        keyword: Some(field(keyword)),
+        wrong_answer: wrong_answer.map(field),
+    }
+}
 
 fn test_paper_config() -> wordtts_protocol::PaperConfig {
     wordtts_protocol::PaperConfig {
@@ -149,148 +160,6 @@ fn serve_fixture(
         Ok(())
     });
     Ok((address, stop, handle))
-}
-
-#[test]
-#[ignore = "requires an installed Chromium browser"]
-fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_to_the_section()
--> Result<()> {
-    let body = r#"<!doctype html><meta charset="utf-8">
-                <style>.editor-content {min-height: 25px; border: 1px solid silver; white-space: pre-wrap}</style>
-                <body><button>第一节听选信息</button>
-                <section hidden><div><span>原文音频</span><div class="examAudioContent"><input type="file"></div></div></section>
-                <section><div><span>听力原文</span><div id="recording" class="editor-content" contenteditable="true"></div></div>
-                <div><span>原文音频</span><div class="examAudioContent"><input id="shared" type="file" onchange="document.getElementById('shared-name').textContent=this.files[0]?.name||'';document.getElementById('shared-count').textContent=String(Number(document.getElementById('shared-count').textContent)+1)"><span class="showNameContent" id="shared-name"></span></div></div>
-                <span id="shared-count" style="display:none">0</span></section>
-                <section><span>小题 1(录音题)</span>
-                <div><span>题干</span><div id="question" class="editor-content" contenteditable="true"></div></div>
-                <div><label>题干音频<span>*</span></label><div class="examAudioContent"><input id="stem" type="file" onchange="document.getElementById('stem-name').textContent=this.files[0]?.name||''"><span class="showNameContent" id="stem-name"></span></div></div>
-                <div><span>答案1</span><input id="answer"></div><button>添加答案</button>
-                <div class="weightInputContent"><span>关键词得分权重</span><input id="weight"></div>
-                <div><span>关键词 1</span><input id="keyword"></div><button>添加关键词</button>
-                <div><span>错误回答1</span><input id="wrong1"></div>
-                <button onclick="this.insertAdjacentHTML('beforebegin','<div><span>错误回答 2</span><input id=wrong2></div>')">添加错误回答</button>
-                <div><span>分数</span><input></div>
-                <div><span>答题时长(秒)</span><input id="timing" value="8"></div></section>
-                <section><span>小题 2(录音题)</span>
-                <div><span>题干</span><div id="question2" class="editor-content" contenteditable="true"></div></div>
-                <div><span>答案1</span><input id="answer2"></div><button>添加答案</button>
-                <div class="weightInputContent"><span>关键词得分权重</span><input id="weight2"></div>
-                <div><span>关键词 1</span><input id="keyword2"></div><button>添加关键词</button>
-                <div><span>错误回答1</span><input id="wrong21"></div>
-                <button>添加错误回答</button>
-                <div><span>分数</span><input></div>
-                <div><span>答题时长(秒)</span><input id="timing2" value="8"></div></section>"#;
-    let (address, stop, page_fixture) = serve_fixture(body.to_owned())?;
-    let directory = tempfile::tempdir()?;
-    let store = Store::open(directory.path().to_path_buf())?;
-    let shared_material = || ReviewMaterial {
-        segment_id: 1,
-        source: None,
-        plays: None,
-        part: None,
-        sheet_column: None,
-        role: None,
-        question_prompt: false,
-    };
-    let group = ReviewGroup {
-        title: "听选信息".into(),
-        entries: vec![
-            ReviewEntry {
-                number: Some(1),
-                prompt: "What did you hear?".into(),
-                options: vec![ReviewOption {
-                    label: "A".into(),
-                    text: "A duck.".into(),
-                    correct: true,
-                }],
-                answers: vec!["A duck.".into()],
-                keywords: vec!["duck".into()],
-                wrong_answers: vec!["dog".into(), "goat".into()],
-                keyword_weight: Some(0.8),
-                score: Some(1.5),
-                answer_seconds: Some(9),
-                materials: vec![
-                    shared_material(),
-                    ReviewMaterial {
-                        segment_id: 2,
-                        question_prompt: true,
-                        ..shared_material()
-                    },
-                ],
-                ..Default::default()
-            },
-            ReviewEntry {
-                number: Some(2),
-                prompt: "What did the girl say?".into(),
-                answers: vec!["A duck.".into()],
-                keywords: vec!["quack".into()],
-                wrong_answers: vec!["meow".into()],
-                keyword_weight: Some(0.5),
-                score: Some(1.0),
-                answer_seconds: Some(8),
-                materials: vec![shared_material()],
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    let job = test_paper_job(&store, Uuid::new_v4(), group.clone())?;
-    let result = (|| -> Result<()> {
-        let mut browser = Browser::open_headless(
-            &directory.path().join("browser"),
-            &format!("http://{address}/"),
-        )?;
-        let mut page = browser.page();
-        page.wait_for_text_timeout("第一节听选信息", Duration::from_secs(10))?;
-        fill_group(&mut page, &store, &job, &group)?;
-        let actual = page.eval(
-            r#"[
-                document.querySelector('#recording').innerText,
-                document.querySelector('#question').innerText,
-                document.querySelector('#shared').files[0]?.name,
-                document.querySelector('#stem').files[0]?.name,
-                document.querySelector('#shared-name').textContent,
-                document.querySelector('#shared-count').textContent,
-                document.querySelector('#stem-name').textContent,
-                document.querySelector('#answer').value,
-                document.querySelector('#timing').value,
-                document.querySelector('#weight').value,
-                document.querySelector('#keyword').value,
-                document.querySelector('#wrong1').value,
-                document.querySelector('#wrong2').value,
-                document.querySelector('#question2').innerText,
-                document.querySelector('#answer2').value,
-                Array.from(document.querySelectorAll('.examAudioContent')).filter(el => el.getBoundingClientRect().width > 0).length,
-            ]"#,
-        )?;
-        assert_eq!(
-            actual,
-            json!([
-                "Recording 1.",
-                "What did you hear?\nA. A duck.",
-                "0001.mp3",
-                "0002.mp3",
-                "0001.mp3",
-                "1",
-                "0002.mp3",
-                "A duck.",
-                "8",
-                "0.8",
-                "duck",
-                "dog",
-                "goat",
-                "What did the girl say?",
-                "A duck.",
-                2
-            ])
-        );
-        let _ = browser.close();
-        Ok(())
-    })();
-    stop.store(true, Ordering::Relaxed);
-    page_fixture.join().unwrap()?;
-    result
 }
 
 #[test]
@@ -761,12 +630,12 @@ document.querySelector('#search').onclick=()=> {
 <div id="record" style="display:none">
 <div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>原文音频</span><div class="examAudioContent"><input type="file" onchange="this.parentElement.querySelector('.showNameContent').textContent=this.files[0]?.name||''"><span class="showNameContent"></span></div></div>
 <div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>原文音频</span><div class="examAudioContent"><input type="file" onchange="this.parentElement.querySelector('.showNameContent').textContent=this.files[0]?.name||''"><span class="showNameContent"></span></div></div>
-<div class="card"><div>小题 1(填空题)</div><div><span>题干</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>分数</span><input></div><div class="weightInputContent"><input value="old"></div><div><span>答题时长(秒)</span><input></div><div><span>答案1</span><input value="old"></div><button>添加答案</button><div><span>关键词1</span><input value="old"></div><button>添加关键词</button><div><span>错误回答1</span><input value="old"></div><button>添加错误回答</button></div>
-<div class="card"><div>小题 2(填空题)</div><div><span>题干</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>分数</span><input></div><div class="weightInputContent"><input value="old"></div><div><span>答题时长(秒)</span><input></div><div><span>答案1</span><input value="old"></div><button>添加答案</button><div><span>关键词1</span><input value="old"></div><button>添加关键词</button><div><span>错误回答1</span><input value="old"></div><button>添加错误回答</button></div>
+<div class="card"><div>小题 1(填空题)</div><div><span>题干</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>分数</span><input></div><div class="weightInputContent"><input value="0.8"></div><div><span>答题时长(秒)</span><input></div><div><span>答案1</span><input value="old"></div><button>添加答案</button><div><span>关键词</span><input value="old"></div><div><span>错误回答</span><input value="old"></div></div>
+<div class="card"><div>小题 2(填空题)</div><div><span>题干</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>分数</span><input></div><div class="weightInputContent"><input value="0.8"></div><div><span>答题时长(秒)</span><input></div><div><span>答案1</span><input value="old"></div><button>添加答案</button><div><span>关键词</span><input value="old"></div><div><span>错误回答</span><input value="old"></div></div>
 </div>
-<div id="repeat" style="display:none"><div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>原文音频</span><div class="examAudioContent"><input type="file" onchange="this.parentElement.querySelector('.showNameContent').textContent=this.files[0]?.name||''"><span class="showNameContent"></span></div></div><div class="card"><div>小题 1(录音题)</div><div><span>题干</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>分数</span><input></div><div class="weightInputContent"><input value="old"></div><div><span>答题时长(秒)</span><input></div><div><span>答案1</span><input value="old"></div><button>添加答案</button><div><span>关键词1</span><input value="old"></div><button>添加关键词</button><div><span>错误回答1</span><input value="old"></div><button>添加错误回答</button></div></div>
+<div id="repeat" style="display:none"><div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>原文音频</span><div class="examAudioContent"><input type="file" onchange="this.parentElement.querySelector('.showNameContent').textContent=this.files[0]?.name||''"><span class="showNameContent"></span></div></div><div class="card"><div>小题 1(录音题)</div><div><span>题干</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>分数</span><input></div><div class="weightInputContent"><input value="0.8"></div><div><span>答题时长(秒)</span><input></div><div><span>答案1</span><input value="old"></div><button>添加答案</button><div><span>关键词</span><input value="old"></div><div><span>错误回答</span><input value="old"></div></div></div>
 <script>document.getElementById('group').onclick=function(){document.getElementById('record').style.display='block';document.getElementById('retelling').style.display='inline-block'};</script>
-<button id="save" onclick="const values=['Answer 1.','Answer 2.','Answer 3.','keyword 1','keyword 2','keyword 3','Wrong 1.','Wrong 2.','Wrong 3.','0.8'];const text=Array.from(document.querySelectorAll('input')).map(input=>input.value).join('|');const missing=values.filter(value=>!text.includes(value));if(missing.length){document.body.append(document.createTextNode('缺少:'+missing.join('|')));return;}fetch('/admin-api/system/paper/content/update',{method:'POST'}).then(()=>document.body.append(document.createTextNode('保存成功')))">保存试卷</button></div>
+<button id="save" onclick="const values=['Answer 1.','Answer 2.','Answer 3.','keyword*1||key*1','keyword*2||key*2','keyword*3||key*3','Wrong*1||incorrect*1','Wrong*2||incorrect*2','Wrong*3||incorrect*3','0.8'];const fields=Array.from(document.querySelectorAll('input')).map(input=>input.value);const missing=values.filter(value=>!fields.includes(value));if(missing.length){document.body.append(document.createTextNode('缺少:'+missing.join('|')));return;}fetch('/admin-api/system/paper/content/update',{method:'POST'}).then(()=>document.body.append(document.createTextNode('保存成功')))">保存试卷</button></div>
 </body></html>"#;
             let _ = write!(
                 stream,
@@ -788,9 +657,10 @@ document.querySelector('#search').onclick=()=> {
         score: Some(score),
         answer_seconds: Some(10),
         answers: vec![format!("Answer {number}.")],
-        keywords: vec![format!("keyword {number}")],
-        wrong_answers: vec![format!("Wrong {number}.")],
-        keyword_weight: Some(0.8),
+        scoring: test_scoring(
+            &format!("keyword*{number}||key*{number}"),
+            Some(&format!("Wrong*{number}||incorrect*{number}")),
+        ),
         materials: vec![ReviewMaterial {
             segment_id,
             source: None,
@@ -869,8 +739,8 @@ fn saved_retelling_content() -> String {
             r#"<div class="card"><div>小题 {index}({kind})</div>{prompt}
 <div><span>分数</span><input value="{score}"></div><div class="weightInputContent"><input value="0.8"></div>
 <div><span>答题时长(秒)</span><input value="10"></div><div><span>答案1</span><input value="Answer {number}."></div>
-<button>添加答案</button><div><span>关键词1</span><input value="keyword {number}"></div>
-<div><span>错误回答1</span><input value="Wrong {number}."></div></div>"#
+<button>添加答案</button><div><span>关键词</span><input value="keyword*{number}||key*{number}"></div>
+<div><span>错误回答</span><input value="Wrong*{number}||incorrect*{number}"></div></div>"#
         )
     };
     let recording = [
@@ -915,7 +785,6 @@ fn response_group() -> ReviewGroup {
             answers: vec!["No problem.".into()],
             score: Some(1.0),
             answer_seconds: Some(5),
-            keyword_weight: Some(0.8),
             materials: vec![ReviewMaterial {
                 segment_id: u32::from(number),
                 source: None,
@@ -939,7 +808,6 @@ fn response_group() -> ReviewGroup {
             ],
             score: Some(1.0),
             answer_seconds: Some(5),
-            keyword_weight: Some(0.8),
             materials: vec![ReviewMaterial {
                 segment_id: u32::from(number) + 5,
                 source: None,
@@ -996,7 +864,7 @@ fn response_fixture_page_with_misdirected_audio(misdirected: bool) -> String {
 <div><span>答案1</span><input id="{prefix}-a1"><button onclick="this.parentElement.remove()">删除</button></div>
 <div><span>答案2</span><input id="{prefix}-a2"><button onclick="this.parentElement.remove()">删除</button></div>
 <button onclick="addAnswer(this,'{prefix}')">添加答案</button>
-<div class="weightInputContent"><input id="{prefix}-weight"></div>
+<div class="weightInputContent"><input id="{prefix}-weight" value="0.6"></div>
 <div><span>分数</span><input id="{prefix}-score"></div>
 <div><span>答题时长(秒)</span><input id="{prefix}-time"></div>
 </div>"#
@@ -1150,7 +1018,7 @@ fn fills_response_sections_in_their_question_page_scope_and_reads_back() -> Resu
         assert_eq!(text("firstPlays").as_deref(), Some("1"));
         assert_eq!(text("firstAnswer").as_deref(), Some("No problem."));
         assert_eq!(actual["firstRemoved"].as_str(), None);
-        assert_eq!(text("firstWeight").as_deref(), Some("0.8"));
+        assert_eq!(text("firstWeight").as_deref(), Some("0.6"));
         assert_eq!(text("firstScore").as_deref(), Some("1"));
         assert_eq!(text("firstTime").as_deref(), Some("5"));
         assert_eq!(text("secondPrompt").as_deref(), Some(""));

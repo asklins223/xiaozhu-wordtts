@@ -16,7 +16,9 @@ mod answers;
 mod headings;
 mod information;
 
-use answers::{answer_lines, numbered_answers, reference_answers, scoring_rows};
+use answers::{
+    answer_lines, numbered_answers, reference_answers, scoring_annotation, scoring_fields,
+};
 use headings::{headings, is_major_boundary, section, split_markers};
 use information::{info_acquisition, info_retelling_ask};
 
@@ -203,6 +205,21 @@ pub(super) fn parse(
             }
             if !entry.options.is_empty() && !entry.options.iter().any(|option| option.correct) {
                 issue(&mut issues, entry, format!("{label}未识别到正确选项"));
+            }
+            if let Some(keyword) = &entry.scoring.keyword {
+                let mut counts = keyword
+                    .text
+                    .split("||")
+                    .map(|text| text.matches('*').count());
+                if let Some(first) = counts.next()
+                    && counts.any(|count| count != first)
+                {
+                    issues.push(ReviewIssue {
+                        message: format!("{label}关键词的各个备选表达式建议使用相同数量的 *"),
+                        entry_id: Some(entry.id),
+                        source: Some(keyword.source),
+                    });
+                }
             }
             if entry.figure_ids.iter().any(|id| {
                 docx.figures.iter().any(|figure| {
@@ -600,7 +617,7 @@ fn response(
             entry.answer_source = answers.source.or(entry.answer_source);
             apply_marked_answer(&mut entry);
             entry.score = item_score_in(question);
-            scoring_rows(question).apply(&mut entry, 0.8);
+            entry.scoring = scoring_fields(question);
             entry.figure_ids = figures_in(figures, entry.source, false);
             if !entry.prompt.is_empty() || !entry.options.is_empty() || !script.lines.is_empty() {
                 track += 1;
@@ -644,9 +661,9 @@ fn push_response_audio<'a>(
     for line in text.lines() {
         let line = line.trim().trim_start_matches(['★', '☆', '*']).trim();
         let numbered = number_and_text(line);
-        let body = english_body(numbered.map_or(line, |(_, body)| body));
-        if is_english(body) {
-            script.push(paragraph, body);
+        let before = script.lines.len();
+        script.push(paragraph, numbered.map_or(line, |(_, body)| body));
+        if script.lines.len() > before {
             numbers.push(numbered.map(|(number, _)| number));
         }
     }
@@ -899,7 +916,7 @@ fn retelling(
     }
     let source = paragraph_span(paragraphs);
     let answers = reference_answers(&body_only(paragraphs));
-    let mut entry = ReviewEntry {
+    let entry = ReviewEntry {
         number,
         source,
         prompt,
@@ -907,12 +924,12 @@ fn retelling(
         figure_ids: figures_in(figures, source, false),
         answers: answers.values,
         answer_source: answers.source,
+        scoring: scoring_fields(paragraphs),
         score: score_in(paragraphs),
         preparation_seconds: seconds_in(paragraphs, &PREPARATION),
         answer_seconds: seconds_in(paragraphs, &ANSWER_TIME),
         ..Default::default()
     };
-    scoring_rows(paragraphs).apply(&mut entry, 0.8);
     Ok(entry)
 }
 
@@ -1017,7 +1034,7 @@ fn record_retelling(
     )?;
     let record_score = item_score_in(record).or(Some(1.0));
     for (number, answers) in numbered_answers(&body_only(answer_area)) {
-        let mut entry = ReviewEntry {
+        let entry = ReviewEntry {
             number: Some(number),
             prompt: String::from("填写信息记录表"),
             source: tables
@@ -1026,13 +1043,13 @@ fn record_retelling(
                 .map(|figure| figure.source),
             answers: answers.references.values,
             answer_source: answers.references.source,
+            scoring: answers.scoring,
             materials: material.iter().cloned().collect(),
             answer_seconds: seconds_in(record, &ANSWER_TIME),
             score: record_score,
             figure_ids: tables.clone(),
             ..Default::default()
         };
-        answers.scoring.apply(&mut entry, 0.8);
         recorded.entries.push(entry);
     }
     if recorded.entries.is_empty()
@@ -1064,7 +1081,14 @@ struct Script<'a> {
 
 impl<'a> Script<'a> {
     fn push(&mut self, p: &Paragraph, text: &'a str) {
-        let text = english_body(text);
+        let mut end = 0;
+        for line in text.split_inclusive('\n') {
+            if scoring_annotation(line).is_some() {
+                break;
+            }
+            end += line.len();
+        }
+        let text = english_body(&text[..end]);
         if is_english(text) {
             self.lines.push((p.number, text));
         }

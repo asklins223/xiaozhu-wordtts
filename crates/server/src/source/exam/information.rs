@@ -23,7 +23,7 @@ use super::{
     ANSWER_TIME, EXPECTED_COUNT, Paragraph, Script, Segments, answer_label, apply_marked_answer,
     body_only, figures_in, is_english, item_score_in_text, letter_options, number_and_text,
     numbered_answers, paragraph_span, plays_in, reference_answers, retelling, score_in_text,
-    scoring_rows, script_label, seconds_in, without_tech,
+    scoring_annotation, scoring_fields, script_label, seconds_in, without_tech,
 };
 
 pub(super) fn info_acquisition(
@@ -82,7 +82,7 @@ pub(super) fn info_acquisition(
                     continue;
                 }
                 let text = paragraph.text.trim();
-                if answer_label(text).is_some() {
+                if answer_label(text).is_some() || scoring_annotation(text).is_some() {
                     continue;
                 }
                 let explicit = number_and_text(text);
@@ -142,7 +142,7 @@ pub(super) fn info_acquisition(
                         inferred
                     }
                 };
-                let mut scoring = scoring_rows(&body_only(question));
+                let mut scoring = scoring_fields(&body_only(question));
                 let source = paragraph_span(question);
                 let mut option_source = None;
                 let mut options = if title == "听选信息" {
@@ -185,12 +185,12 @@ pub(super) fn info_acquisition(
                     options,
                     answers: answers.values,
                     answer_source: answers.source.or(option_source),
+                    scoring,
                     answer_seconds: seconds_in(block, &ANSWER_TIME),
                     score: question_score,
                     figure_ids: figures_in(figures, source, false),
                     ..Default::default()
                 };
-                scoring.apply(&mut entry, if title == "回答问题" { 0.7 } else { 0.8 });
                 apply_marked_answer(&mut entry);
                 let sequence = number.map_or(section.entries.len() + 1, usize::from);
                 if let Some(mut stem) = segments.material(
@@ -337,18 +337,18 @@ pub(super) fn info_retelling_ask(
                 let question = &block[index..end];
                 let source = paragraph_span(question);
                 let answers = answers_by_number.remove(&number).unwrap_or_default();
-                let mut entry = ReviewEntry {
+                let entry = ReviewEntry {
                     number: Some(number),
                     prompt: prompt.clone(),
                     source,
                     answers: answers.references.values,
                     answer_source: answers.references.source,
+                    scoring: answers.scoring,
                     score: question_score,
                     answer_seconds: seconds_in(block, &ANSWER_TIME),
                     figure_ids: figures_in(figures, source, false),
                     ..Default::default()
                 };
-                answers.scoring.apply(&mut entry, 0.8);
                 section.entries.push(entry);
             }
             group.groups.push(section);
