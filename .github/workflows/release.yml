@@ -232,11 +232,37 @@ jobs:
     needs: [checks, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Download Windows update draft
         uses: actions/download-artifact@v4
         with:
           name: xiaozhu-wordtts-windows-update
           path: update
+
+      - name: Download macOS installer
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-macos-arm64
+          path: installers/macos
+
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-windows-x64
+          path: installers/windows
+
+      - name: Download Linux installer
+        uses: actions/download-artifact@v4
+        with:
+          name: xiaozhu-wordtts-linux-x64
+          path: installers/linux
+
+      - name: Add platform installers to the release
+        run: node scripts/append-installers.mjs update installers
 
       - name: Register draft on the update server
         env:

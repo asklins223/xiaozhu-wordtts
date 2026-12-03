@@ -7,7 +7,8 @@ use gpui::{
 
 use super::check::INSTALLED_VERSION;
 use super::{
-    BootProgress, LOGO_TRAVEL, LaunchIssue, LaunchState, PAGE_REVEAL, UpdateState, elapsed, lerp,
+    BootProgress, LOGO_TRAVEL, LaunchIssue, LaunchState, PAGE_REVEAL, UpdateState, elapsed,
+    installer_hint, lerp,
 };
 use crate::components::material::{Surface, backdrop, surface};
 use crate::components::motion::{ease_in_out, ease_out, translated};
@@ -203,6 +204,16 @@ impl Desktop {
                 cx,
                 |this, _, cx| this.advance_update(cx),
             )
+        } else if let Some(url) = content.download.clone() {
+            self.control(
+                "startup-download-installer",
+                "下载安装包",
+                Tone::Primary,
+                true,
+                palette,
+                cx,
+                move |_, _, _| crate::startup::open_external(&url),
+            )
         } else {
             self.control(
                 "startup-retry",
@@ -311,6 +322,7 @@ struct IssueContent {
     body: String,
     detail: Option<String>,
     install: bool,
+    download: Option<String>,
     required: bool,
 }
 
@@ -319,42 +331,66 @@ impl From<&LaunchIssue> for IssueContent {
         let (title, body, detail) = match issue {
             LaunchIssue::Resources => (
                 "界面资源未能载入",
-                "请重新检查。若仍无法启动，请重新安装应用。",
+                "请重新检查。若仍无法启动，请重新安装应用。".to_owned(),
                 None,
             ),
-            LaunchIssue::Key => ("启动失败", "请检查网络连接后重试。", None),
+            LaunchIssue::Key => ("启动失败", "请检查网络连接后重试。".to_owned(), None),
             LaunchIssue::IncompatibleBackend => (
                 "其他版本的后端仍在运行",
-                "请等任务结束后，退出其他版本的 WordTTS。若后台仍有 wordtts-server 进程，请结束该进程，再点「重新检查」。",
+                "请等任务结束后，退出其他版本的 WordTTS。若后台仍有 wordtts-server 进程，请结束该进程，再点「重新检查」。".to_owned(),
                 None,
             ),
-            LaunchIssue::Backend => ("后端连接失败", "请确认应用安装完整，然后重新连接。", None),
+            LaunchIssue::Backend => (
+                "后端连接失败",
+                "请确认应用安装完整，然后重新连接。".to_owned(),
+                None,
+            ),
             LaunchIssue::RequiredUpdate(update) => {
-                let body = if update.installable {
-                    format!(
-                        "当前版本 {INSTALLED_VERSION}。请下载并安装 {} 后继续。",
-                        update.version
+                let (body, install, download) = if update.installable {
+                    (
+                        format!(
+                            "当前版本 {INSTALLED_VERSION}。请下载并安装 {} 后继续。",
+                            update.version
+                        ),
+                        true,
+                        None,
+                    )
+                } else if let Some(url) = &update.download {
+                    (
+                        format!(
+                            "当前版本 {INSTALLED_VERSION}。请下载并安装 {} 后继续。{}",
+                            update.version,
+                            installer_hint()
+                        ),
+                        false,
+                        Some(url.clone()),
                     )
                 } else {
-                    format!(
-                        "需要更新到 {}。当前设备的更新包暂不可用，请退出后稍后重试。",
-                        update.version
+                    (
+                        format!(
+                            "需要更新到 {}。当前设备的更新包暂不可用，请退出后稍后重试。",
+                            update.version
+                        ),
+                        false,
+                        None,
                     )
                 };
                 return Self {
                     title: "需要更新 WordTTS",
                     body,
                     detail: (!update.message.is_empty()).then(|| update.message.clone()),
-                    install: update.installable,
+                    install,
+                    download,
                     required: true,
                 };
             }
         };
         Self {
             title,
-            body: body.into(),
+            body,
             detail,
             install: false,
+            download: None,
             required: false,
         }
     }

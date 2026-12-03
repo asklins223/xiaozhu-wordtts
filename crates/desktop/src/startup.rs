@@ -10,7 +10,7 @@ mod check;
 mod view;
 
 use check::StartupCheck;
-pub(super) use check::{INSTALLED_VERSION, UpdateNotice};
+pub(super) use check::{INSTALLED_VERSION, UpdateNotice, installer_hint};
 
 pub(super) enum UpdateState {
     Checking,
@@ -441,6 +441,21 @@ impl Desktop {
 
 fn elapsed(now: Instant, start: Instant, duration: Duration) -> f32 {
     (now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32()).min(1.)
+}
+
+pub(crate) fn open_external(url: &str) {
+    let spawned = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if let Err(error) = spawned {
+        eprintln!("无法打开下载链接：{error}");
+    }
 }
 
 fn lerp(from: f32, to: f32, time: f32) -> f32 {

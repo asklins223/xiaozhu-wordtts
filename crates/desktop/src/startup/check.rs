@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -33,6 +34,13 @@ struct ReleasePolicy {
     minimum_supported_version: Option<String>,
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    downloads: BTreeMap<String, ReleaseDownload>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ReleaseDownload {
+    name: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -48,6 +56,7 @@ pub(crate) struct UpdateNotice {
     pub required: bool,
     pub message: String,
     pub installable: bool,
+    pub download: Option<String>,
 }
 
 pub(super) struct UpdateOffer {
@@ -143,6 +152,7 @@ impl StartupCheck {
                 required: false,
                 message: String::new(),
                 installable: true,
+                download: None,
             });
         if let Some(policy) = policy {
             if latest
@@ -291,6 +301,7 @@ fn update_offer(
                     required: remote.as_ref().is_some_and(|notice| notice.required),
                     message: remote.map_or_else(String::new, |notice| notice.message),
                     installable: true,
+                    download: None,
                 }),
                 downloaded: Some(local),
             });
@@ -398,13 +409,46 @@ fn available_update(policy: ReleasePolicy, installed: &Version) -> Result<Option
     if version <= *installed {
         return Ok(None);
     }
+    let download = policy
+        .downloads
+        .get(platform_key())
+        .and_then(|file| installer_url(&version, &file.name));
     Ok(Some(UpdateNotice {
         version,
         required: policy.mode == UpdateMode::Force
             || minimum.is_some_and(|minimum| installed < &minimum),
         message: policy.message.trim().chars().take(500).collect(),
         installable: false,
+        download,
     }))
+}
+
+fn platform_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+pub(crate) fn installer_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "下载 DMG 后打开，将应用拖到 Applications。"
+    } else if cfg!(target_os = "windows") {
+        "下载安装程序后运行。"
+    } else {
+        "下载 AppImage 后替换当前版本。"
+    }
+}
+
+fn installer_url(version: &Version, name: &str) -> Option<String> {
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    valid.then(|| format!("{UPDATE_SERVER}/releases/download/v{version}/{name}"))
 }
 
 #[cfg(test)]
@@ -427,6 +471,7 @@ mod tests {
             required: true,
             message: "更新".into(),
             installable: false,
+            download: None,
         };
         let ready = update_offer(Ok(Some(policy.clone())), Some(local.clone()))?;
         assert!(ready.downloaded.is_some());
@@ -573,6 +618,7 @@ mod tests {
             mode: UpdateMode::Force,
             minimum_supported_version: None,
             message: "请更新".into(),
+            downloads: BTreeMap::new(),
         };
         check.save_policy(&policy)?;
         assert!(check.cached_required(&Version::new(0, 1, 0)).is_some());
@@ -637,6 +683,36 @@ mod tests {
     }
 
     #[test]
+    fn policy_download_points_at_the_active_platform_installer() -> Result<()> {
+        let mut downloads = BTreeMap::new();
+        downloads.insert(
+            platform_key().to_owned(),
+            ReleaseDownload {
+                name: "XiaozhuWordTTS-osx-Setup.dmg".into(),
+            },
+        );
+        let update = available_update(
+            ReleasePolicy {
+                version: Some("0.1.8".into()),
+                mode: UpdateMode::Optional,
+                minimum_supported_version: None,
+                message: String::new(),
+                downloads,
+            },
+            &Version::new(0, 1, 7),
+        )?
+        .expect("应有更新");
+        assert_eq!(
+            update.download.as_deref(),
+            Some(
+                format!("{UPDATE_SERVER}/releases/download/v0.1.8/XiaozhuWordTTS-osx-Setup.dmg")
+                    .as_str()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn release_gate_applies_force_and_minimum_only_for_a_newer_version() {
         let installed = Version::new(0, 1, 0);
         let decision = |version: &str, mode, min: Option<&str>| {
@@ -646,6 +722,7 @@ mod tests {
                     mode,
                     minimum_supported_version: min.map(str::to_owned),
                     message: String::new(),
+                    downloads: BTreeMap::new(),
                 },
                 &installed,
             )

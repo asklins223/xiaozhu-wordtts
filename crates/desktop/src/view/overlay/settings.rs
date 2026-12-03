@@ -8,7 +8,7 @@ use crate::audio_import::AudioImportRetry;
 use crate::components::motion::translated;
 use crate::components::segmented::Segmented;
 use crate::components::{Icon, Palette, Tone, caption, icon, title};
-use crate::startup::UpdateState;
+use crate::startup::{UpdateState, installer_hint};
 use crate::view::progress_bar;
 use crate::{Desktop, SettingsTab};
 
@@ -379,7 +379,11 @@ impl Desktop {
             ),
             (_, Some(update)) => (
                 "发现新版本",
-                format!("v{} 已发布，可以下载安装。", update.version),
+                if update.installable {
+                    format!("v{} 已发布，可以下载安装。", update.version)
+                } else {
+                    format!("v{} 已发布。{}", update.version, installer_hint())
+                },
                 Icon::Download,
                 palette.blue,
             ),
@@ -417,11 +421,9 @@ impl Desktop {
                 |this, _, cx| this.refresh_update(cx),
             )
         };
-        let primary = update
-            .as_ref()
-            .filter(|update| update.installable)
-            .map(|_| {
-                self.control(
+        let primary = update.as_ref().and_then(|update| {
+            if update.installable {
+                Some(self.control(
                     "settings-download-update",
                     self.update_state.action_label(),
                     Tone::Primary,
@@ -429,8 +431,21 @@ impl Desktop {
                     palette,
                     cx,
                     |this, _, cx| this.advance_update(cx),
-                )
-            });
+                ))
+            } else {
+                update.download.clone().map(|url| {
+                    self.control(
+                        "settings-download-installer",
+                        "下载安装包",
+                        Tone::Primary,
+                        true,
+                        palette,
+                        cx,
+                        move |_, _, _| crate::startup::open_external(&url),
+                    )
+                })
+            }
+        });
         let target_version = match &self.update_state {
             UpdateState::Downloaded { release, .. } => Some(release.Version.clone()),
             _ => update.as_ref().map(|update| update.version.to_string()),
