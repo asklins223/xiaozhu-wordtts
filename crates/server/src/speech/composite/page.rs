@@ -25,10 +25,9 @@ fn panel_expression(require_use: bool) -> String {
     format!(
         r#"(() => {{
             {VISIBLE_JS}
-            const search = root => root.querySelector('input[placeholder*="搜索主播"],input[placeholder*="输入主播名称"]');
-            const roots = Array.from(document.querySelectorAll('div.fixed, [role="dialog"], .ant-modal')).filter(visible);
-            for (const root of roots) {{
-                if (!search(root)) continue;
+            const roots = Array.from(document.querySelectorAll('div.fixed, [role="dialog"], .ant-modal,.ant-modal-content')).filter(visible);
+            for (const root of roots.reverse()) {{
+                if (!Array.from(root.querySelectorAll('input[placeholder*="搜索主播"],input[placeholder*="输入主播名称"]')).some(visible)) continue;
                 const buttons = Array.from(root.querySelectorAll('button,[role="button"]'));
                 if (!{require_use} || buttons.some(button => visible(button) && norm(button.innerText) === '使用')) return root;
             }}
@@ -39,12 +38,18 @@ fn panel_expression(require_use: bool) -> String {
 
 fn search_input_expression(panel: &str) -> String {
     format!(
-        "(() => {{ const panel = ({panel}); return panel ? panel.querySelector('input[placeholder*=\"搜索主播\"],input[placeholder*=\"输入主播名称\"]') : null; }})()"
+        "(() => {{ {VISIBLE_JS} const panel = ({panel}); return Array.from(panel?.querySelectorAll('input[placeholder*=\"搜索主播\"],input[placeholder*=\"输入主播名称\"]') || []).find(visible) || null; }})()"
     )
 }
 
-fn card_expression(panel: &str, name: &str) -> Result<String> {
+fn card_expression(
+    panel: &str,
+    name: &str,
+    voice_id: &str,
+    include_recent: bool,
+) -> Result<String> {
     let name = serde_json::to_string(name)?;
+    let common_id = serde_json::to_string(voice_id.strip_prefix("xunfei:common:").unwrap_or(""))?;
     Ok(format!(
         r#"(() => {{
             {VISIBLE_JS}
@@ -52,25 +57,30 @@ fn card_expression(panel: &str, name: &str) -> Result<String> {
             if (!panel) return null;
             const nameKey = value => norm(value).replace(/[-－]/g, '');
             const wanted = nameKey({name});
-            const controls = new Set(Array.from(panel.querySelectorAll('button,[role="button"],[data-speaker-id],.cursor-pointer')));
+            const commonId = {common_id};
+            const match = value => nameKey(value) === wanted || nameKey(norm(value).replace(/^(?:英语|英文|中文|普通话|汉语|english)[-－]/, '')) === wanted;
+            const controls = new Set(Array.from(panel.querySelectorAll('button,[role="button"],[data-speaker-id],[data-common-id],.cursor-pointer')));
             for (const image of panel.querySelectorAll('img[alt]')) {{
-                if (nameKey(image.alt) !== wanted) continue;
-                const card = image.closest('button,[role="button"],[data-speaker-id],.cursor-pointer,.w-full');
+                if (!match(image.alt)) continue;
+                const card = image.closest('button,[role="button"],[data-speaker-id],[data-common-id],.cursor-pointer,.w-full');
                 if (card && panel.contains(card)) controls.add(card);
             }}
             const candidates = [];
             for (const el of controls) {{
                 if (!visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-                const text = nameKey(el.innerText);
-                const alt = nameKey(el.querySelector('img[alt]')?.getAttribute('alt'));
-                const label = nameKey(el.querySelector('p,strong,[class*="name"],[class*="title"]')?.textContent);
-                if (!text && !alt) continue;
-                if (text.includes('使用') || text === '多人配音') continue;
-                if (!(text.includes(wanted) || alt.includes(wanted) || label.includes(wanted))) continue;
-                candidates.push({{ el, exact: Number(label === wanted || alt === wanted || text === wanted), card: Number(el.tagName !== 'BUTTON') }});
+                const alt = el.querySelector('img[alt]')?.alt;
+                const label = el.querySelector('p,strong,[class*="name"],[class*="title"]')?.textContent;
+                if (![el.innerText, alt, label].some(match) || norm(el.innerText).includes('使用')) continue;
+                const id = el.getAttribute('data-common-id') || el.querySelector('[data-common-id]')?.getAttribute('data-common-id');
+                if (commonId && id && id !== commonId) continue;
+                const result = el.tagName !== 'BUTTON' || el.classList.contains('w-full');
+                if (result || {include_recent}) candidates.push({{el, result, identified: !!commonId && id === commonId}});
             }}
-            candidates.sort((left, right) => right.exact - left.exact || right.card - left.card);
-            return candidates[0]?.el || null;
+            let pool = candidates.filter(candidate => candidate.identified);
+            if (!pool.length) pool = candidates.filter(candidate => candidate.result);
+            if (!pool.length) pool = candidates;
+            const separate = pool.filter(candidate => !pool.some(other => other !== candidate && candidate.el.contains(other.el)));
+            return separate.length === 1 ? separate[0].el : null;
         }})()"#
     ))
 }
@@ -375,28 +385,38 @@ fn close_panel(page: &mut Page<'_>, active: &dyn Fn() -> Result<bool>) -> Result
 
 fn apply_voice(
     page: &mut Page<'_>,
-    voice_name: &str,
-    params: VoiceParams,
+    signature: &(String, String, VoiceParams),
     rows: &[String],
     indices: &[usize],
     active: &dyn Fn() -> Result<bool>,
 ) -> Result<String> {
+    let (voice_id, voice_name, params) = signature;
+    let params = *params;
     let panel = open_panel(page)?;
     let search = search_input_expression(&panel);
+    wait_until(
+        || Ok(page.eval(&format!("!!({search})"))?.as_bool() == Some(true)),
+        Duration::from_secs(8),
+        Duration::from_millis(80),
+        "多人配音的音色搜索框尚未就绪",
+    )?;
     page.fill_expression(&search, voice_name)?;
+    let result = card_expression(&panel, voice_name, voice_id, false)?;
+    let recent = card_expression(&panel, voice_name, voice_id, true)?;
+    let searched = Instant::now();
+    let mut card = &result;
     wait_until(
         || {
             ensure!(active()?, "已停止生成");
-            Ok(page
-                .eval(&format!("!!({})", card_expression(&panel, voice_name)?))?
-                .as_bool()
-                == Some(true))
+            if searched.elapsed() >= Duration::from_secs(2) {
+                card = &recent;
+            }
+            Ok(page.eval(&format!("!!({card})"))?.as_bool() == Some(true))
         },
         Duration::from_secs(8),
         Duration::from_millis(80),
         &format!("多人配音面板未找到音色卡片: {voice_name}"),
     )?;
-    let card = card_expression(&panel, voice_name)?;
     // common/list 基础卡片可能没有 data-speaker-id；页面点击后自行落到可用变体，
     // 只要求回读到的 speaker mark 非空（旧版同规则）。
     let speaker_id = page
@@ -407,10 +427,12 @@ fn apply_voice(
         .unwrap_or_default()
         .trim()
         .to_owned();
-    page.click_expression(&card)?;
+    page.clear_events();
+    page.click_expression(card)?;
     // 等待详情接口回来再写参数，避免页面覆盖刚输入的语速（旧版 detail_listener）。
     let detail_deadline = Instant::now() + Duration::from_millis(900);
     loop {
+        ensure!(active()?, "已停止生成");
         let seen = page.observed_json(&["GET", "POST"], |url| {
             url.contains("common_speaker_detail") || url.contains("favorite/detail")
         })?;
@@ -587,10 +609,11 @@ fn insert_pause(page: &mut Page<'_>, row_index: usize) -> Result<()> {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SubmitMark {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitMark<'a> {
     SettingsOpen,
     MaySubmit,
+    Confirmed(&'a str),
 }
 
 /// 在已打开的编辑器里录入并配置一个作品，返回捕获到的 worksId。
@@ -599,7 +622,7 @@ pub(crate) fn prepare_and_submit(
     request_context: &mut RequestContext,
     work: &Work,
     active: &dyn Fn() -> Result<bool>,
-    mut mark: impl FnMut(SubmitMark) -> Result<()>,
+    mut mark: impl FnMut(SubmitMark<'_>) -> Result<()>,
     progress: &mut dyn FnMut(f64, String),
 ) -> Result<String> {
     let mut rows = Vec::new();
@@ -648,9 +671,11 @@ pub(crate) fn prepare_and_submit(
         Duration::from_millis(100),
         "讯飞生成音频按钮尚未就绪",
     )?;
-    page.clear_events();
-    mark(SubmitMark::MaySubmit)?;
-    page.click_expression(&generate)?;
+    page.click_with_boundary(&generate, |page| {
+        ensure!(active()?, "已停止生成");
+        page.clear_events();
+        mark(SubmitMark::MaySubmit)
+    })?;
     let works_id = super::super::xunfei::submit_and_track(
         page,
         request_context,

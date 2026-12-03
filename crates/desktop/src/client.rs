@@ -32,15 +32,15 @@ pub struct Client {
 }
 
 #[derive(Debug)]
-struct OlderBackend;
+pub(crate) struct IncompatibleBackend;
 
-impl std::fmt::Display for OlderBackend {
+impl std::fmt::Display for IncompatibleBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("检测到旧版本的 WordTTS 后端正在运行，请退出后重试")
+        f.write_str("检测到其他版本的 WordTTS 后端正在运行，请退出后重试")
     }
 }
 
-impl std::error::Error for OlderBackend {}
+impl std::error::Error for IncompatibleBackend {}
 
 impl Client {
     pub fn connect() -> Result<Self> {
@@ -50,7 +50,7 @@ impl Client {
     fn connect_at(root: &Path) -> Result<Self> {
         match Self::discover(root) {
             Ok(client) => return Ok(client),
-            Err(error) if error.is::<OlderBackend>() => return Err(error),
+            Err(error) if error.is::<IncompatibleBackend>() => return Err(error),
             Err(_) => {}
         }
         let executable =
@@ -82,7 +82,7 @@ impl Client {
         while Instant::now() < deadline {
             match Self::discover(root) {
                 Ok(client) => return Ok(client),
-                Err(error) if error.is::<OlderBackend>() => return Err(error),
+                Err(error) if error.is::<IncompatibleBackend>() => return Err(error),
                 Err(_) => {}
             }
             std::thread::sleep(Duration::from_millis(80));
@@ -100,16 +100,7 @@ impl Client {
                 && endpoint.token.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "后端地址无效"
         );
-        if endpoint.version != API_VERSION {
-            let reachable =
-                std::net::TcpStream::connect_timeout(&endpoint.address, Duration::from_millis(300))
-                    .is_ok();
-            if !reachable {
-                let _ = std::fs::remove_file(root.join(ENDPOINT_FILE));
-                anyhow::bail!("后端发现文件已过期");
-            }
-            return Err(OlderBackend.into());
-        }
+        let endpoint_version = endpoint.version;
         let agent = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -124,9 +115,20 @@ impl Client {
             agent,
             avatars: Arc::new(avatar::AvatarCache::new(root)),
         };
-        let health: Health = read_json(client.send_get("/health")?)?;
-        if health.version != API_VERSION {
-            return Err(OlderBackend.into());
+        let (url, authorization) = client.target("/health");
+        let health: Health = read_json(
+            client
+                .agent
+                .get(url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(1)))
+                .build()
+                .header(header::AUTHORIZATION, authorization)
+                .call()
+                .context("无法检查本地后端状态")?,
+        )?;
+        if endpoint_version != API_VERSION || health.version != API_VERSION {
+            return Err(IncompatibleBackend.into());
         }
         Ok(client)
     }
@@ -818,6 +820,41 @@ mod tests {
         assert_eq!(page.next_cursor, None);
         assert_eq!(client.endpoint.read().unwrap().address, new_address);
         new_server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_responding_wordtts_backend_reports_a_version_conflict() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let version = API_VERSION - 1;
+        let token = "a".repeat(64);
+        let health = serde_json::to_string(&Health { version })?;
+        let (address, server) = serve(&[("/api/v1/health", &health)])?;
+        let endpoint_file = root.join(ENDPOINT_FILE);
+        fs::write(
+            &endpoint_file,
+            serde_json::to_vec(&Endpoint {
+                version,
+                address,
+                token: token.clone(),
+            })?,
+        )?;
+        assert!(
+            matches!(Client::connect_at(root), Err(error) if error.is::<IncompatibleBackend>())
+        );
+        server.join().unwrap();
+
+        let (address, server) = serve(&[("/api/v1/health", "{}")])?;
+        let stale_endpoint = serde_json::to_vec(&Endpoint {
+            version,
+            address,
+            token,
+        })?;
+        fs::write(&endpoint_file, &stale_endpoint)?;
+        assert!(matches!(Client::discover(root), Err(error) if !error.is::<IncompatibleBackend>()));
+        server.join().unwrap();
+        assert_eq!(fs::read(endpoint_file)?, stale_endpoint);
         Ok(())
     }
 

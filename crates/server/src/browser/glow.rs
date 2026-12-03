@@ -1,7 +1,9 @@
-use std::io::{BufRead, BufReader, Write};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::io::BufRead;
+use std::io::Write;
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -9,9 +11,53 @@ use anyhow::{Context, Result};
 use super::lifecycle::BrowserProcess;
 
 #[cfg(target_os = "macos")]
+mod curtain;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "windows", test))]
+mod raster;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+mod track;
+#[cfg(any(target_os = "windows", test))]
 mod windows;
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandLine {
+    Show { animated: bool },
+    Hide,
+    Quit,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl CommandLine {
+    fn parse(line: &str) -> Option<Self> {
+        match line.trim() {
+            "show" => Some(Self::Show { animated: true }),
+            "show-static" => Some(Self::Show { animated: false }),
+            "hide" => Some(Self::Hide),
+            "quit" => Some(Self::Quit),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_commands() -> Receiver<CommandLine> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let Some(command) = CommandLine::parse(&line) else {
+                continue;
+            };
+            if sender.send(command).is_err() || command == CommandLine::Quit {
+                return;
+            }
+        }
+    });
+    receiver
+}
 
 pub(crate) fn run(browser_pid: u32) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -47,7 +93,14 @@ impl WindowGlow {
         }
     }
 
-    pub(super) fn set_visible(&mut self, visible: bool) {
+    pub(super) fn set_visible(&mut self, visible: bool, animated: bool) {
+        if self
+            .helper
+            .as_ref()
+            .is_some_and(|helper| !helper.process.running())
+        {
+            self.helper = None;
+        }
         if visible
             && self.helper.is_none()
             && let Some(pid) = self.browser_pid
@@ -56,29 +109,21 @@ impl WindowGlow {
         }
         if let Some(helper) = self.helper.as_mut()
             && helper
-                .send(if visible { b"show\n" } else { b"hide\n" })
+                .send(match (visible, animated) {
+                    (true, true) => b"show\n",
+                    (true, false) => b"show-static\n",
+                    (false, _) => b"hide\n",
+                })
                 .is_err()
         {
             self.helper = None;
         }
-    }
-
-    pub(super) fn is_visible(&self) -> bool {
-        self.helper
-            .as_ref()
-            .is_some_and(|helper| helper.visible.load(Ordering::Acquire))
-    }
-
-    /// show 命令刚发出、可见性尚未回传时，helper 已经在接管整窗提示。
-    pub(super) fn available(&self) -> bool {
-        self.helper.is_some()
     }
 }
 
 struct Helper {
     process: BrowserProcess,
     input: ChildStdin,
-    visible: Arc<AtomicBool>,
 }
 
 impl Helper {
@@ -94,31 +139,11 @@ impl Helper {
             .arg("--overlay-glow")
             .arg(browser_pid.to_string())
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::null());
         let process = BrowserProcess::spawn(command)?;
         let input = process.take_stdin().context("窗口反馈通道未建立")?;
-        let output = process.take_stdout().context("窗口反馈未返回状态通道")?;
-        let visible = Arc::new(AtomicBool::new(false));
-        let current = visible.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output)
-                .lines()
-                .map_while(std::result::Result::ok)
-            {
-                match line.trim() {
-                    "visible" => current.store(true, Ordering::Release),
-                    "hidden" => current.store(false, Ordering::Release),
-                    _ => {}
-                }
-            }
-            current.store(false, Ordering::Release);
-        });
-        Ok(Self {
-            process,
-            input,
-            visible,
-        })
+        Ok(Self { process, input })
     }
 
     fn send(&mut self, command: &[u8]) -> std::io::Result<()> {

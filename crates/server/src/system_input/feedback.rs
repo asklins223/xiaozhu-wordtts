@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::Value;
 use tungstenite::http::Uri;
 use wordtts_protocol::EntryLookup;
@@ -47,36 +47,6 @@ pub(super) fn paper_content_id(
             Ok(Some(id))
         },
     )
-}
-
-/// content/get 没捕获到时，从「按名称查询」的列表行里兜底取编号（旧版
-/// observer.py 的列表回退）。
-pub(super) fn paper_id_from_list(
-    page: &mut Page,
-    admin_url: &str,
-    name: &str,
-    timeout: Duration,
-) -> Result<String> {
-    wait_for_response(
-        page,
-        admin_url,
-        &["GET"],
-        |path| path == PAPER_LIST,
-        timeout,
-        |uri, body| {
-            if !name_query_matches(uri, name)? {
-                return Ok(None);
-            }
-            match lookup_result(body, name, PAPER_TITLES, PAPER_IDS) {
-                Some(EntryLookup::Found {
-                    record_id: Some(record),
-                    ..
-                }) => Ok(Some(record)),
-                _ => Ok(None),
-            }
-        },
-    )
-    .context("平台列表里没有查到新建试卷的编号")
 }
 
 pub(super) fn paper_list_match(
@@ -140,20 +110,11 @@ pub(super) fn wait_for_response<T>(
     }
 }
 
-// 对齐旧版 platform_entry/adapter/page_content.py:398-417：页面出现“保存成功”
-// 或观察到 2xx 的 create/update 请求即视为成功，不校验响应体业务码。
 pub(super) fn wait_saved(page: &mut Page<'_>, admin_url: &str, timeout: Duration) -> Result<()> {
     let admin_origin: Uri = admin_url.split('#').next().unwrap_or_default().parse()?;
     let api_origin: Uri = API_ORIGIN.parse()?;
     let started = Instant::now();
     loop {
-        if page
-            .eval("document.body?.innerText.includes('保存成功')")?
-            .as_bool()
-            == Some(true)
-        {
-            return Ok(());
-        }
         let saved = page.observed_json(&["POST", "PUT"], |url| {
             url.parse::<Uri>().is_ok_and(|url| {
                 matches!(
@@ -163,7 +124,19 @@ pub(super) fn wait_saved(page: &mut Page<'_>, admin_url: &str, timeout: Duration
                 ) && (same_origin(&url, &admin_origin) || same_origin(&url, &api_origin))
             })
         })?;
-        if !saved.is_empty() {
+        let mut confirmed = false;
+        for (_, body) in saved {
+            if let Some(code) = body.get("code").filter(|code| !code.is_null()) {
+                ensure!(success_code(code), "平台未接受试题保存（业务码 {code}）");
+                confirmed = true;
+            }
+        }
+        if confirmed
+            || page
+                .eval("document.body?.innerText.includes('保存成功')")?
+                .as_bool()
+                == Some(true)
+        {
             return Ok(());
         }
         ensure!(started.elapsed() < timeout, "平台未确认保存试题内容");
@@ -180,10 +153,13 @@ fn same_origin(left: &Uri, right: &Uri) -> bool {
 }
 
 pub(super) fn successful_data(body: &Value) -> Option<&Value> {
-    let code = &body["code"];
-    let success =
-        matches!(code.as_u64(), Some(0 | 200)) || matches!(code.as_str(), Some("0" | "200"));
-    success.then(|| body.get("data")).flatten()
+    success_code(&body["code"])
+        .then(|| body.get("data"))
+        .flatten()
+}
+
+fn success_code(code: &Value) -> bool {
+    matches!(code.as_u64(), Some(0 | 200)) || matches!(code.as_str(), Some("0" | "200"))
 }
 
 pub(super) fn record_id(value: &Value) -> Option<String> {
@@ -195,16 +171,17 @@ pub(super) fn record_id(value: &Value) -> Option<String> {
 }
 
 fn read_paper_content_id(url: &Uri, body: &Value) -> Result<Option<String>> {
-    let Some(data) = successful_data(body).filter(|data| !data.is_null()) else {
+    if !success_code(&body["code"]) {
         return Ok(None);
-    };
-    let mut ids = url
-        .query()
+    }
+    // The first content read can legitimately return null for a new draft.
+    let data = &body["data"];
+    let axum::extract::Query(query) =
+        axum::extract::Query::<Vec<(String, String)>>::try_from_uri(url)?;
+    let mut ids = query
         .into_iter()
-        .flat_map(|query| query.split('&'))
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(key, _)| matches!(*key, "paperId" | "paper_id"))
-        .map(|(_, id)| id.to_owned())
+        .filter(|(key, _)| matches!(key.as_str(), "paperId" | "paper_id"))
+        .filter_map(|(_, id)| record_id(&Value::String(id)))
         .chain(
             ["paperId", "paper_id", "paperID"]
                 .iter()
@@ -294,9 +271,17 @@ mod tests {
             read_paper_content_id(&url, &json!({"code": 200, "data": {"paperId": 42}}))?,
             Some("42".to_owned())
         );
+        assert_eq!(
+            read_paper_content_id(&url, &json!({"code": 0, "data": null}))?.as_deref(),
+            Some("42")
+        );
         assert!(
             read_paper_content_id(&url, &json!({"code": 200, "data": {"paperId": 43}})).is_err()
         );
+        let conflicting =
+            "https://api.lexuejun.cn/admin-api/system/paper/content/get?paperId=42&paperId=43"
+                .parse()?;
+        assert!(read_paper_content_id(&conflicting, &json!({"code": 0, "data": null})).is_err());
         assert_eq!(
             read_paper_content_id(&url, &json!({"code": 500, "data": {"paperId": 42}}))?,
             None

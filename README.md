@@ -38,9 +38,9 @@ bash scripts/bundle-macos.sh
 open "target/release/Xiaozhu WordTTS.app"
 ```
 
-脚本生成本机签名的应用，并在 `target/release/Releases` 下产出 pkg 安装器、便携包、更新包和频道索引。应用打包桌面端和后端，首次启动时桌面端会按需启动配套后端。
+脚本生成本机签名的应用，并在 `target/release/Releases` 下产出 `XiaozhuWordTTS-osx-Setup.dmg`、便携包、更新包和频道索引。打开 DMG 后，将「小猪 WordTTS」拖到「Applications」即可安装。应用打包桌面端和后端，首次启动时桌面端会按需启动配套后端。
 
-Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与 `pwsh -NoProfile -File scripts/bundle-windows.ps1` 生成 AppImage 和 `XiaozhuWordTTS-win-Setup.exe`。Windows 安装向导内置安装组件。用户选好目录和所需快捷方式，点击「安装」后开始复制文件。从 Windows 设置的「已安装的应用」进入 WordTTS 卸载向导，确认后移除程序和快捷方式。默认用户数据目录独立于安装位置。Windows 桌面构建使用本机 Windows SDK 编译 GPUI 的 DirectX 着色器。Windows 和 Linux 的桌面程序仍需实机验收。
+Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与 `pwsh -NoProfile -File scripts/bundle-windows.ps1` 生成 AppImage 和 `XiaozhuWordTTS-win-Setup.exe`。Linux 打包需要 `squashfs-tools`。Windows 安装向导内置安装组件。用户选好目录和所需快捷方式，点击「安装」后开始复制文件。从 Windows 设置的「已安装的应用」进入 WordTTS 卸载向导，确认后移除程序和快捷方式。默认用户数据目录独立于安装位置。Windows 桌面构建使用本机 Windows SDK 编译 GPUI 的 DirectX 着色器。Windows 和 Linux 的桌面程序仍需实机验收。
 
 ### 启动和版本检查
 
@@ -48,7 +48,7 @@ Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与
 
 通过 Velopack 安装的 Windows 客户端可以下载增量包，完成后选择「稍后」或「重启并安装」。找不到对应的 Windows 增量包、使用便携版、运行 macOS 或 Linux 时，请使用发行方提供的安装包。
 
-推送与 Cargo 工作区版本一致的 `v<版本>` tag 后，GitHub Actions 运行工作区测试并构建三个平台。Windows 构建以服务器当前激活版本为基线，从私有 CI 产物取得该版本的全量 nupkg 来生成差分。构建和服务器登记通过后，私有 GitHub Releases 提供 Windows EXE、macOS PKG 和 Linux AppImage，供手动发放。可以手动运行 `Publish private installers` 并填写先前成功的 tag 构建 run ID 来补挂安装包。通过检查后，正式流程只上传 Windows 差分和元数据到更新服务器，登记为草稿。管理员在版本页点「设为当前」后，客户端才检查到该版本。
+推送与 Cargo 工作区版本一致的 `v<版本>` tag 后，GitHub Actions 运行工作区测试并构建三个平台。Windows 构建以服务器当前激活版本为基线，从私有 CI 产物取得该版本的全量 nupkg 来生成差分。构建和服务器登记通过后，私有 GitHub Releases 提供 Windows EXE、macOS DMG 和 Linux AppImage，供手动发放。可以手动运行 `Publish private installers` 并填写先前成功的 tag 构建 run ID 来补挂安装包。通过检查后，正式流程只上传 Windows 差分和元数据到更新服务器，登记为草稿。管理员在版本页点「设为当前」后，客户端才检查到该版本。
 
 首次发布或依赖有较大变动时，可先在默认分支手动运行一次该工作流以预热缓存，再推送版本 tag。GitHub Actions 的缓存按分支和 tag 隔离，后续 tag 可以复用默认分支缓存，不能直接复用其他 tag 的缓存。
 

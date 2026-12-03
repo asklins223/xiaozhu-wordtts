@@ -317,13 +317,12 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
         let mut failures = Vec::new();
         let mut encoded = already;
         for (work, result) in works.iter().zip(results) {
-            let Some(merged) = result.audio else {
-                failures.push(format!(
-                    "合并作品 {} 生成失败：{}",
-                    work.id,
-                    result.error.unwrap_or_else(|| "未知错误".into())
-                ));
-                continue;
+            let merged = match result {
+                Ok(merged) => merged,
+                Err(error) => {
+                    failures.push(format!("合并作品 {} 生成失败：{error:#}", work.id));
+                    continue;
+                }
             };
             if !gate()? {
                 return Ok(());
@@ -436,11 +435,13 @@ pub(crate) fn cut_work(
             }
             store.modify(job.id, None, |latest| {
                 check_generation(latest, job.generation)?;
-                if !latest
+                if let Some(clip) = latest
                     .audio
-                    .iter()
-                    .any(|clip| clip.segment_id == item.segment_id)
+                    .iter_mut()
+                    .find(|clip| clip.segment_id == item.segment_id)
                 {
+                    *clip = audio;
+                } else {
                     latest.audio.push(audio);
                 }
                 Ok(())

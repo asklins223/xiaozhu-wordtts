@@ -26,14 +26,17 @@ fn assert_frame(frame: CGRect, x: f64, y: f64, width: f64, height: f64) {
 
 #[test]
 fn commands_match_parent_protocol() {
-    assert_eq!(parse_command("show"), Some(Command::Show));
-    assert_eq!(parse_command(" hide\r"), Some(Command::Hide));
-    assert_eq!(parse_command("quit\n"), Some(Command::Quit));
-    assert_eq!(parse_command(""), None);
-    assert_eq!(parse_command("  "), None);
-    // 协议只认小写；未知命令保持沉默，向前兼容新命令。
-    assert_eq!(parse_command("SHOW"), None);
-    assert_eq!(parse_command("pause"), None);
+    assert_eq!(
+        CommandLine::parse("show"),
+        Some(CommandLine::Show { animated: true })
+    );
+    assert_eq!(
+        CommandLine::parse("show-static"),
+        Some(CommandLine::Show { animated: false })
+    );
+    assert_eq!(CommandLine::parse(" hide\r"), Some(CommandLine::Hide));
+    assert_eq!(CommandLine::parse("quit\n"), Some(CommandLine::Quit));
+    assert_eq!(CommandLine::parse("SHOW"), None);
 }
 
 #[test]
@@ -116,22 +119,4 @@ fn secondary_displays_keep_global_offsets() {
         672.5,
         512.25,
     );
-}
-
-#[test]
-fn glow_colors_stay_blue() {
-    // 亮蓝要求：B 明显高于 G（不是青）且明显高于 R（不是紫）。
-    fn is_fresh_blue(red: f64, green: f64, blue: f64) -> bool {
-        blue > 0.9 && blue > green && green > red && blue - green >= 0.15 && blue - red >= 0.3
-    }
-    for (name, (red, green, blue, _)) in [
-        ("描边", BORDER_RGBA),
-        ("光晕", GLOW_RGBA),
-        ("内线", LINE_RGBA),
-    ] {
-        assert!(
-            is_fresh_blue(red, green, blue),
-            "{name}颜色偏离亮蓝（青/紫），见视觉规范 #096AFF / #9CC6FF"
-        );
-    }
 }

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::windows::{ffi::OsStringExt, fs::MetadataExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +22,7 @@ use windows::Win32::{
 };
 use windows::core::{GUID, HSTRING, Interface, w};
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+use xz2::read::XzDecoder;
 
 use crate::InstallOptions;
 use crate::windows_installation::{UNINSTALL_KEY, register_uninstaller};
@@ -146,7 +147,10 @@ pub(super) fn install(options: &InstallOptions) -> Result<Vec<String>> {
     }
     let stage = tempfile::tempdir().context("无法创建安装临时目录")?;
     let setup = stage.path().join("Setup.exe");
-    fs::write(&setup, PAYLOAD).context("无法解包安装组件")?;
+    {
+        let mut file = fs::File::create_new(&setup).context("无法创建安装组件")?;
+        io::copy(&mut XzDecoder::new(PAYLOAD), &mut file).context("无法解包安装组件")?;
+    }
     let exit = Command::new(setup)
         .arg("--silent")
         .arg("--installto")

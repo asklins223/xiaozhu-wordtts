@@ -9,7 +9,7 @@ use wordtts_protocol::{
     SystemInputConfig,
 };
 
-use crate::browser::Browser;
+use crate::browser::{Browser, text_control};
 use crate::store::Store;
 
 mod audio;
@@ -53,7 +53,6 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 .into_owned();
             super::mark_in_flight(store, job.id, &unit.id)?;
             let existing = state.units[index].observed_record_id.clone();
-            let mut submitted = existing.is_some();
             let entered = (|| -> Result<String> {
                 let mut page = browser.page();
                 page.set_control(Some(&check));
@@ -69,27 +68,9 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                         url,
                         &unit_config.name,
                         &existing,
+                        Some(unit_config.category),
                         timeout,
                     )?;
-                    // 旧版打开既有试卷先比对分类，不兼容直接失败。
-                    let component = field_component("试卷分类");
-                    let current = page
-                        .eval(&format!("({component})?.innerText || ''"))?
-                        .as_str()
-                        .unwrap_or_default()
-                        .chars()
-                        .filter(|character| !character.is_whitespace())
-                        .collect::<String>();
-                    let wanted = unit_config
-                        .category
-                        .label()
-                        .chars()
-                        .filter(|character| !character.is_whitespace())
-                        .collect::<String>();
-                    ensure!(
-                        current.is_empty() || current.contains(&wanted),
-                        "既有试卷的分类与本次录入目标不兼容：当前为“{current}”，目标为“{wanted}”；平台编辑页不能把题型专项试卷转换为听说考试试卷"
-                    );
                     let group = super::plan::group_for_unit(job, &unit)?;
                     match verify_saved_groups(&mut page, job, &group) {
                         Ok(()) => return Ok(existing),
@@ -116,25 +97,18 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                     )?;
                     base::fill(&mut page, &unit_config)?;
                     base::select_template(&mut page, &unit_config)?;
-                    fill_labeled_input(&mut page, "试卷名称", &unit_config.name)?;
-                    page.clear_events();
-                    page.check_control()?;
-                    super::mark_submitted(store, job.id, &unit.id)?;
-                    submitted = true;
-                    page.set_control(None);
-                    page.click_text(NEXT_TO_CONTENT)?;
+                    base::ensure_title(&mut page, &unit_config.name)?;
+                    let next = text_control(NEXT_TO_CONTENT)?;
+                    wait_for_expression(&mut page, &next, timeout)
+                        .context("试卷基础信息或模板尚未通过平台校验")?;
+                    page.click_with_boundary(&next, |page| {
+                        super::mark_submitted(store, job.id, &unit.id)?;
+                        page.clear_events();
+                        page.set_control(None);
+                        Ok(())
+                    })?;
                     let external_id =
                         super::feedback::paper_content_id(&mut page, url, None, timeout)
-                            .or_else(|error| {
-                                // 旧版 observer 除了 content/get 还从列表行兜底取编号。
-                                eprintln!("未捕获 content/get 的试卷编号，回退列表查询：{error:#}");
-                                super::feedback::paper_id_from_list(
-                                    &mut page,
-                                    url,
-                                    &unit_config.name,
-                                    timeout,
-                                )
-                            })
                             .context("无法确认新建试卷的编号，请在平台核对草稿")?;
                     super::observe_record(store, job.id, &unit.id, &external_id)?;
                     page.set_control(Some(&check));
@@ -176,13 +150,7 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 }
                 Err(error) => {
                     eprintln!("试卷录入条目 {} 失败：{error:#}", unit.id);
-                    if submitted {
-                        super::mark_needs_reconcile(store, job.id, &unit.id, error.to_string())?;
-                    } else if check().is_err() {
-                        super::mark_stopped(store, job.id, &unit.id)?;
-                    } else {
-                        super::mark_failed(store, job.id, &unit.id, error.to_string())?;
-                    }
+                    super::record_unit_error(store, job.id, &unit.id, &error)?;
                     if super::browser_disconnected(&error) {
                         break;
                     }
@@ -730,7 +698,7 @@ fn labeled_input_in_scope(scope: &str, labels: &[&str]) -> String {
     )
 }
 
-fn field_component(label: &str) -> String {
+pub(super) fn field_component(label: &str) -> String {
     format!(
         "(() => {{ const label = {label:?}; return Array.from(document.querySelectorAll('.selectContent,.inputContent,.scoreInputContent,.resolveInputContent')).find(el => el.getBoundingClientRect().width > 0 && el.innerText.includes(label)) || null; }})()"
     )

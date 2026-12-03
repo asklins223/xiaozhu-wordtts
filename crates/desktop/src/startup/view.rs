@@ -323,11 +323,12 @@ impl From<&LaunchIssue> for IssueContent {
                 None,
             ),
             LaunchIssue::Key => ("启动失败", "请检查网络连接后重试。", None),
-            LaunchIssue::Backend(error) => {
-                // 技术细节只进日志，界面保持通用文案（错误链不外露）。
-                eprintln!("后端连接失败：{error}");
-                ("后端连接失败", "请确认应用安装完整，然后重新连接。", None)
-            }
+            LaunchIssue::IncompatibleBackend => (
+                "其他版本的后端仍在运行",
+                "请等任务结束后，退出其他版本的 WordTTS。若后台仍有 wordtts-server 进程，请结束该进程，再点「重新检查」。",
+                None,
+            ),
+            LaunchIssue::Backend => ("后端连接失败", "请确认应用安装完整，然后重新连接。", None),
             LaunchIssue::RequiredUpdate(update) => {
                 let body = if update.installable {
                     format!(

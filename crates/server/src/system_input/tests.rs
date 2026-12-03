@@ -332,6 +332,20 @@ fn reconciles_interrupted_submission_without_marking_it_retryable() -> Result<()
 }
 
 #[test]
+fn unfinished_form_can_retry_after_restart() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join(STATE_FILE);
+    let state = input_state(InputRunStatus::Running, InputUnitStatus::InFlight);
+    write_json(&path, &state)?;
+    recover_file(&path)?;
+    let restored: SystemInputState = read_json(&path)?;
+    assert_eq!(restored.units[0].status, InputUnitStatus::Pending);
+    assert_eq!(restored.status, InputRunStatus::Ready);
+    assert!(restored.can_run());
+    Ok(())
+}
+
+#[test]
 fn blocks_duplicate_runs_until_a_submitted_unit_is_reconciled() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
@@ -437,11 +451,15 @@ fn cancel_preserves_stopped_state_and_allows_resume() -> Result<()> {
     let ready = input_state(InputRunStatus::Ready, InputUnitStatus::Pending);
     save(&store, id, &ready)?;
     let running = begin_run(&store, &job, ready.version)?;
+    let unit_id = &ready.units[0].unit.id;
+    mark_in_flight(&store, id, unit_id)?;
     let stopped = cancel(&store, id, running.version)?;
     assert_eq!(stopped.status, InputRunStatus::Cancelling);
     assert!(!stopped.can_run());
+    assert!(mark_submitted(&store, id, unit_id).is_err());
     let finished = finish_run(&store, id, Ok(()))?;
     assert_eq!(finished.status, InputRunStatus::Cancelled);
+    assert_eq!(finished.units[0].status, InputUnitStatus::Pending);
     assert!(finished.can_run());
     assert_eq!(
         begin_run(&store, &job, finished.version)?.status,

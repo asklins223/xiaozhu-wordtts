@@ -2,11 +2,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use wordtts_protocol::{EntryKind, EntryLookup, EntryUnit, Job};
+use wordtts_protocol::{EntryKind, EntryLookup, EntryUnit, Job, PaperCategory};
 
 use super::feedback;
-use super::paper::{CONTENT_STEP, NEXT_TO_CONTENT, verify_saved_groups};
-use crate::browser::{Browser, Page};
+use super::paper::{CONTENT_STEP, NEXT_TO_CONTENT, field_component, verify_saved_groups};
+use crate::browser::{Browser, Page, text_control};
 use crate::store::Store;
 
 // 回读阶段内容早已提交，超时不能再说“未提交新的录入内容”。
@@ -82,14 +82,15 @@ pub(super) fn textbook(
         &["GET"],
         |path| path == feedback::TEXTBOOK_LIST,
         timeout,
-        |_, body| {
-            let found = feedback::list_contains(
-                body,
-                name,
-                saved_id,
-                feedback::TEXTBOOK_TITLES,
-                feedback::TEXTBOOK_IDS,
-            );
+        |uri, body| {
+            let found = feedback::name_query_matches(uri, name)?
+                && feedback::list_contains(
+                    body,
+                    name,
+                    saved_id,
+                    feedback::TEXTBOOK_TITLES,
+                    feedback::TEXTBOOK_IDS,
+                );
             Ok(found.then_some(()))
         },
     )
@@ -105,7 +106,7 @@ pub(super) fn paper(
     saved_id: &str,
     timeout: Duration,
 ) -> Result<()> {
-    open_paper(page, url, name, saved_id, timeout)?;
+    open_paper(page, url, name, saved_id, None, timeout)?;
     let group = super::plan::group_for_unit(job, unit)?;
     verify_saved_groups(page, job, &group).context("保存后的试卷内容回读不一致")
 }
@@ -115,6 +116,7 @@ pub(super) fn open_paper(
     url: &str,
     name: &str,
     saved_id: &str,
+    category: Option<PaperCategory>,
     timeout: Duration,
 ) -> Result<()> {
     page.navigate(url)?;
@@ -133,7 +135,7 @@ pub(super) fn open_paper(
     )?;
     page.clear_events();
     page.click_expression(&edit)?;
-    reach_paper_content(page, timeout)?;
+    reach_paper_content(page, category, timeout)?;
     feedback::paper_content_id(page, url, Some(saved_id), timeout)
         .context("无法确认打开的试卷是本次保存的记录")?;
     Ok(())
@@ -147,18 +149,37 @@ fn fill_placeholder(page: &mut Page<'_>, fragment: &str, value: &str) -> Result<
     page.fill_expression(&expression, value)
 }
 
-fn reach_paper_content(page: &mut Page<'_>, timeout: Duration) -> Result<()> {
-    let next = serde_json::to_string(NEXT_TO_CONTENT)?;
+fn reach_paper_content(
+    page: &mut Page<'_>,
+    category: Option<PaperCategory>,
+    timeout: Duration,
+) -> Result<()> {
+    let next = text_control(NEXT_TO_CONTENT)?;
     let content = serde_json::to_string(CONTENT_STEP)?;
     let has_content = format!("document.body.innerText.includes({content})");
     wait_for(
         page,
-        &format!("{has_content} || document.body.innerText.includes({next})"),
+        &format!("{has_content} || !!({next})"),
         timeout,
         "试卷编辑页未就绪",
     )?;
     if page.eval(&has_content)?.as_bool() != Some(true) {
-        page.click_text(NEXT_TO_CONTENT)?;
+        if let Some(category) = category {
+            let component = field_component("试卷分类");
+            let actual = page.eval(&format!("({component})?.innerText || ''"))?;
+            let actual = actual
+                .as_str()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<String>();
+            let expected = category.label().split_whitespace().collect::<String>();
+            ensure!(
+                actual.is_empty() || actual.contains(&expected),
+                "已有试卷分类与录入目标「{}」不一致",
+                category.label()
+            );
+        }
+        page.click_expression(&next)?;
         wait_for(page, &has_content, timeout, "无法打开试卷内容")?;
     }
     Ok(())

@@ -26,6 +26,24 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const WAIT_INTERVAL: Duration = Duration::from_millis(80);
 const MAX_NETWORK_EVENTS: usize = 8_192;
 
+pub(crate) fn text_control(text: &str) -> Result<String> {
+    let text = serde_json::to_string(text)?;
+    Ok(format!(
+        r#"(() => {{
+            const normalize = value => (value || '').replace(/\s+/g, '').replace(/：/g, ':');
+            const expected = normalize({text});
+            const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+            const enabled = el => getComputedStyle(el).pointerEvents !== 'none'
+                && !el.closest(':disabled,[aria-disabled="true"],[data-disabled="true"],.is-disabled,.disabled');
+            const match = el => visible(el) && enabled(el) && normalize(el.innerText) === expected;
+            const controls = 'button,a,[role="button"],[role="tab"],.el-button';
+            return Array.from(document.querySelectorAll(controls)).find(match)
+                || Array.from(document.querySelectorAll('span,div')).find(el => !el.children.length && !el.closest(controls) && match(el))
+                || null;
+        }})()"#
+    ))
+}
+
 pub struct Browser {
     cdp: Cdp,
     session: String,
@@ -163,8 +181,26 @@ impl Browser {
             ensure!(started.elapsed() < Duration::from_secs(20), "页面加载超时");
             thread::sleep(WAIT_INTERVAL);
         }
-        let feedback =
-            (!headless).then(|| ControlFeedback::new(process.as_ref().map(BrowserProcess::pid)));
+        let feedback = (!headless).then(|| {
+            let pid = process.as_ref().map(BrowserProcess::pid).or_else(|| {
+                let info = cdp
+                    .call_with_budget(
+                        None,
+                        "SystemInfo.getProcessInfo",
+                        json!({}),
+                        Duration::from_millis(250),
+                    )
+                    .ok()?;
+                let browser = info["processInfo"]
+                    .as_array()?
+                    .iter()
+                    .find(|process| process["type"] == "browser")?;
+                u32::try_from(browser["id"].as_u64()?)
+                    .ok()
+                    .filter(|&pid| pid != 0)
+            });
+            ControlFeedback::new(pid, profile)
+        });
         Ok(Self {
             cdp,
             session,
@@ -461,48 +497,31 @@ impl<'a> Page<'a> {
     }
 
     pub fn click_text(&mut self, text: &str) -> Result<()> {
-        let wanted = serde_json::to_string(text)?;
-        let expression = format!(
-            r#"(() => {{ const wanted = {wanted}; const nodes = document.querySelectorAll('button,a,.el-button,span'); return Array.from(nodes).find(el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && el.textContent.trim() === wanted; }}) || null; }})()"#
-        );
-        // 旧版对导航控件最多等 30 秒；懒加载页面点太快会直接失败。
-        let started = Instant::now();
-        loop {
-            if self.eval(&format!("!!({expression})"))?.as_bool() == Some(true) {
-                break;
-            }
-            ensure!(
-                started.elapsed() < Duration::from_secs(15),
-                "页面上找不到「{text}」控件"
-            );
-            thread::sleep(Duration::from_millis(120));
-        }
-        let node = self.node_from_expression(&expression)?;
-        self.click_node(node)
+        self.click_expression_within(&text_control(text)?, Duration::from_secs(15), |_| Ok(()))
+            .with_context(|| format!("无法点击页面上的「{text}」"))
     }
 
     pub fn fill_expression(&mut self, expression: &str, text: &str) -> Result<()> {
-        let (node, marker) = self.node_and_marker_from_expression(expression)?;
-        let target = format!("document.querySelector('[data-wordtts-node={marker}]')");
-        self.call("DOM.focus", json!({"nodeId": node}))?;
-        self.click_node(node)?;
-        self.select_all()?;
-        self.call("Input.insertText", json!({"text": text}))?;
-        if self.repair_fill(&target, text)? {
-            return Ok(());
-        }
-        // 富文本兜底走键盘路径（旧版注释明确不能只写 DOM）：先把选区
-        // 精确铺满控件内容再输入，避免插入到旧文本后面。
-        let (node, marker) = self.node_and_marker_from_expression(expression)?;
-        let target = format!("document.querySelector('[data-wordtts-node={marker}]')");
-        self.call("DOM.focus", json!({"nodeId": node}))?;
-        self.select_all_in(&target)?;
-        self.call("Input.insertText", json!({"text": text}))?;
-        if self.repair_fill(&target, text)? {
-            return Ok(());
+        let focused = format!(
+            "(() => {{ const el = ({expression}); return !!el && el.contains(document.activeElement); }})()"
+        );
+        for attempt in 0..2 {
+            self.click_expression(expression)?;
+            if self.eval(&focused)?.as_bool() != Some(true) {
+                continue;
+            }
+            if attempt == 0 {
+                self.select_all()?;
+            } else {
+                self.select_all_in(expression)?;
+            }
+            self.insert_text(text)?;
+            if self.repair_fill(expression, text)? {
+                return Ok(());
+            }
         }
         let actual = self.eval(&format!(
-            "(() => {{ const el = ({target}); if (!el) return null; return 'value' in el ? el.value : el.innerText; }})()"
+            "(() => {{ const el = ({expression}); if (!el) return null; return 'value' in el ? el.value : el.innerText; }})()"
         ))?;
         bail!("表单填写后回读不一致：期望 {text:?}，实际 {actual}");
     }
@@ -536,8 +555,62 @@ impl<'a> Page<'a> {
     }
 
     pub fn click_expression(&mut self, expression: &str) -> Result<()> {
-        let node = self.node_from_expression(expression)?;
-        self.click_node(node)
+        self.click_with_boundary(expression, |_| Ok(()))
+    }
+
+    pub(crate) fn click_with_boundary(
+        &mut self,
+        expression: &str,
+        before_press: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.click_expression_within(expression, Duration::from_secs(3), before_press)
+    }
+
+    fn click_expression_within(
+        &mut self,
+        expression: &str,
+        timeout: Duration,
+        before_press: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        const ENABLED: &str = r#"const enabled = el => el?.isConnected && getComputedStyle(el).visibility === 'visible'
+            && !el.closest(':disabled,[aria-disabled="true"],[data-disabled="true"],.is-disabled,.disabled');"#;
+        let point = format!(
+            r#"(() => {{
+                {ENABLED}
+                const el = ({expression});
+                if (!enabled(el)) return null;
+                const choosePoint = () => {{
+                    const rect = el.getBoundingClientRect();
+                    const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+                    const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+                    if (!(right > left && bottom > top)) return null;
+                    const x = (left + right) / 2, y = (top + bottom) / 2;
+                    return el.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+                }};
+                const initial = choosePoint();
+                if (initial) return initial;
+                el.scrollIntoView({{block:'center',inline:'nearest',behavior:'instant'}});
+                return choosePoint();
+            }})()"#
+        );
+        let started = Instant::now();
+        loop {
+            let coords = self.eval(&point)?;
+            if let (Some(x), Some(y)) = (coords[0].as_f64(), coords[1].as_f64()) {
+                self.dispatch_pointer_move(x, y, 0)?;
+                // Scrolling and mouseover can replace a control or open an overlay.
+                // Resolve the target again before dispatching a press.
+                let still_hits = format!(
+                    "(() => {{ {ENABLED} const el = ({expression}); return !!enabled(el) && el.contains(document.elementFromPoint({x}, {y})); }})()"
+                );
+                if self.eval(&still_hits)?.as_bool() == Some(true) {
+                    before_press(self)?;
+                    return self.press_pointer(x, y);
+                }
+            }
+            ensure!(started.elapsed() < timeout, "页面控件尚未就绪或被遮挡");
+            thread::sleep(WAIT_INTERVAL);
+        }
     }
 
     pub fn set_files_expression(&mut self, expression: &str, files: &[PathBuf]) -> Result<()> {
@@ -556,18 +629,8 @@ impl<'a> Page<'a> {
     pub fn fill(&mut self, selector: &str, text: &str) -> Result<()> {
         let selector_json = serde_json::to_string(selector)?;
         let target = format!("document.querySelector({selector_json})");
-        for _ in 0..2 {
-            let node = self.wait_for_selector(selector)?;
-            self.call("DOM.focus", json!({"nodeId": node}))?;
-            self.click_node(node)?;
-            self.select_all()?;
-            self.call("Input.insertText", json!({"text": text}))?;
-            if self.repair_fill(&target, text)? {
-                return Ok(());
-            }
-        }
-        ensure!(self.repair_fill(&target, text)?, "表单填写后回读不一致");
-        Ok(())
+        self.wait_for_selector(selector)?;
+        self.fill_expression(&target, text)
     }
 
     pub fn select_all(&mut self) -> Result<()> {
@@ -604,11 +667,9 @@ impl<'a> Page<'a> {
 
     pub(crate) fn release_modified_pointer(&mut self, x: f64, y: f64) -> Result<()> {
         let modifiers = if cfg!(target_os = "macos") { 4 } else { 2 };
-        self.call(
-            "Input.dispatchMouseEvent",
-            json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers}),
-        )?;
+        self.dispatch_pointer_move(x, y, modifiers)?;
         self.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1, "modifiers": modifiers}))?;
+        self.paint_pointer(x, y, false);
         Ok(())
     }
 
@@ -790,25 +851,26 @@ impl<'a> Page<'a> {
     pub fn hover_expression(&mut self, expression: &str) -> Result<()> {
         let node = self.node_from_expression(expression)?;
         let (x, y) = self.node_center(node)?;
-        self.call(
-            "Input.dispatchMouseEvent",
-            json!({"type": "mouseMoved", "x": x, "y": y}),
-        )?;
-        if let Some(feedback) = self.feedback.as_deref_mut() {
-            feedback.point_at(self.cdp, self.session, x, y);
-        }
+        self.dispatch_pointer_move(x, y, 0)?;
+        self.paint_pointer(x, y, false);
         Ok(())
     }
 
-    fn click_node(&mut self, node: u64) -> Result<()> {
-        let (x, y) = self.node_center(node)?;
+    fn dispatch_pointer_move(&mut self, x: f64, y: f64, modifiers: u32) -> Result<()> {
         self.call(
             "Input.dispatchMouseEvent",
-            json!({"type": "mouseMoved", "x": x, "y": y}),
+            json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers}),
         )?;
+        Ok(())
+    }
+
+    fn paint_pointer(&mut self, x: f64, y: f64, clicked: bool) {
         if let Some(feedback) = self.feedback.as_deref_mut() {
-            feedback.point_at(self.cdp, self.session, x, y);
+            feedback.point_at(self.cdp, self.session, x, y, clicked);
         }
+    }
+
+    fn press_pointer(&mut self, x: f64, y: f64) -> Result<()> {
         self.call(
             "Input.dispatchMouseEvent",
             json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
@@ -819,6 +881,7 @@ impl<'a> Page<'a> {
             "Input.dispatchMouseEvent",
             json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
         )?;
+        self.paint_pointer(x, y, true);
         Ok(())
     }
 }
@@ -961,6 +1024,36 @@ fn standard_browsers() -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn waits_for_the_uncovered_control_before_dispatching_a_press() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut browser = Browser::open_headless(directory.path(), "about:blank")?;
+        let mut page = browser.page();
+        page.eval(r#"
+            document.body.innerHTML = '<button id="next">下一步</button><div id="overlay" style="position:fixed;inset:0"></div>';
+            window.clicks = [];
+            document.querySelector('#overlay').onclick = () => clicks.push('overlay');
+            setTimeout(() => {
+                const original = document.querySelector('#next');
+                const replacement = original.cloneNode(true);
+                replacement.onclick = () => clicks.push('next');
+                original.replaceWith(replacement);
+                document.querySelector('#overlay').remove();
+            }, 400);
+        "#)?;
+        let mut boundaries = 0;
+        page.click_with_boundary(&text_control("下一步")?, |page| {
+            assert_eq!(page.eval("!document.querySelector('#overlay')")?, true);
+            assert_eq!(page.eval("clicks")?, json!([]));
+            boundaries += 1;
+            Ok(())
+        })?;
+        assert_eq!(boundaries, 1);
+        assert_eq!(page.eval("clicks")?, json!(["next"]));
+        browser.close()
+    }
 
     #[test]
     fn browser_endpoint_wait_handles_slow_start_and_early_exit() -> Result<()> {
@@ -1175,7 +1268,7 @@ document.querySelector('#save').addEventListener('click', event => {
             }
             assert_eq!(page.eval(FEEDBACK)?, json!(["absent", "absent"]));
             page.set_control_feedback(true);
-            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "block"]));
+            assert_eq!(page.eval(FEEDBACK)?, json!(["absent", "absent"]));
             page.fill("#title", "WordTTS CDP")?;
             page.set_files_expression(
                 "document.getElementById('audio')",
@@ -1193,22 +1286,22 @@ document.querySelector('#save').addEventListener('click', event => {
                     page.eval("document.body.innerText")?
                 );
             }
-            assert_eq!(page.eval(FEEDBACK)?, json!(["block", "block"]));
+            assert_eq!(page.eval(FEEDBACK)?, json!(["block", "absent"]));
             assert_eq!(
                 page.eval(
                     r#"(() => {
     const pointer = document.querySelector('[data-wordtts-pointer]');
     const rect = pointer.getBoundingClientRect();
-    const hotspot = [rect.x + 6, rect.y + 6];
+    const hotspot = [rect.x + 10, rect.y + 10];
     return hotspot.every((value, index) => Math.abs(value - lastClick[index]) < 1);
 })()"#
                 )?,
                 true
             );
             page.set_control_feedback(false);
-            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "none"]));
+            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "absent"]));
             page.fill("#title", "WordTTS login handoff")?;
-            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "none"]));
+            assert_eq!(page.eval(FEEDBACK)?, json!(["none", "absent"]));
         }
         browser.close()?;
         stop.send(()).context("无法停止测试页面服务")?;

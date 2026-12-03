@@ -34,6 +34,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use objc2::{msg_send, runtime::Bool};
+use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
@@ -174,6 +176,7 @@ impl Chromium {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            .arg("--test-type")
             .arg("--disable-background-networking")
             .arg("--disable-backgrounding-occluded-windows")
             .arg("--use-mock-keychain")
@@ -412,6 +415,89 @@ fn assert_no_side_effects(front: &str, mouse: CGPoint, stage: &str) -> Result<()
     Ok(())
 }
 
+fn capture_curtain(browser: &Target, panel: &Target, directory: &Path) -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let capture = |window: &Target, filename: &str| -> Result<image::RgbaImage> {
+        let path = temporary.path().join(filename);
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-o", "-l", &window.number.to_string()])
+            .arg(&path)
+            .status()?;
+        ensure!(
+            status.success(),
+            "无法截取 Chromium 测试窗口 {}",
+            window.number
+        );
+        Ok(image::open(path)?.into_rgba8())
+    };
+
+    let browser_image = capture(browser, "browser.png")?;
+    let curtain = capture(panel, "curtain.png")?;
+    ensure!(
+        curtain.width() > browser_image.width() && curtain.height() > browser_image.height(),
+        "光幕应包住整个浏览器窗口"
+    );
+    let inset_x = (curtain.width() - browser_image.width()) / 2;
+    let inset_y = (curtain.height() - browser_image.height()) / 2;
+    let across_toolbar = (inset_y as f64 * 64.0 / GLOW_MARGIN).round() as u32;
+    let across_side = (inset_x as f64 * 64.0 / GLOW_MARGIN).round() as u32;
+    let (center_x, center_y) = (curtain.width() / 2, curtain.height() / 2);
+    for (x, y) in [
+        (center_x, inset_y + across_toolbar),
+        (center_x, curtain.height() - inset_y - across_toolbar),
+        (inset_x + across_side, center_y),
+        (curtain.width() - inset_x - across_side, center_y),
+    ] {
+        ensure!(
+            curtain.get_pixel(x, y).0[3] >= 24,
+            "光幕没有覆盖到边缘内侧 ({x}, {y})"
+        );
+    }
+    ensure!(
+        curtain.get_pixel(center_x, center_y).0[3] <= 4,
+        "窗口中央应保持透明"
+    );
+
+    let reduced: Bool = unsafe {
+        msg_send![
+            &*NSWorkspace::sharedWorkspace(),
+            accessibilityDisplayShouldReduceMotion
+        ]
+    };
+    if !reduced.as_bool() {
+        thread::sleep(Duration::from_millis(400));
+        let later = capture(panel, "later.png")?;
+        let changed = curtain
+            .pixels()
+            .zip(later.pixels())
+            .filter(|(first, second)| {
+                first
+                    .0
+                    .iter()
+                    .zip(second.0)
+                    .any(|(before, after)| before.abs_diff(after) >= 6)
+            })
+            .count();
+        ensure!(
+            changed > 500,
+            "整窗光幕的高光应在连续画面中移动，变动像素数 {changed}"
+        );
+        eprintln!("整窗光幕高光在连续截图间移动，变动 {changed} 个像素");
+    }
+
+    let mut preview = image::RgbaImage::new(curtain.width(), curtain.height());
+    image::imageops::overlay(
+        &mut preview,
+        &browser_image,
+        i64::from(inset_x),
+        i64::from(inset_y),
+    );
+    image::imageops::overlay(&mut preview, &curtain, 0, 0);
+    fs::create_dir_all(directory)?;
+    preview.save(directory.join("browser-window-curtain.png"))?;
+    Ok(())
+}
+
 // ---- 测试本体 ----
 
 #[test]
@@ -423,8 +509,11 @@ fn native_window_glow_lifecycle() -> Result<()> {
     fs::write(
         &page,
         "<!doctype html><meta charset=\"utf-8\"><title>glow</title>\
-         <body style=\"margin:0;background:#edf1f8;font:16px -apple-system\">\
-         WordTTS 窗口光效验收</body>",
+         <body style=\"margin:0;background:#f2f5fb;color:#17243a;font:16px -apple-system\">\
+         <main style=\"margin:72px auto;max-width:540px;padding:36px;background:white;border-radius:20px;border:1px solid #dce4f0\">\
+         <h1 style=\"font-size:26px;margin:0 0 28px\">试卷录入</h1>\
+         <label>试卷名称<br><input style=\"display:block;width:100%;box-sizing:border-box;padding:12px;margin:8px 0 20px;border:1px solid #bccadc;border-radius:8px\" value=\"英语听说练习\"></label>\
+         <button style=\"border:0;border-radius:8px;padding:10px 18px;background:#096aff;color:white\">录入试题内容</button></main></body>",
     )?;
 
     let chromium = Chromium::launch(&profile, &page)?;
@@ -455,6 +544,9 @@ fn native_window_glow_lifecycle() -> Result<()> {
     wait_glow_above(&panel, &browser)?;
     thread::sleep(Duration::from_millis(300));
     assert_no_side_effects(&front_before, mouse_before, "show 后")?;
+    if let Some(directory) = std::env::var_os("WORDTTS_GLOW_CAPTURE_DIR") {
+        capture_curtain(&browser, &panel, Path::new(&directory))?;
+    }
 
     // hide：stdout hidden + 面板消失 + 浏览器仍在。
     overlay.send("hide")?;

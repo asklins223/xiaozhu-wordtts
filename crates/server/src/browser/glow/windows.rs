@@ -1,47 +1,20 @@
 //! Windows 浏览器窗口外圈光效辅助进程。
 //!
-//! 由正式后端以 `--overlay-glow <browser-pid>` 启动：stdin 接收 show/hide/quit，
+//! 由正式后端以 `--overlay-glow <browser-pid>` 启动，跟随 DWM 给出的完整窗口边界。
 //! EOF 退出，默认隐藏。只跟踪该 PID 的唯一真实可见顶层窗口；找不到、被最小化、
 //! 被 DWM cloak 或窗口矩形不可靠时保持隐藏，不猜测位置。
-//!
-//! 接入需要 windows-sys 0.61 的 features：Win32_Foundation、Win32_Graphics_Dwm、
-//! Win32_Graphics_Gdi、Win32_UI_HiDpi、Win32_UI_WindowsAndMessaging、
-//! Win32_System_LibraryLoader。窗口为分层、点击穿透、不激活、非置顶。
-//! 本文件不改 Cargo 或主程序；接入方需补上述 features，并在创建任何窗口前调用
-//! `run`（设置按显示器 DPI 感知），stdin 由调用方以管道提供。
 
 #[cfg(windows)]
 use std::time::Duration;
 
-/// 位置与绘制复查间隔。
 #[cfg(windows)]
-const TICK: Duration = Duration::from_millis(80);
+const WINDOW_TICK: Duration = Duration::from_millis(80);
+#[cfg(windows)]
+const ANIMATION_TICK: Duration = Duration::from_millis(33);
 
 const BASE_MARGIN: f32 = 14.0;
-const BASE_LINE: f32 = 1.5;
-const BASE_RADIUS: f32 = 9.0;
-const LINE_ALPHA: f32 = 150.0;
-const GLOW_ALPHA: f32 = 70.0;
-const GLOW_COLOR: [u8; 3] = [64, 156, 255];
 const MAX_SIDE: i32 = 16_384;
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Command {
-    Show,
-    Hide,
-    Quit,
-    Ignore,
-}
-
-fn parse_command(line: &str) -> Command {
-    match line.trim() {
-        "show" => Command::Show,
-        "hide" => Command::Hide,
-        "quit" => Command::Quit,
-        _ => Command::Ignore,
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowFacts {
@@ -122,65 +95,13 @@ fn overlay_size(width: i32, height: i32, margin: i32) -> Option<(u32, u32)> {
     Some((total_width as u32, total_height as u32))
 }
 
-/// 生成预乘 BGRA 的柔边光环：窗口外侧渐隐，内侧保留一条细亮线盖住边框和标题栏。
-fn build_glow(width: u32, height: u32, margin: u32, dpi: u32) -> Vec<u8> {
-    let margin_f = margin as f32;
-    let window_width = width as f32;
-    let window_height = height as f32;
-    let line = scaled(BASE_LINE, dpi.clamp(96, 384)).max(1.0);
-    let radius =
-        scaled(BASE_RADIUS, dpi.clamp(96, 384)).clamp(0.0, window_width.min(window_height) * 0.5);
-    let total_width = (width + margin * 2) as usize;
-    let total_height = (height + margin * 2) as usize;
-    let mut pixels = vec![0_u8; total_width * total_height * 4];
-    let center_x = margin_f + window_width / 2.0;
-    let center_y = margin_f + window_height / 2.0;
-    let half_width = (window_width / 2.0 - radius).max(0.0);
-    let half_height = (window_height / 2.0 - radius).max(0.0);
-    for y in 0..total_height {
-        let py = y as f32 + 0.5;
-        for x in 0..total_width {
-            let px = x as f32 + 0.5;
-            let qx = (px - center_x).abs() - half_width;
-            let qy = (py - center_y).abs() - half_height;
-            let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
-            let alpha = if outside <= 0.0 {
-                let inside = -outside;
-                if inside <= line {
-                    LINE_ALPHA * (1.0 - inside / line)
-                } else {
-                    0.0
-                }
-            } else if outside < margin_f {
-                let fade = 1.0 - outside / margin_f;
-                GLOW_ALPHA * fade * fade
-            } else {
-                0.0
-            };
-            if alpha <= 0.5 {
-                continue;
-            }
-            let alpha = alpha.min(255.0) as u8;
-            let offset = (y * total_width + x) * 4;
-            pixels[offset] = premultiply(GLOW_COLOR[2], alpha);
-            pixels[offset + 1] = premultiply(GLOW_COLOR[1], alpha);
-            pixels[offset + 2] = premultiply(GLOW_COLOR[0], alpha);
-            pixels[offset + 3] = alpha;
-        }
-    }
-    pixels
-}
-
-fn premultiply(channel: u8, alpha: u8) -> u8 {
-    (u16::from(channel) * u16::from(alpha) / 255) as u8
-}
-
 #[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::time::Instant;
 
     use anyhow::{Context, Result, bail, ensure};
     use windows_sys::Win32::Foundation::{
@@ -203,20 +124,23 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GW_HWNDPREV,
         GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-        HTTRANSPARENT, HWND_TOP, IsIconic, IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-        UnregisterClassW, UpdateLayeredWindow, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
+        HTTRANSPARENT, HWND_TOP, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE, MSG,
+        PM_REMOVE, PeekMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+        UnregisterClassW, UpdateLayeredWindowIndirect, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         WS_POPUP,
     };
 
     use super::{
-        Command, Placement, TICK, WindowFacts, build_glow, glow_margin, overlay_size, placement,
+        ANIMATION_TICK, Placement, WINDOW_TICK, WindowFacts, glow_margin, overlay_size, placement,
         select_target,
     };
+    use crate::browser::glow::CommandLine;
+    use crate::browser::glow::raster::{Frame, Region};
 
-    pub(super) fn run(pid: u32, receiver: Receiver<Command>) -> Result<()> {
+    pub(super) fn run(pid: u32, receiver: Receiver<CommandLine>) -> Result<()> {
         ensure!(pid != 0, "浏览器 PID 无效");
         let configured =
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -229,18 +153,42 @@ mod platform {
             );
         }
         let mut overlay = Overlay::create()?;
-        let mut shown = false;
+        let mut showing = false;
+        let mut animation = None;
         let mut reported = false;
         loop {
-            match receiver.recv_timeout(TICK) {
-                Ok(Command::Show) => shown = true,
-                Ok(Command::Hide) => shown = false,
-                Ok(Command::Quit) => break,
-                Ok(Command::Ignore) => {}
+            let tick = if animation.is_some() {
+                ANIMATION_TICK
+            } else {
+                WINDOW_TICK
+            };
+            match receiver.recv_timeout(tick) {
+                Ok(CommandLine::Show { animated }) => {
+                    showing = true;
+                    let mut enabled = 1_i32;
+                    unsafe {
+                        SystemParametersInfoW(
+                            SPI_GETCLIENTAREAANIMATION,
+                            0,
+                            (&mut enabled as *mut i32).cast(),
+                            0,
+                        )
+                    };
+                    animation = (animated && enabled != 0).then(Instant::now);
+                }
+                Ok(CommandLine::Hide) => {
+                    showing = false;
+                    animation = None;
+                }
+                Ok(CommandLine::Quit) => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            overlay.tick(pid, shown)?;
+            overlay.tick(
+                pid,
+                showing,
+                animation.map(|start| start.elapsed().as_secs_f64()),
+            )?;
             if overlay.shown != reported {
                 reported = overlay.shown;
                 super::super::report_visibility(reported)?;
@@ -357,7 +305,8 @@ mod platform {
         class: Vec<u16>,
         instance: HINSTANCE,
         surface: Option<Surface>,
-        pixels_key: Option<(u32, u32, u32)>,
+        frame: Option<((u32, u32, u32, bool), Frame)>,
+        light: Option<(f32, f32)>,
         position: Option<(i32, i32)>,
         shown: bool,
     }
@@ -411,13 +360,14 @@ mod platform {
                 class,
                 instance,
                 surface: None,
-                pixels_key: None,
+                frame: None,
+                light: None,
                 position: None,
                 shown: false,
             })
         }
 
-        fn tick(&mut self, pid: u32, want_show: bool) -> Result<()> {
+        fn tick(&mut self, pid: u32, want_show: bool, elapsed: Option<f64>) -> Result<()> {
             self.pump();
             if !want_show {
                 self.hide();
@@ -435,37 +385,53 @@ mod platform {
                 self.hide();
                 return Ok(());
             };
-            let pixels_key = (width as u32, height as u32, dpi);
-            if self.pixels_key != Some(pixels_key) {
-                let glow = build_glow(width as u32, height as u32, margin as u32, dpi);
-                let surface = match self.surface.as_mut() {
-                    Some(surface)
-                        if surface.width == total_width && surface.height == total_height =>
-                    {
-                        surface
-                    }
-                    _ => {
-                        self.surface = Some(Surface::new(total_width, total_height)?);
-                        self.surface.as_mut().unwrap()
-                    }
-                };
-                surface.fill(&glow)?;
-                self.pixels_key = Some(pixels_key);
-                self.position = None;
+            let maximized = unsafe { IsZoomed(target.hwnd) } != 0;
+            let key = (width as u32, height as u32, dpi, maximized);
+            let rebuild = self.frame.as_ref().is_none_or(|(cached, _)| *cached != key);
+            if rebuild {
+                self.frame = Some((
+                    key,
+                    Frame::new(width as u32, height as u32, margin as u32, dpi, maximized),
+                ));
+                if self.surface.as_ref().is_none_or(|surface| {
+                    surface.width != total_width || surface.height != total_height
+                }) {
+                    self.surface = Some(Surface::new(total_width, total_height)?);
+                }
             }
+            let (_, frame) = self.frame.as_ref().context("缺少窗口光幕几何信息")?;
+            let light = elapsed.map(|seconds| frame.light(seconds));
+            let dirty = if rebuild {
+                Some(frame.full_region())
+            } else {
+                frame.dirty(self.light, light)
+            };
+            let surface = self.surface.as_mut().context("光效表面未建立")?;
+            if let Some(region) = dirty {
+                let pixels = surface.pixels();
+                if rebuild {
+                    pixels.fill(0);
+                }
+                frame.draw(pixels, region, light);
+            }
+            self.light = light;
             let position = (target.bounds.left - margin, target.bounds.top - margin);
-            if self.position != Some(position) {
+            let moved = self.position != Some(position);
+            if moved || dirty.is_some() {
                 let surface = self.surface.as_ref().context("光效表面未建立")?;
-                self.update(position, total_width, total_height, surface)?;
+                self.update(
+                    position,
+                    surface,
+                    if rebuild || moved { None } else { dirty },
+                )?;
                 self.position = Some(position);
-            }
-            if !self.ensure_z(target.hwnd) {
-                self.hide();
-                return Ok(());
             }
             if !self.shown {
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 self.shown = true;
+            }
+            if !self.ensure_z(target.hwnd) {
+                self.hide();
             }
             Ok(())
         }
@@ -494,19 +460,16 @@ mod platform {
         fn update(
             &self,
             position: (i32, i32),
-            width: u32,
-            height: u32,
             surface: &Surface,
+            dirty: Option<Region>,
         ) -> Result<()> {
-            let screen = unsafe { GetDC(ptr::null_mut()) };
-            ensure!(!screen.is_null(), "无法获取屏幕画布");
             let dst = POINT {
                 x: position.0,
                 y: position.1,
             };
             let size = SIZE {
-                cx: width as i32,
-                cy: height as i32,
+                cx: surface.width as i32,
+                cy: surface.height as i32,
             };
             let source = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
@@ -515,14 +478,28 @@ mod platform {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let updated = unsafe {
-                UpdateLayeredWindow(
-                    self.hwnd, screen, &dst, &size, surface.dc, &source, 0, &blend, ULW_ALPHA,
-                )
+            let dirty = dirty.map(|region| RECT {
+                left: region.left as i32,
+                top: region.top as i32,
+                right: region.right as i32,
+                bottom: region.bottom as i32,
+            });
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                pptDst: &dst,
+                psize: &size,
+                hdcSrc: surface.dc,
+                pptSrc: &source,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: dirty.as_ref().map_or(ptr::null(), |rect| rect),
+                ..Default::default()
             };
-            unsafe { ReleaseDC(ptr::null_mut(), screen) };
             // 预乘 BGRA 由 ULW_ALPHA 直接合成；从不调用 SetForegroundWindow。
-            ensure!(updated != 0, "无法更新光效窗口");
+            ensure!(
+                unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) } != 0,
+                "无法更新光效窗口"
+            );
             Ok(())
         }
 
@@ -606,13 +583,9 @@ mod platform {
             })
         }
 
-        fn fill(&mut self, data: &[u8]) -> Result<()> {
-            ensure!(
-                data.len() == (self.width as usize) * (self.height as usize) * 4,
-                "光效像素尺寸不一致"
-            );
-            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.bits, data.len()) };
-            Ok(())
+        fn pixels(&mut self) -> &mut [u8] {
+            let bytes = self.width as usize * self.height as usize * 4;
+            unsafe { std::slice::from_raw_parts_mut(self.bits, bytes) }
         }
     }
 
@@ -644,24 +617,7 @@ mod platform {
 
 #[cfg(windows)]
 pub fn run(pid: u32) -> anyhow::Result<()> {
-    use std::io::BufRead;
-    use std::sync::mpsc;
-    use std::thread;
-
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
-            let command = parse_command(&line);
-            let quit = command == Command::Quit;
-            if sender.send(command).is_err() || quit {
-                return;
-            }
-        }
-        let _ = sender.send(Command::Quit);
-    });
-    platform::run(pid, receiver)
+    platform::run(pid, super::read_commands())
 }
 
 #[cfg(test)]
@@ -679,26 +635,6 @@ mod tests {
             width,
             height,
         }
-    }
-
-    fn pixel(glow: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
-        let offset = (y * width + x) * 4;
-        [
-            glow[offset],
-            glow[offset + 1],
-            glow[offset + 2],
-            glow[offset + 3],
-        ]
-    }
-
-    #[test]
-    fn parses_show_hide_quit_and_ignores_unknown() {
-        assert_eq!(parse_command("show"), Command::Show);
-        assert_eq!(parse_command(" hide\r"), Command::Hide);
-        assert_eq!(parse_command("quit\n"), Command::Quit);
-        assert_eq!(parse_command(""), Command::Ignore);
-        assert_eq!(parse_command("SHOW"), Command::Ignore, "协议只认小写");
-        assert_eq!(parse_command("show now"), Command::Ignore);
     }
 
     #[test]
@@ -763,44 +699,5 @@ mod tests {
         assert_eq!(glow_margin(192), 28);
         assert_eq!(glow_margin(48), 14);
         assert_eq!(glow_margin(960), 56);
-    }
-
-    #[test]
-    fn glow_is_transparent_inside_and_fades_outside() {
-        let (width, height, margin) = (100_u32, 60_u32, 14_u32);
-        let glow = build_glow(width, height, margin, 96);
-        let total_width = (width + margin * 2) as usize;
-        let total_height = (height + margin * 2) as usize;
-        assert_eq!(glow.len(), total_width * total_height * 4);
-
-        let center = pixel(
-            &glow,
-            total_width,
-            (margin + width / 2) as usize,
-            (margin + height / 2) as usize,
-        );
-        assert_eq!(center[3], 0, "窗口内部保持透明");
-        assert_eq!(pixel(&glow, total_width, 0, 0)[3], 0, "外缘完全渐隐");
-
-        let edge = pixel(
-            &glow,
-            total_width,
-            margin as usize,
-            (margin + height / 2) as usize,
-        );
-        assert!(edge[3] > 60, "边框细线可见: {}", edge[3]);
-        let near = pixel(
-            &glow,
-            total_width,
-            (margin - 1) as usize,
-            (margin + height / 2) as usize,
-        );
-        let far = pixel(&glow, total_width, 1, (margin + height / 2) as usize);
-        assert!(near[3] >= far[3], "外侧光晕向外渐隐");
-        assert!(
-            glow.chunks_exact(4)
-                .all(|pixel| pixel[0] <= pixel[3] && pixel[1] <= pixel[3] && pixel[2] <= pixel[3]),
-            "BGRA 通道保持预乘"
-        );
     }
 }

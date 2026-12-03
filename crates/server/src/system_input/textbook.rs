@@ -12,7 +12,7 @@ use wordtts_protocol::{
     TextbookUnitConfig, speaker_key,
 };
 
-use crate::browser::Browser;
+use crate::browser::{Browser, text_control};
 use crate::store::Store;
 
 pub(super) const TEXTBOOK_LIST: &str = "https://admin.lexuejun.cn/#/resource/text";
@@ -20,6 +20,7 @@ const TEXT_ROLE_LIST: &str = "https://admin.lexuejun.cn/#/text-role";
 const PARAGRAPHS: &str = "Array.from(document.querySelectorAll('.paragraphContent')).filter(el => el.getBoundingClientRect().width > 0)";
 const CREATE_TEXTBOOK: &str = "/admin-api/system/textbook/create";
 const SAVE_TEXTBOOK: &str = "/admin-api/system/textbook/content/update";
+const NEXT_TO_CONTENT: &str = "下一步：录入课文内容";
 
 pub(super) fn run(store: &Store, job: &Job) -> Result<()> {
     run_at_with_roles(store, job, TEXTBOOK_LIST, TEXT_ROLE_LIST)
@@ -77,7 +78,6 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
             } else {
                 Duration::from_secs(120)
             };
-            let mut submitted = false;
             let entered = (|| -> Result<String> {
                 let paragraphs = unit_paragraphs(store, job, &unit)?;
                 let mut page = browser.page();
@@ -108,12 +108,14 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                     }
                 }
                 fill_base_form(&mut page, classification, target)?;
-                page.clear_events();
-                page.check_control()?;
-                super::mark_submitted(store, job.id, &unit.id)?;
-                submitted = true;
-                page.set_control(None);
-                click_any_label(&mut page, &["下一步:录入课文内容", "下一步：录入课文内容"])?;
+                let next = text_control(NEXT_TO_CONTENT)?;
+                wait_for(&mut page, &next).context("课文基础信息尚未通过平台校验")?;
+                page.click_with_boundary(&next, |page| {
+                    super::mark_submitted(store, job.id, &unit.id)?;
+                    page.clear_events();
+                    page.set_control(None);
+                    Ok(())
+                })?;
                 let external_id = super::feedback::wait_for_response(
                     &mut page,
                     url,
@@ -171,13 +173,7 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                 }
                 Err(error) => {
                     eprintln!("课文录入条目 {} 失败：{error:#}", unit.id);
-                    if submitted {
-                        super::mark_needs_reconcile(store, job.id, &unit.id, error.to_string())?;
-                    } else if check().is_err() {
-                        super::mark_stopped(store, job.id, &unit.id)?;
-                    } else {
-                        super::mark_failed(store, job.id, &unit.id, error.to_string())?;
-                    }
+                    super::record_unit_error(store, job.id, &unit.id, &error)?;
                     if super::browser_disconnected(&error) {
                         break;
                     }
@@ -198,12 +194,14 @@ fn ensure_roles(
     role_url: &str,
     return_url: &str,
 ) -> Result<()> {
+    const ROWS: &str = "Array.from(document.querySelectorAll('.el-table__row')).filter(el => el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility === 'visible')";
+    let ready = format!(
+        r#"(({ROWS}).length > 0 || Array.from(document.querySelectorAll('.el-table__empty-text,.el-table__empty-block')).some(el => el.getBoundingClientRect().height > 0))
+        && !Array.from(document.querySelectorAll('.el-loading-mask')).some(el => el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility === 'visible')"#
+    );
     page.navigate(role_url)?;
     super::auth::wait_for_page(page, role_url, "添加角色", super::auth::ENTRY_TIMEOUT)?;
-    wait_for(
-        page,
-        "!!Array.from(document.querySelectorAll('.el-table__row')).length || !!document.querySelector('.el-table__empty-text')",
-    )?;
+    wait_for(page, &ready)?;
     let values = [
         &classification.version,
         &classification.stage,
@@ -212,31 +210,39 @@ fn ensure_roles(
     ];
     let values = serde_json::to_string(&values)?;
     let row = format!(
-        "(() => {{ const values = {values}; return Array.from(document.querySelectorAll('.el-table__row')).find(row => {{ const text = row.innerText.replace(/\\s+/g, ''); return values.every(value => !value || text.includes(value.replace(/\\s+/g, ''))); }}) || null; }})()"
+        "(() => {{ const values = {values}; return ({ROWS}).find(row => {{ const text = row.innerText.replace(/\\s+/g, '').toLowerCase(); return values.every(value => !value || text.includes(value.replace(/\\s+/g, '').toLowerCase())); }}) || null; }})()"
     );
     // 旧版逐页翻找册别行（最多 100 页），避免重复新增同一册别。
-    let mut exists = false;
     let mut visited = HashSet::new();
-    for _ in 0..100 {
+    let row_signature =
+        format!("({ROWS}).map(r => r.innerText.replace(/\\s+/g, '')).join(String.fromCharCode(1))");
+    let exists = loop {
         if page.eval(&format!("!!({row})"))?.as_bool() == Some(true) {
-            exists = true;
-            break;
+            break true;
         }
         let signature = page
-            .eval("Array.from(document.querySelectorAll('.el-table__row')).map(r => r.innerText.replace(/\\s+/g, '')).join(String.fromCharCode(1))")?
+            .eval(&row_signature)?
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        if signature.is_empty() || !visited.insert(signature) {
-            break;
-        }
-        let next = r#"(() => { const buttons = Array.from(document.querySelectorAll('.el-pagination button,.el-pagination .btn-next')).filter(el => { const rect = el.getBoundingClientRect(); return rect.width > 0 && rect.height > 0 && !el.disabled && !el.classList.contains('is-disabled'); }); const label = el => String(el.getAttribute('aria-label') || el.textContent || ''); return buttons.find(el => label(el).includes('下一页') || label(el).toLowerCase().includes('next')) || buttons.find(el => !label(el).includes('上一页') && !label(el).toLowerCase().includes('prev')) || null; })()"#;
+        let next = r#"Array.from(document.querySelectorAll('.el-pagination .btn-next,.el-pagination [aria-label]')).find(el => {
+            const rect = el.getBoundingClientRect();
+            const label = String(el.getAttribute('aria-label') || el.textContent || '');
+            return rect.width > 0 && rect.height > 0 && !el.closest(':disabled,[aria-disabled="true"],.is-disabled')
+                && (el.classList.contains('btn-next') || /下一页|next/i.test(label));
+        })"#;
         if page.eval(&format!("!!({next})"))?.as_bool() != Some(true) {
-            break;
+            break false;
         }
+        ensure!(
+            visited.len() < 100 && visited.insert(signature.clone()),
+            "课文角色列表分页重复，无法确认册别是否已存在"
+        );
         page.click_expression(next)?;
-        thread::sleep(Duration::from_millis(600));
-    }
+        let signature = serde_json::to_string(&signature)?;
+        wait_for(page, &format!("({ready}) && (() => {{ const rows = {row_signature}; return !!rows && rows !== {signature}; }})()"))
+            .context("等待课文角色列表翻页超时")?;
+    };
     if exists {
         click_text_in_scope(page, &row, "修改")?;
     } else {
@@ -254,9 +260,7 @@ fn ensure_roles(
         .into_iter()
         .enumerate()
         {
-            let selects = "Array.from(document.querySelectorAll('.el-select__wrapper,.el-select')).filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0)";
-            page.click_expression(&format!("({selects})[{index}] || null"))?;
-            click_any_label(page, &[value])?;
+            select_classification(page, index, value)?;
         }
     }
     wait_for(
@@ -289,10 +293,7 @@ fn ensure_roles(
             page,
             "!Array.from(document.querySelectorAll('input[placeholder=\"如 Li Lei\"]')).some(el => el.getBoundingClientRect().width > 0)",
         )?;
-        wait_for(
-            page,
-            "!!Array.from(document.querySelectorAll('.el-table__row')).length || !!document.querySelector('.el-table__empty-text')",
-        )?;
+        wait_for(page, &ready)?;
     } else if let Ok(()) = click_any_label(page, &["取消"]) {
         wait_for(page, "document.body.innerText.includes('查询')")?;
     }
@@ -335,14 +336,7 @@ fn fill_base_form(
     target: &TextbookUnitConfig,
 ) -> Result<()> {
     page.click_text("新增课文")?;
-    page.fill(
-        "input[placeholder='请输入课文名称（中文）']",
-        &target.name_zh,
-    )?;
-    page.fill(
-        "input[placeholder='请输入课文名称（英文）']",
-        &target.name_en,
-    )?;
+    fill_textbook_titles(page, target)?;
     for (index, (label, value)) in [
         ("课文形式", target.form.label()),
         ("教材版本", classification.version.as_str()),
@@ -358,7 +352,26 @@ fn fill_base_form(
         select_classification(page, index, value)
             .with_context(|| format!("选择{label}「{value}」"))?;
     }
+    fill_textbook_titles(page, target)?;
     pacing::pace(Beat::Step);
+    Ok(())
+}
+
+fn fill_textbook_titles(
+    page: &mut crate::browser::Page<'_>,
+    target: &TextbookUnitConfig,
+) -> Result<()> {
+    for (language, value) in [("中文", &target.name_zh), ("英文", &target.name_en)] {
+        let selector = format!("input[placeholder='请输入课文名称（{language}）']");
+        let input = format!(
+            "document.querySelector({})",
+            serde_json::to_string(&selector)?
+        );
+        if page.eval(&format!("({input})?.value"))?.as_str() != Some(value.as_str()) {
+            page.fill(&selector, value)
+                .with_context(|| format!("填写课文{language}名称失败"))?;
+        }
+    }
     Ok(())
 }
 
@@ -367,26 +380,11 @@ fn select_classification(
     index: usize,
     value: &str,
 ) -> Result<()> {
-    let expected = serde_json::to_string(&value.split_whitespace().collect::<String>())?;
     let field = format!(
-        "Array.from(document.querySelectorAll('.el-select__wrapper')).filter(el => el.getBoundingClientRect().width > 0)[{index}]"
+        "Array.from(document.querySelectorAll('.el-select__wrapper,.el-select:not(:has(.el-select__wrapper))')).filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility === 'visible')[{index}]"
     );
     wait_for(page, &field)?;
-    let selected = format!(r#"({field})?.innerText.replace(/\s+/g, '') === {expected}"#);
-    if page.eval(&selected)?.as_bool() == Some(true) {
-        return Ok(());
-    }
-    page.click_expression(&field)?;
-    let options = format!(
-        r#"Array.from(document.querySelectorAll('.el-select-dropdown__item')).filter(el => el.getBoundingClientRect().width > 0 && !el.matches('.is-disabled,[aria-disabled="true"]') && el.innerText.replace(/\s+/g, '') === {expected})"#
-    );
-    wait_for(page, &format!("({options}).length > 0"))?;
-    ensure!(
-        page.eval(&format!("({options}).length"))?.as_u64() == Some(1),
-        "平台出现多个同名选项"
-    );
-    page.click_expression(&format!("({options})[0]"))?;
-    wait_for(page, &selected)?;
+    super::form::select_option(page, &field, value, "")?;
     pacing::pace(Beat::Field);
     Ok(())
 }
@@ -749,12 +747,12 @@ mod tests {
     }
 
     #[test]
-    fn reading_plus_stays_in_one_record_with_two_word_paragraphs() -> Result<()> {
+    fn reported_reading_plus_stays_in_one_record_with_two_word_paragraphs() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(directory.path().to_path_buf())?;
-        let filename = "课文跟读-7上-Unit6 Reading Practice.docx";
+        let filename = "课文跟读-7上-Unit6 A Day in the Life.docx";
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/documents/regression")
+            .join("../../examples/documents/reported")
             .join(filename);
         let parsed = crate::source::parse(&path, filename.to_owned(), SourceFormat::Docx)?;
         let job = Job {
@@ -782,18 +780,14 @@ mod tests {
         assert_eq!(unit.segment_ids.len(), 18);
         let paragraphs = unit_paragraphs(&store, &job, unit)?;
         assert_eq!(paragraphs.len(), 2);
-        assert!(paragraphs[0].items[0].text.starts_with("My aunt repairs"));
+        assert!(paragraphs[0].items[0].text.starts_with("My mother is"));
         assert!(
             paragraphs[0]
                 .items
                 .iter()
                 .any(|item| item.text.contains("6:30 pm"))
         );
-        assert!(
-            paragraphs[1].items[0]
-                .text
-                .starts_with("My neighbour looks")
-        );
+        assert!(paragraphs[1].items[0].text.starts_with("My father is"));
         assert!(
             paragraphs[1]
                 .items
@@ -838,23 +832,26 @@ mod tests {
                 if request.starts_with("GET /text-role") {
                     let body = r#"<!doctype html><html><head><meta charset="utf-8"><style>.el-select__wrapper{display:inline-block;width:140px;height:30px;border:1px solid #ddd}.el-table__row{padding:12px}</style></head><body>
 <button id="add-volume">添加角色</button><button id="query">查询</button>
-<div id="empty" class="el-table__empty-text">暂无数据</div>
 <div id="role-form" style="display:none">
 <div class="el-select__wrapper" id="version"><span>版本</span></div>
 <div class="el-select__wrapper" id="stage"><span>学段</span></div>
 <div class="el-select__wrapper" id="grade"><span>年级</span></div>
 <div class="el-select__wrapper" id="volume"><span>册别</span></div>
 <button id="add-role">添加新角色</button>
-<input placeholder="如 Li Lei">
+<input placeholder="如 Li Lei" value="Li Lei"><button id="cancel-role">取消</button>
 <button id="save-role">保存角色</button>
 </div>
-<div id="role-table"></div>
+<div id="role-table"><div class="el-table__row">其他教材 / 初中 / 七年级 / 上册</div></div>
+<div class="el-pagination"><button class="btn-next">下一页</button></div>
 <script>
 const values={version:'人教版',stage:'初中',grade:'七年级',volume:'上册'};
-document.getElementById('add-volume').onclick=()=>document.getElementById('role-form').style.display='block';
+const next=document.querySelector('.btn-next');
+next.onclick=()=>setTimeout(()=>{
+  document.querySelector('#role-table').innerHTML='<div class="el-table__row">人教版 / 初中 / 七年级 / 上册<button onclick="document.querySelector(\'#role-form\').style.display=\'block\'">修改</button></div>';
+  next.disabled=true;
+},900);
+document.querySelector('#cancel-role').onclick=()=>{document.querySelector('#role-form').style.display='none'};
 for(const id of Object.keys(values))document.getElementById(id).onclick=function(){this.querySelector('span').textContent=values[id]};
-document.getElementById('add-role').onclick=()=>{const input=document.querySelector('input[placeholder="如 Li Lei"]');const next=input.cloneNode();next.value='';input.parentElement.appendChild(next)};
-document.getElementById('save-role').onclick=()=>{document.getElementById('role-form').style.display='none';document.getElementById('empty').style.display='none';document.getElementById('role-table').innerHTML='<div class="el-table__row">人教版 / 初中 / 七年级 / 上册 / Li Lei</div>'};
 </script></body></html>"#;
                     let _ = write!(
                         stream,
@@ -911,7 +908,7 @@ document.querySelector('input[placeholder="请输入课文名称"]').addEventLis
 <div class="el-select__wrapper" data-option="上册">册别</div>
 <div class="el-select__wrapper" data-option="第三单元">教材单元</div>
 <div class="el-select__wrapper" data-option="第一课时">课时</div>
-<button id="next" onclick="if(![...document.querySelectorAll('.el-select__wrapper')].every(field=>field.innerText===field.dataset.option))return;fetch('/admin-api/system/textbook/create',{method:'POST'}).then(r=>r.json()).then(()=>document.getElementById('cards').style.display='block')">下一步:录入课文内容</button>
+<button id="next" onclick="if(![...document.querySelectorAll('.el-select__wrapper')].every(field=>field.innerText===field.dataset.option)||[...document.querySelectorAll('#form input')].some(field=>!field.value))return;fetch('/admin-api/system/textbook/create',{method:'POST'}).then(r=>r.json()).then(()=>document.getElementById('cards').style.display='block')">下一步:录入课文内容</button>
 </div>
 <div id="cards" style="display:none"><h2>第二步：录入课文句子内容</h2><div class="expandContent">
 <button class="characterItem" onclick="this.classList.add('characterSelected')">Li Lei</button>
@@ -924,7 +921,7 @@ document.querySelectorAll('.el-select__wrapper').forEach(field=>field.onclick=()
   const item=document.createElement('button');
   item.className='el-select-dropdown__item';
   item.textContent=field.dataset.option;
-  item.onclick=()=>{field.textContent=item.textContent;item.remove()};
+  item.onclick=()=>{field.textContent=item.textContent;item.remove();if(field.dataset.option==='人教版') document.querySelectorAll('#form input').forEach(input=>{const replacement=input.cloneNode(false);replacement.value='';input.replaceWith(replacement)})};
   field.after(item);
 });
 </script></body></html>"#;

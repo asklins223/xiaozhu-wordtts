@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 
-use crate::browser::Page;
+use crate::browser::{Page, text_control};
 
 const LOGIN_MARKERS: [&str; 5] = [
     "登录状态已失效",
@@ -35,12 +35,28 @@ pub(super) fn wait_for_page(
     };
     let started = Instant::now();
     let mut login_notice = false;
+    let ready = text_control(ready)?;
+    let probe = format!(
+        "[location.href, document.body?.innerText || '', !!({ready}), document.readyState]"
+    );
+    let mut redirected = None;
     loop {
-        let snapshot = page.eval("[location.href, document.body?.innerText || '']")?;
+        let snapshot = match page.eval(&probe) {
+            Ok(snapshot) => snapshot,
+            Err(error)
+                if format!("{error:#}").contains("Cannot find context")
+                    || format!("{error:#}").contains("Execution context was destroyed") =>
+            {
+                ensure!(started.elapsed() < timeout, "{timeout_message}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let current = snapshot[0].as_str().unwrap_or_default();
         let body = snapshot[1].as_str().unwrap_or_default();
         let login = requires_login(current, body);
-        if body.contains(ready) && !login {
+        if snapshot[2].as_bool() == Some(true) && !login {
             page.set_control_feedback(true);
             return Ok(());
         }
@@ -49,8 +65,13 @@ pub(super) fn wait_for_page(
             eprintln!("请在打开的浏览器中完成乐学平台登录，程序会继续等待。");
             login_notice = true;
         }
-        if !login && current != url {
+        if !login
+            && current != url
+            && snapshot[3].as_str() == Some("complete")
+            && redirected.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2))
+        {
             page.navigate(url)?;
+            redirected = Some(Instant::now());
         }
         ensure!(started.elapsed() < timeout, "{timeout_message}");
         thread::sleep(Duration::from_millis(250));

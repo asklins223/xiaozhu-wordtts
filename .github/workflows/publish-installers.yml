@@ -77,18 +77,6 @@ jobs:
           run-id: ${{ steps.source.outputs.run_id }}
           github-token: ${{ github.token }}
 
-      - name: Prepare release notes
-        run: |
-          cat > release-notes.md <<'EOF'
-          ## 安装包
-
-          - Windows x64 使用 `XiaozhuWordTTS-win-Setup.exe`。
-          - macOS Apple Silicon 使用 `XiaozhuWordTTS-osx-Setup.pkg`。
-          - Linux x64 使用 `.AppImage`。
-
-          应用内更新使用 WordTTS 更新服务器。
-          EOF
-
       - name: Attach and verify installers in GitHub Releases
         env:
           RELEASE_TAG: ${{ steps.source.outputs.tag }}
@@ -97,11 +85,27 @@ jobs:
           shopt -s nullglob
           linux=(dist/linux/*.AppImage)
           test "${#linux[@]}" -eq 1
-          assets=(dist/windows/XiaozhuWordTTS-win-Setup.exe dist/macos/XiaozhuWordTTS-osx-Setup.pkg "${linux[0]}")
+          macos=dist/macos/XiaozhuWordTTS-osx-Setup.dmg
+          macos_instruction='打开磁盘映像后，将小猪 WordTTS 拖到 Applications。'
+          if [[ ! -s "$macos" ]]; then
+            # Allow manual publication of historical builds.
+            macos=dist/macos/XiaozhuWordTTS-osx-Setup.pkg
+            macos_instruction='打开安装包后，按向导完成安装。'
+          fi
+          assets=(dist/windows/XiaozhuWordTTS-win-Setup.exe "$macos" "${linux[0]}")
           for file in "${assets[@]}"; do test -s "$file"; done
 
           release_json="$RUNNER_TEMP/private-release.json"
           if ! gh release view "$RELEASE_TAG" --json isDraft,assets > "$release_json"; then
+            cat > release-notes.md <<EOF
+          ## 安装包
+
+          - Windows x64 使用 \`XiaozhuWordTTS-win-Setup.exe\`。
+          - macOS Apple Silicon 使用 \`${macos##*/}\`。$macos_instruction
+          - Linux x64 使用 \`${linux[0]##*/}\`。
+
+          应用内更新使用 WordTTS 更新服务器。
+          EOF
             flags=(--draft --verify-tag --title "小猪 WordTTS $RELEASE_TAG" --notes-file release-notes.md)
             if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
             gh release create "$RELEASE_TAG" "${flags[@]}"

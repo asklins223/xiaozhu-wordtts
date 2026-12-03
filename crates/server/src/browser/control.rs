@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -13,14 +14,16 @@ pub(super) struct ControlFeedback {
     pointer: PagePointer,
     glow: WindowGlow,
     active: bool,
+    appearance: Option<PathBuf>,
 }
 
 impl ControlFeedback {
-    pub(super) fn new(browser_pid: Option<u32>) -> Self {
+    pub(super) fn new(browser_pid: Option<u32>, profile: &Path) -> Self {
         Self {
             pointer: PagePointer::default(),
             glow: WindowGlow::new(browser_pid.filter(|_| !cfg!(test))),
             active: false,
+            appearance: profile.parent().map(|root| root.join("appearance.json")),
         }
     }
 
@@ -29,27 +32,35 @@ impl ControlFeedback {
             return;
         }
         self.active = active;
-        self.glow.set_visible(active);
-        let mut channel = Channel::new(cdp, session);
         if active {
-            if !self.glow.is_visible() && !self.glow.available() {
-                self.pointer.show_outline(&mut channel);
+            let reduced_motion = self.appearance.as_deref().is_some_and(|path| {
+                crate::store::read_json::<Value>(path)
+                    .is_ok_and(|appearance| appearance["reduced_motion"] == true)
+            });
+            self.pointer
+                .set_reduced_motion(&mut Channel::new(cdp, session), reduced_motion);
+            self.glow.set_visible(true, !reduced_motion);
+        } else {
+            self.glow.set_visible(false, false);
+            if !self.pointer.hide(&mut Channel::new(cdp, session)) {
+                self.clear_pointer(cdp, session);
             }
-        } else if !self.pointer.hide(&mut channel) {
-            self.clear_pointer(cdp, session);
         }
     }
 
-    pub(super) fn point_at(&mut self, cdp: &mut Cdp, session: &str, x: f64, y: f64) {
+    pub(super) fn point_at(&mut self, cdp: &mut Cdp, session: &str, x: f64, y: f64, clicked: bool) {
         if self.active {
             let mut channel = Channel::new(cdp, session);
-            self.pointer
-                .move_to(&mut channel, x, y, !self.glow.is_visible());
+            if clicked {
+                self.pointer.click_at(&mut channel, x, y);
+            } else {
+                self.pointer.move_to(&mut channel, x, y);
+            }
         }
     }
 
     pub(super) fn finish(&mut self, cdp: &mut Cdp, session: &str) {
-        self.glow.set_visible(false);
+        self.glow.set_visible(false, false);
         self.clear_pointer(cdp, session);
     }
 

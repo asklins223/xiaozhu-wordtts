@@ -8685,7 +8685,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wordtts-desktop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "directories",
@@ -8715,7 +8715,7 @@ dependencies = [
 
 [[package]]
 name = "wordtts-protocol"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "directories",
  "serde",
@@ -8725,7 +8725,7 @@ dependencies = [
 
 [[package]]
 name = "wordtts-server"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -8767,12 +8767,13 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "wordtts-protocol",
+ "xz2",
  "zip 9.9.0",
 ]
 
 [[package]]
 name = "wordtts-setup"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "gpui-ce",
@@ -8786,6 +8787,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg",
  "winresource",
+ "xz2",
 ]
 
 [[package]]

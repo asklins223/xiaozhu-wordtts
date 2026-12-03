@@ -916,8 +916,8 @@ mod tests {
 // 必须独立成章且内容不并入 Section B；Conversation 段落沿用旧版
 // 「SA-段-C1-1」全局连号命名。
 #[test]
-fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
-    let file = "regression/课文跟读-7上-Unit6 Reading Practice.docx";
+fn reported_unit6_sample_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
+    let file = "reported/课文跟读-7上-Unit6 A Day in the Life.docx";
     let directory =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
     let parsed = crate::source::parse(
@@ -975,7 +975,7 @@ fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
         summary,
         [
             (
-                "Unit 6 Reading Practice / Section A",
+                "Unit 6 A Day in the Life / Section A",
                 "句子跟读",
                 10,
                 "SA句子1",
@@ -983,7 +983,7 @@ fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
                 "SA句子10"
             ),
             (
-                "Unit 6 Reading Practice / Section A",
+                "Unit 6 A Day in the Life / Section A",
                 "段落跟读",
                 33,
                 "SA-段-C1-1",
@@ -991,7 +991,7 @@ fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
                 "SA-段-C3-33"
             ),
             (
-                "Unit 6 Reading Practice / Section B",
+                "Unit 6 A Day in the Life / Section B",
                 "句子跟读",
                 10,
                 "SB句子1",
@@ -999,7 +999,7 @@ fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
                 "SB句子10"
             ),
             (
-                "Unit 6 Reading Practice / Section B",
+                "Unit 6 A Day in the Life / Section B",
                 "语篇跟读",
                 22,
                 "SB语篇1",
@@ -1007,7 +1007,7 @@ fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
                 "SB语篇22"
             ),
             (
-                "Unit 6 Reading Practice / Reading Plus",
+                "Unit 6 A Day in the Life / Reading Plus",
                 "语篇跟读",
                 18,
                 "RP语篇1",
@@ -1034,7 +1034,7 @@ fn unit6_fixture_keeps_reading_plus_chapter_and_legacy_stems() -> Result<()> {
     );
     // 中文翻译行挂回对应英文句子。
     let sentence = &review.groups[0].groups[0].entries[0];
-    assert_eq!(sentence.translation.as_deref(), Some("图书馆午饭后开放。"));
+    assert_eq!(sentence.translation.as_deref(), Some("现在几点了？"));
     Ok(())
 }
 

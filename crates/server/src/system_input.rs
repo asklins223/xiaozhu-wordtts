@@ -16,6 +16,7 @@ use crate::store::{Store, read_json, write_json};
 
 mod auth;
 mod feedback;
+mod form;
 mod pacing;
 mod paper;
 pub(crate) mod paper_catalog;
@@ -146,10 +147,11 @@ pub fn cancel(store: &Store, id: Uuid, version: u64) -> Result<SystemInputState,
 }
 
 pub(super) fn run(store: &Store, job: &Job, kind: EntryKind) {
-    let result = match kind {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
         EntryKind::Paper => paper::run(store, job),
         EntryKind::Textbook => textbook::run(store, job),
-    };
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("录入任务意外中断")));
     if let Err(error) = &result {
         eprintln!("任务 {} 录入失败：{error:#}", job.id);
     }
@@ -187,18 +189,21 @@ fn finish_run(store: &Store, id: Uuid, result: Result<()>) -> Result<SystemInput
     );
     let error = result.err().map(|error| error.to_string());
     for unit in &mut state.units {
-        if matches!(
-            unit.status,
-            InputUnitStatus::InFlight | InputUnitStatus::Submitted
-        ) {
+        if unit.status == InputUnitStatus::Submitted {
             unit.status = InputUnitStatus::NeedsReconcile;
             unit.error = Some("录入在保存边界中断，请核对平台记录".into());
-        } else if !stopped
-            && unit.status.can_attempt()
-            && let Some(error) = &error
-        {
-            unit.status = InputUnitStatus::FailedRetryable;
-            unit.error = Some(error.clone());
+        } else {
+            if unit.status == InputUnitStatus::InFlight {
+                unit.status = InputUnitStatus::Pending;
+                unit.error = None;
+            }
+            if !stopped
+                && unit.status.can_attempt()
+                && let Some(error) = &error
+            {
+                unit.status = InputUnitStatus::FailedRetryable;
+                unit.error = Some(error.clone());
+            }
         }
     }
     state.status = finish_status(&state.units, stopped);
@@ -228,7 +233,7 @@ pub(super) fn browser_disconnected(error: &anyhow::Error) -> bool {
 }
 
 pub fn mark_in_flight(store: &Store, id: Uuid, unit_id: &str) -> Result<()> {
-    update_unit(store, id, unit_id, |unit| {
+    update_unit(store, id, unit_id, |_, unit| {
         ensure!(unit.status.can_attempt(), "条目当前不可重试");
         unit.status = InputUnitStatus::InFlight;
         unit.attempts += 1;
@@ -238,7 +243,8 @@ pub fn mark_in_flight(store: &Store, id: Uuid, unit_id: &str) -> Result<()> {
 }
 
 pub fn mark_submitted(store: &Store, id: Uuid, unit_id: &str) -> Result<()> {
-    update_unit(store, id, unit_id, |unit| {
+    update_unit(store, id, unit_id, |status, unit| {
+        ensure!(status == InputRunStatus::Running, "录入已停止");
         ensure!(unit.status == InputUnitStatus::InFlight, "录入单元尚未开始");
         unit.status = InputUnitStatus::Submitted;
         Ok(())
@@ -246,7 +252,7 @@ pub fn mark_submitted(store: &Store, id: Uuid, unit_id: &str) -> Result<()> {
 }
 
 fn observe_record(store: &Store, id: Uuid, unit_id: &str, record_id: &str) -> Result<()> {
-    update_unit(store, id, unit_id, |unit| {
+    update_unit(store, id, unit_id, |_, unit| {
         ensure!(
             unit.status == InputUnitStatus::Submitted,
             "录入单元尚未提交"
@@ -263,7 +269,7 @@ fn observe_record(store: &Store, id: Uuid, unit_id: &str, record_id: &str) -> Re
 }
 
 pub fn mark_confirmed(store: &Store, id: Uuid, unit_id: &str, receipt: EntryReceipt) -> Result<()> {
-    update_unit(store, id, unit_id, |unit| {
+    update_unit(store, id, unit_id, |_, unit| {
         ensure!(
             unit.status == InputUnitStatus::Submitted,
             "录入单元尚未提交"
@@ -282,26 +288,19 @@ pub fn mark_confirmed(store: &Store, id: Uuid, unit_id: &str, receipt: EntryRece
     })
 }
 
-pub fn mark_failed(store: &Store, id: Uuid, unit_id: &str, error: String) -> Result<()> {
-    update_unit(store, id, unit_id, |unit| {
-        unit.status = InputUnitStatus::FailedRetryable;
-        unit.error = Some(error);
-        Ok(())
-    })
-}
-
-fn mark_stopped(store: &Store, id: Uuid, unit_id: &str) -> Result<()> {
-    update_unit(store, id, unit_id, |unit| {
-        unit.status = InputUnitStatus::Pending;
-        unit.error = None;
-        Ok(())
-    })
-}
-
-pub fn mark_needs_reconcile(store: &Store, id: Uuid, unit_id: &str, error: String) -> Result<()> {
-    update_unit(store, id, unit_id, |unit| {
-        unit.status = InputUnitStatus::NeedsReconcile;
-        unit.error = Some(error);
+fn record_unit_error(store: &Store, id: Uuid, unit_id: &str, error: &anyhow::Error) -> Result<()> {
+    update_unit(store, id, unit_id, |status, unit| {
+        match unit.status {
+            InputUnitStatus::Submitted => unit.status = InputUnitStatus::NeedsReconcile,
+            InputUnitStatus::InFlight if status == InputRunStatus::Cancelling => {
+                unit.status = InputUnitStatus::Pending;
+                unit.error = None;
+                return Ok(());
+            }
+            InputUnitStatus::InFlight => unit.status = InputUnitStatus::FailedRetryable,
+            _ => anyhow::bail!("录入单元尚未开始"),
+        }
+        unit.error = Some(format!("{error:#}"));
         Ok(())
     })
 }
@@ -407,13 +406,18 @@ pub fn recover_file(path: &Path) -> Result<()> {
     let mut state: SystemInputState = read_json(path)?;
     let mut changed = state.status.is_active();
     for unit in &mut state.units {
-        if matches!(
-            unit.status,
-            InputUnitStatus::InFlight | InputUnitStatus::Submitted
-        ) {
-            unit.status = InputUnitStatus::NeedsReconcile;
-            unit.error = Some("上次录入在提交边界附近中断，需要核对".into());
-            changed = true;
+        match unit.status {
+            InputUnitStatus::InFlight => {
+                unit.status = InputUnitStatus::Pending;
+                unit.error = None;
+                changed = true;
+            }
+            InputUnitStatus::Submitted => {
+                unit.status = InputUnitStatus::NeedsReconcile;
+                unit.error = Some("上次录入在提交边界附近中断，需要核对".into());
+                changed = true;
+            }
+            _ => {}
         }
     }
     if changed {
@@ -432,7 +436,7 @@ fn update_unit(
     store: &Store,
     id: Uuid,
     unit_id: &str,
-    change: impl FnOnce(&mut InputUnitState) -> Result<()>,
+    change: impl FnOnce(InputRunStatus, &mut InputUnitState) -> Result<()>,
 ) -> Result<()> {
     let _guard = store.input_write.lock().unwrap();
     let mut state = load(store, id)?.context("系统录入任务不存在")?;
@@ -450,7 +454,7 @@ fn update_unit(
                 )),
         "录入任务已停止"
     );
-    change(unit)?;
+    change(state.status, unit)?;
     save_update(store, id, &mut state)
 }
 

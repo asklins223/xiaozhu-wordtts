@@ -114,15 +114,19 @@ fn apply_ranges(
     page: &mut Page<'_>,
     rows: &[String],
     indices: &[usize],
-    voice_name: &str,
-    params: VoiceParams,
+    signature: &(String, String, VoiceParams),
     active: &dyn Fn() -> Result<bool>,
 ) -> Result<String> {
     let mut selected = String::new();
     for range in indices.chunk_by(|before, after| *after == *before + 1) {
         ensure!(active()?, "已停止生成");
         select_rows(page, rows, range[0], range[range.len() - 1])?;
-        selected = apply_voice(page, voice_name, params, rows, range, active)?;
+        let speaker = apply_voice(page, signature, rows, range, active)?;
+        ensure!(
+            selected.is_empty() || selected == speaker,
+            "同一配置的音色回读不一致"
+        );
+        selected = speaker;
     }
     Ok(selected)
 }
@@ -145,7 +149,7 @@ pub(super) fn apply_voices(
     let mut done = 0;
     let mut queue_available = true;
     let mut verified = Vec::new();
-    for ((_, name, params), indices) in groups {
+    for (signature @ (_, name, params), indices) in groups {
         ensure!(active()?, "已停止生成");
         progress(
             0.15 + 0.35 * done as f64 / rows.len() as f64,
@@ -154,7 +158,7 @@ pub(super) fn apply_voices(
         let mut speaker = None;
         if queue_available && indices.len() > 1 {
             let attempt = select_queue(page, rows, &indices, active)
-                .and_then(|_| apply_voice(page, name, *params, rows, &indices, active));
+                .and_then(|_| apply_voice(page, signature, rows, &indices, active));
             match attempt {
                 Ok(id) => {
                     clear_queue(page, active)?;
@@ -171,7 +175,7 @@ pub(super) fn apply_voices(
         }
         let speaker = match speaker {
             Some(speaker) => speaker,
-            None => apply_ranges(page, rows, &indices, name, *params, active)?,
+            None => apply_ranges(page, rows, &indices, signature, active)?,
         };
         done += indices.len();
         verified.push((speaker, *params, indices));

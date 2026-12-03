@@ -71,7 +71,7 @@ impl PointerHost for MockCdp {
 fn installs_a_hidden_isolated_pointer_with_the_blue_arrow() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
     assert!(pointer.script.is_some() && !pointer.degraded);
     assert_eq!(host.count("Page.addScriptToEvaluateOnNewDocument"), 1);
 
@@ -90,36 +90,24 @@ fn installs_a_hidden_isolated_pointer_with_the_blue_arrow() {
         "不得沿用旧青色"
     );
     assert!(!source.contains("window."), "不得挂页面全局");
-    assert!(
-        source.contains("data-wordtts-outline"),
-        "同一脚本创建页面边缘光"
-    );
-    assert!(source.contains("box-shadow: inset"), "边缘光贴边用内阴影");
-    assert!(
-        source.contains("pointer-events: none; box-shadow"),
-        "边缘光内层不会重置为可命中"
-    );
-    assert!(source.contains("z-index: 2147483646"), "边缘光在指针之下");
-    assert!(
-        source.contains("width: 30px") && source.contains("height: 34px"),
-        "指针宿主四周留出柔光边距"
-    );
-    assert!(source.contains("left: 6px"), "箭头在宿主内偏移 6px");
+    assert!(!source.contains("data-wordtts-outline"));
+    assert!(source.contains("width: 38px") && source.contains("height: 42px"));
+    assert!(source.contains("left: 10px"));
 }
 
 #[test]
 fn moves_the_tip_to_exact_coordinates_and_reuses_the_script() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
-    assert!(pointer.move_to(&mut host, 120.0, 80.5, false));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
+    assert!(pointer.move_to(&mut host, 120.0, 80.5));
     let expression = host.last_expression().expect("定位脚本");
     assert!(
-        expression.contains("translate3d(114px, 74.5px, 0)"),
-        "宿主偏移 6px 后尖端仍落在 (120, 80.5)：{expression}"
+        expression.contains("translate3d(110px, 70.5px, 0)"),
+        "宿主偏移 10px 后尖端仍落在 (120, 80.5)：{expression}"
     );
     assert!(expression.contains("display', 'block'"));
-    assert!(pointer.move_to(&mut host, 0.0, 0.0, false));
+    assert!(pointer.move_to(&mut host, 0.0, 0.0));
     assert_eq!(host.count("Page.addScriptToEvaluateOnNewDocument"), 1);
 }
 
@@ -127,8 +115,8 @@ fn moves_the_tip_to_exact_coordinates_and_reuses_the_script() {
 fn ignores_non_finite_coordinates_without_touching_cdp() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(!pointer.move_to(&mut host, f64::NAN, 1.0, false));
-    assert!(!pointer.move_to(&mut host, f64::INFINITY, 1.0, false));
+    assert!(!pointer.move_to(&mut host, f64::NAN, 1.0));
+    assert!(!pointer.move_to(&mut host, f64::INFINITY, 1.0));
     assert!(host.calls.is_empty(), "非法坐标不发起任何 CDP 调用");
     assert!(pointer.script.is_none() && !pointer.degraded);
 }
@@ -137,9 +125,9 @@ fn ignores_non_finite_coordinates_without_touching_cdp() {
 fn never_sends_input_focus_or_page_interaction_events() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
-    assert!(pointer.move_to(&mut host, 30.0, 40.0, false));
-    assert!(pointer.show_outline(&mut host));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
+    assert!(pointer.move_to(&mut host, 30.0, 40.0));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
     assert!(pointer.hide(&mut host));
     assert!(pointer.hide(&mut host));
     pointer.remove(&mut host);
@@ -167,17 +155,17 @@ fn never_sends_input_focus_or_page_interaction_events() {
 fn replays_the_install_script_when_the_host_disappeared() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
     host.eval_results.push_back(json!(false));
     host.eval_results.push_back(json!(true));
     host.eval_results.push_back(json!(true));
-    assert!(pointer.move_to(&mut host, 12.0, 16.0, false));
+    assert!(pointer.move_to(&mut host, 12.0, 16.0));
     assert!(pointer.script.is_some() && !pointer.degraded);
     assert_eq!(host.count("Page.addScriptToEvaluateOnNewDocument"), 1);
     assert_eq!(host.count("Runtime.evaluate"), 5);
     assert!(
         host.last_expression()
-            .is_some_and(|expression| expression.contains("translate3d(6px, 10px, 0)"))
+            .is_some_and(|expression| expression.contains("translate3d(2px, 6px, 0)"))
     );
 }
 
@@ -188,11 +176,11 @@ fn degrades_on_cdp_loss_and_stays_quiet() {
         ..MockCdp::default()
     };
     let mut pointer = PagePointer::default();
-    assert!(!pointer.show_outline(&mut host));
+    assert!(!pointer.move_to(&mut host, 10.0, 10.0));
     assert!(pointer.degraded);
 
     let calls = host.calls.len();
-    assert!(!pointer.move_to(&mut host, 10.0, 10.0, false));
+    assert!(!pointer.move_to(&mut host, 10.0, 10.0));
     assert!(!pointer.hide(&mut host));
     assert_eq!(host.calls.len(), calls, "降级后不再尝试 CDP");
 
@@ -207,7 +195,7 @@ fn degrades_when_the_first_render_call_fails_and_remove_still_cleans_up() {
         ..MockCdp::default()
     };
     let mut pointer = PagePointer::default();
-    assert!(!pointer.show_outline(&mut host));
+    assert!(!pointer.move_to(&mut host, 10.0, 10.0));
     assert!(pointer.degraded);
     pointer.remove(&mut host);
     assert!(pointer.script.is_none() && !pointer.degraded);
@@ -222,9 +210,9 @@ fn degrades_when_the_first_render_call_fails_and_remove_still_cleans_up() {
 fn remove_unregisters_and_clears_state() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
-    assert!(pointer.move_to(&mut host, 10.0, 20.0, false));
-    assert!(pointer.show_outline(&mut host));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
+    assert!(pointer.move_to(&mut host, 10.0, 20.0));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
     pointer.remove(&mut host);
     assert!(pointer.script.is_none() && !pointer.degraded);
     let removed = host
@@ -234,26 +222,47 @@ fn remove_unregisters_and_clears_state() {
         .expect("应注销导航脚本");
     assert_eq!(removed.1["identifier"], "script-1");
     let cleanup = host.last_expression().expect("清理脚本");
-    assert!(cleanup.contains("el.remove()"));
-    assert!(cleanup.contains("'data-wordtts-outline'"), "一并清理边缘光");
+    assert!(cleanup.contains("[data-wordtts-pointer]"));
+    assert!(cleanup.contains("remove()"));
     let calls = host.calls.len();
     pointer.remove(&mut host);
     assert_eq!(host.calls.len(), calls, "空闲时 remove 不再访问页面");
 }
 
 #[test]
-fn toggles_the_page_edge_outline_and_auto_installs() {
+fn a_click_flashes_the_ring_and_handoff_resets_it() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
-    assert!(pointer.script.is_some() && !pointer.degraded);
-    let opened = host.last_expression().expect("打开边缘光");
-    assert!(opened.contains("[data-wordtts-outline]"), "{opened}");
-    assert!(opened.contains("display', 'block'"), "{opened}");
-
+    assert!(pointer.move_to(&mut host, 18.0, 24.0));
+    assert!(!host.last_expression().unwrap().contains("wordttsClick"));
+    assert!(pointer.click_at(&mut host, 18.0, 24.0));
+    assert!(host.last_expression().unwrap().contains("wordttsClick"));
     assert!(pointer.hide(&mut host));
-    let closed = host.last_expression().expect("关闭边缘光");
-    assert!(closed.contains("display', 'none'"), "{closed}");
+    assert!(
+        host.last_expression()
+            .unwrap()
+            .contains("wordttsResetClick")
+    );
+}
+
+#[test]
+fn reduced_motion_rebuilds_the_pointer_with_an_opacity_only_click() {
+    let mut host = MockCdp::default();
+    let mut pointer = PagePointer::default();
+    assert!(pointer.move_to(&mut host, 18.0, 24.0));
+    pointer.set_reduced_motion(&mut host, true);
+    assert!(pointer.click_at(&mut host, 18.0, 24.0));
+    assert_eq!(host.count("Page.removeScriptToEvaluateOnNewDocument"), 1);
+    let source = host
+        .calls
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "Page.addScriptToEvaluateOnNewDocument")
+        .unwrap()
+        .1["source"]
+        .as_str()
+        .unwrap();
+    assert!(source.contains("const still = true"));
 }
 
 #[test]
@@ -265,58 +274,28 @@ fn hiding_before_install_does_not_register_a_script() {
 }
 
 #[test]
-fn hiding_the_pointer_also_hides_the_page_edge_outline() {
-    let mut host = MockCdp::default();
-    let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
-    assert!(pointer.move_to(&mut host, 10.0, 12.0, true));
-    assert!(pointer.hide(&mut host));
-    let hidden = host.last_expression().expect("隐藏脚本");
-    assert!(hidden.contains("[data-wordtts-outline]"), "{hidden}");
-    assert!(hidden.contains("[data-wordtts-pointer]"), "{hidden}");
-}
-
-#[test]
-fn replays_the_install_script_when_the_outline_host_disappeared() {
-    let mut host = MockCdp::default();
-    let mut pointer = PagePointer::default();
-    assert!(pointer.move_to(&mut host, 12.0, 16.0, false));
-    host.eval_results.push_back(json!(false));
-    host.eval_results.push_back(json!(true));
-    host.eval_results.push_back(json!(true));
-    assert!(pointer.show_outline(&mut host));
-    assert_eq!(host.count("Page.addScriptToEvaluateOnNewDocument"), 1);
-    assert_eq!(host.count("Runtime.evaluate"), 5);
-}
-
-#[test]
 fn hides_existing_marks_after_a_failed_render() {
     let mut host = MockCdp::default();
     let mut pointer = PagePointer::default();
-    assert!(pointer.show_outline(&mut host));
+    assert!(pointer.move_to(&mut host, 10.0, 10.0));
 
     host.fail_method = Some("Runtime.evaluate");
-    assert!(!pointer.move_to(&mut host, 1.0, 1.0, false));
+    assert!(!pointer.move_to(&mut host, 1.0, 1.0));
     assert!(pointer.degraded);
     host.fail_method = None;
 
     assert!(pointer.hide(&mut host));
     let calls = host.calls.len();
-    assert!(!pointer.move_to(&mut host, 1.0, 1.0, false));
+    assert!(!pointer.move_to(&mut host, 1.0, 1.0));
     assert_eq!(host.calls.len(), calls);
 }
 
 // ---- 本机夹具 + headless Chromium（默认忽略，仅本机回环） ----
 
 const POINTER_ELEMENT: &str = "[data-wordtts-pointer]";
-const OUTLINE_ELEMENT: &str = "[data-wordtts-outline]";
 
 fn display_expression() -> String {
     format!("getComputedStyle(document.querySelector('{POINTER_ELEMENT}')).display")
-}
-
-fn outline_display_expression() -> String {
-    format!("getComputedStyle(document.querySelector('{OUTLINE_ELEMENT}')).display")
 }
 
 fn transform_expression() -> String {
@@ -325,10 +304,6 @@ fn transform_expression() -> String {
 
 fn computed_expression(selector: &str, property: &str) -> String {
     format!("getComputedStyle(document.querySelector('{selector}')).{property}")
-}
-
-fn hit_test_expression(x: u32, y: u32) -> String {
-    format!("(document.elementFromPoint({x}, {y}) || {{}}).id || ''")
 }
 
 struct FixtureServer {
@@ -434,155 +409,60 @@ fn draws_the_pointer_in_a_headless_local_fixture() -> anyhow::Result<()> {
         page.wait_for_text_timeout("first", COMMAND_TIMEOUT)?;
         let mut pointer = PagePointer::default();
 
-        assert!(pointer.show_outline(&mut page));
-        assert!(pointer.hide(&mut page));
+        assert!(pointer.move_to(&mut page, 40.0, 80.0));
         assert!(pointer.script.is_some() && !pointer.degraded);
-        assert!(
-            (page.eval(&format!(
-                "document.querySelector('{POINTER_ELEMENT}') !== null"
-            ))? == true)
-        );
-        assert!(
-            (page.eval(&format!(
-                "document.querySelector('{OUTLINE_ELEMENT}') !== null"
-            ))? == true)
+        assert_eq!(
+            page.eval("document.querySelector('[data-wordtts-outline]') === null")?,
+            true
         );
         assert_eq!(
             page.eval(&format!(
-                "document.querySelector('{POINTER_ELEMENT}').shadowRoot === null ? 'closed' : 'open'"
+                "document.querySelector('{POINTER_ELEMENT}').shadowRoot === null"
             ))?,
-            "closed",
-            "closed shadow root 隔离页面样式"
-        );
-        assert_eq!(
-            page.eval(&format!(
-                "document.querySelector('{OUTLINE_ELEMENT}').shadowRoot === null ? 'closed' : 'open'"
-            ))?,
-            "closed"
+            true
         );
         assert_eq!(
             page.eval(&computed_expression(POINTER_ELEMENT, "pointerEvents"))?,
             "none"
         );
         assert_eq!(
-            page.eval(&computed_expression(OUTLINE_ELEMENT, "pointerEvents"))?,
-            "none"
-        );
-        assert_eq!(page.eval(&display_expression())?, "none", "初始隐藏");
-        assert_eq!(
-            page.eval(&outline_display_expression())?,
-            "none",
-            "边缘光初始隐藏"
-        );
-        assert_eq!(
-            page.eval(&computed_expression(OUTLINE_ELEMENT, "zIndex"))?,
-            "2147483646",
-            "边缘光在指针之下且低于最大值"
-        );
-        assert_eq!(
             page.eval(&computed_expression(POINTER_ELEMENT, "zIndex"))?,
             "2147483647"
+        );
+        assert_eq!(page.eval(&display_expression())?, "block");
+        assert_eq!(
+            page.eval(&transform_expression())?,
+            "translate3d(30px, 70px, 0px)"
         );
         assert_eq!(
             page.eval("(document.elementFromPoint(46, 86) || {}).id || ''")?,
             "target"
         );
-
-        assert!(pointer.move_to(&mut page, 40.0, 80.0, false));
-        assert!(
-            page.eval(&transform_expression())? == "translate3d(34px, 74px, 0px)",
-            "宿主偏移 6px 后尖端对准 (40, 80)"
-        );
-        assert_eq!(page.eval(&display_expression())?, "block");
-        assert_eq!(
-            page.eval(
-                "(() => { const rect = document.querySelector('[data-wordtts-pointer]').getBoundingClientRect(); return Math.round(rect.width) + 'x' + Math.round(rect.height); })()"
-            )?,
-            "30x34",
-            "宿主留出柔光边距，避免裁切指针光晕"
-        );
-        assert_eq!(
-            page.eval("(document.elementFromPoint(46, 86) || {}).id || ''")?,
-            "target",
-            "指针自身不接收点击"
-        );
-        assert!((page.eval("typeof window.__wordttsPointer === 'undefined'")? == true));
-        assert!((page.eval("typeof window.__wordtts === 'undefined'")? == true));
-
-        assert!(pointer.show_outline(&mut page));
-        assert_eq!(page.eval(&outline_display_expression())?, "block");
-        assert_eq!(
-            page.eval(&hit_test_expression(200, 10))?,
-            "target",
-            "页面边缘光鼠标穿透"
-        );
-        assert_eq!(
-            page.eval(&hit_test_expression(160, 120))?,
-            "target",
-            "不遮挡正文的命中"
-        );
-
-        assert!(pointer.hide(&mut page), "登录阶段可隐藏");
+        assert!(pointer.click_at(&mut page, 40.0, 80.0));
+        assert!(pointer.hide(&mut page));
         assert_eq!(page.eval(&display_expression())?, "none");
-        assert_eq!(
-            page.eval(&outline_display_expression())?,
-            "none",
-            "登录等待同时关闭边缘光"
-        );
-        assert!(pointer.move_to(&mut page, 40.0, 80.0, false));
-        assert_eq!(page.eval(&display_expression())?, "block");
-        assert_eq!(
-            page.eval(&outline_display_expression())?,
-            "none",
-            "仅显示指针时边缘光保持隐藏"
-        );
 
-        assert!(pointer.show_outline(&mut page));
         let navigation = page.call("Page.navigate", json!({"url": second}))?;
         if let Err(error) = page.wait_for_text_timeout("second", COMMAND_TIMEOUT) {
-            let actual = page.eval(
-                "[location.href, document.readyState, document.title, document.body?.textContent]",
-            )?;
+            let actual = page.eval("[location.href, document.readyState, document.title]")?;
             bail!("{error}，导航结果 {navigation}，页面 {actual}");
         }
         page.wait_for_selector(POINTER_ELEMENT)?;
+        assert_eq!(page.eval(&display_expression())?, "none");
+        assert!(pointer.move_to(&mut page, 24.0, 32.0));
         assert_eq!(
-            page.eval(&display_expression())?,
-            "none",
-            "跨导航重建后指针保持隐藏"
+            page.eval(&transform_expression())?,
+            "translate3d(14px, 22px, 0px)"
         );
-        assert_eq!(
-            page.eval(&outline_display_expression())?,
-            "none",
-            "跨导航重建后边缘光保持隐藏"
-        );
-        assert!(pointer.move_to(&mut page, 24.0, 32.0, true));
-        assert_eq!(page.eval(&outline_display_expression())?, "block");
-        assert!(page.eval(&transform_expression())? == "translate3d(18px, 26px, 0px)");
 
-        pointer.remove(&mut page);
-        assert!(
-            (page.eval(&format!(
-                "document.querySelector('{POINTER_ELEMENT}') === null"
-            ))? == true)
-        );
-        assert!(
-            (page.eval(&format!(
-                "document.querySelector('{OUTLINE_ELEMENT}') === null"
-            ))? == true)
-        );
+        assert!(pointer.remove(&mut page));
         page.navigate(&first)?;
         page.wait_for_text_timeout("first", COMMAND_TIMEOUT)?;
-        assert!(
-            (page.eval(&format!(
+        assert_eq!(
+            page.eval(&format!(
                 "document.querySelector('{POINTER_ELEMENT}') === null"
-            ))? == true),
-            "注销脚本后不再重建指针"
-        );
-        assert!(
-            (page.eval(&format!(
-                "document.querySelector('{OUTLINE_ELEMENT}') === null"
-            ))? == true)
+            ))?,
+            true
         );
     }
     browser.close()?;

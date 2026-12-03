@@ -25,7 +25,6 @@ input.w-12{width:60px}
 </style>
 <script>
 window.getCookie = name => name === 'uid' ? '1001' : '';
-window.getSessid = () => 'mock-sessid';
 </script>
 <div class="ssml-editor" contenteditable="true" spellcheck="false"><p>Earlier draft.</p></div>
 <button id="voices" disabled onclick="togglePanel()">多人配音</button>
@@ -38,11 +37,14 @@ window.getSessid = () => 'mock-sessid';
   <button onclick="if(document.querySelector('#mp3').checked){generate();setTimeout(()=>this.parentElement.style.display='none',950)}">确认合成</button>
 </div>
 <div class="fixed" id="panel" style="display:none">
-  <input placeholder="搜索主播 / 标签">
-  <div>
-    <div class="cursor-pointer" data-speaker-id="sp-amanda" data-name="英语-Amanda" onclick="pick(this)"><img alt="英语-Amanda" width="16" height="16">英语-Amanda</div>
-    <div class="cursor-pointer" data-speaker-id="sp-george" data-name="英语-George" onclick="pick(this)"><img alt="英语-George" width="16" height="16">英语-George</div>
-  </div>
+  <input placeholder="搜索主播 / 标签" hidden>
+  <input id="voice-search" placeholder="搜索主播 / 标签">
+  <button data-speaker-id="recent-amanda" data-name="英语-Amanda" onclick="pick(this)">英语-Amanda</button>
+  <div id="voice-results"></div>
+  <template id="voice-cards">
+    <div class="cursor-pointer" data-common-id="10001009" data-speaker-id="sp-amanda" data-name="英语-Amanda" onclick="pick(this)"><img alt="英语-Amanda" width="16" height="16">英语-Amanda</div>
+    <div class="cursor-pointer" data-common-id="10001011" data-speaker-id="sp-george" data-name="英语-George" onclick="pick(this)"><img alt="英语-George" width="16" height="16">英语-George</div>
+  </template>
   <div><span>语速</span><input class="w-12" value="50"></div>
   <div><span>语调</span><input class="w-12" value="50"></div>
   <div><span>音量</span><input class="w-12" value="50"></div>
@@ -56,6 +58,18 @@ const queue = new Set();
 let toolbarTimer;
 let confirmCount = 0;
 const voiceButton = document.querySelector('#voices');
+const voiceSearch = document.querySelector('#voice-search');
+let voiceTimer;
+voiceSearch.addEventListener('input', () => {
+  const results = document.querySelector('#voice-results');
+  const name = voiceSearch.value;
+  results.innerHTML = '<div class="cursor-pointer" data-speaker-id="wrong-variant" onclick="pick(this)">'+ name + '-教育</div>';
+  clearTimeout(voiceTimer);
+  voiceTimer = setTimeout(() => {
+    const card = Array.from(document.querySelector('#voice-cards').content.children).find(el => el.dataset.name === name);
+    if (card) results.append(card.cloneNode(true));
+  }, 400);
+});
 const updateToolbar = () => {
   voiceButton.disabled = true;
   clearTimeout(toolbarTimer);
@@ -414,6 +428,7 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
 
     let mut works_id = String::new();
     let mut merged = None;
+    let mut confirmed = Vec::new();
     crate::speech::xunfei::with_page_at(
         &root,
         uuid::Uuid::new_v4(),
@@ -425,7 +440,12 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
                 request_context,
                 &work,
                 &|| Ok(true),
-                |_| Ok(()),
+                |phase| {
+                    if let page::SubmitMark::Confirmed(id) = phase {
+                        confirmed.push(id.to_owned());
+                    }
+                    Ok(())
+                },
                 &mut |_, _| {},
             )
             .map_err(|error| {
@@ -471,6 +491,7 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
         },
     )?;
     assert_eq!(works_id, "mock-1");
+    assert_eq!(confirmed, ["mock-1"]);
     let requests = fixture.requests.lock().unwrap().clone();
     assert_eq!(
         requests

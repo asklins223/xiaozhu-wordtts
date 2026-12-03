@@ -145,16 +145,17 @@ fn with_page_url<T>(
         });
     }
     let session = guard.as_mut().context("讯飞会话未启动")?;
-    if let Err(error) = login::ensure_editor(
-        &mut session.browser.page(),
-        &RenderTarget { url, job, active },
-    ) {
+    let mut page = session.browser.page();
+    if let Err(error) = login::ensure_editor(&mut page, &RenderTarget { url, job, active }) {
         guard.take();
         return Err(error);
     }
-    let session = guard.as_mut().context("讯飞会话未启动")?;
-    let mut page = session.browser.page();
-    let result = run(&mut page, &mut session.request_context);
+    page.set_control_feedback(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(&mut page, &mut session.request_context)
+    }));
+    page.set_control_feedback(false);
+    let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
     if page.browser_closed()
         || result
             .as_ref()
@@ -200,6 +201,64 @@ pub(crate) fn download_work_audio(
     result
 }
 
+pub(crate) fn reload_editor(
+    page: &mut Page<'_>,
+    job: Uuid,
+    active: &dyn Fn() -> Result<bool>,
+) -> Result<()> {
+    page.navigate(HOME)?;
+    login::ensure_editor(
+        page,
+        &RenderTarget {
+            url: HOME,
+            job,
+            active,
+        },
+    )?;
+    page.set_control_feedback(true);
+    Ok(())
+}
+
+pub(crate) fn lookup_work_by_name(
+    page: &mut Page<'_>,
+    request_context: &RequestContext,
+    name: &str,
+) -> Result<Option<String>> {
+    let origin = page.eval("location.origin")?;
+    let origin = origin.as_str().context("讯飞页面缺少来源地址")?;
+    let url = format!("{origin}/video-api/synth/qry_works_synth_list");
+    let data = api_post(
+        page,
+        request_context,
+        &url,
+        &json!({
+            "needCount": 1, "pageIndex": 1, "pageSize": 50, "worksName": name,
+        }),
+    )?;
+    Ok(unique_named_work(&data, name))
+}
+
+fn unique_named_work(response: &Value, name: &str) -> Option<String> {
+    let data = &response["data"];
+    let list = data["userWorksList"].as_array()?;
+    let total = ["total", "totalCount"]
+        .iter()
+        .find_map(|key| work_id(&data[*key])?.parse::<usize>().ok());
+    if list.len() >= 50 || total.is_some_and(|total| total > list.len()) {
+        return None;
+    }
+    let mut matches = list
+        .iter()
+        .filter(|item| item["worksName"].as_str() == Some(name));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    work_id(&first["worksId"])
+        .or_else(|| work_id(&first["id"]))
+        .map(Cow::into_owned)
+}
+
 struct SubmittedWork {
     id: String,
     temporary: bool,
@@ -210,7 +269,7 @@ pub(crate) fn submit_and_track(
     request_context: &mut RequestContext,
     works_name: &str,
     active: &dyn Fn() -> Result<bool>,
-    mark: &mut dyn FnMut(SubmitMark) -> Result<()>,
+    mark: &mut dyn FnMut(SubmitMark<'_>) -> Result<()>,
 ) -> Result<String> {
     let started = Instant::now();
     let mut name_filled = false;
@@ -227,7 +286,6 @@ pub(crate) fn submit_and_track(
         .to_owned()
         + "/";
     loop {
-        ensure!(active()?, "已停止生成");
         let responses = page.observed_json_with_request(
             &["POST"],
             |url| {
@@ -240,12 +298,14 @@ pub(crate) fn submit_and_track(
             request_context.observe(request);
             if let Some(work) = works_id_from_response(url, body) {
                 if !work.temporary {
+                    mark(SubmitMark::Confirmed(&work.id))?;
                     let _ = page.eval(&format!("({CLOSE_MODALS})()"));
                     return Ok(work.id);
                 }
                 temporary_id_observed = true;
             }
         }
+        ensure!(active()?, "已停止生成");
         let state = page
             .eval(&format!("({PROBE_STATE})()"))?
             .as_object()
@@ -275,12 +335,19 @@ pub(crate) fn submit_and_track(
             && click("继续提交")
             && let Some(button) = modal_button(page, "继续提交")?
         {
-            mark(SubmitMark::MaySubmit)?;
-            page.click_expression(&button)?;
+            page.click_with_boundary(&button, |_| {
+                ensure!(active()?, "已停止生成");
+                mark(SubmitMark::MaySubmit)
+            })?;
             warning_clicked = true;
             continue;
         }
-        if !settings_open && confirmations == 0 && !temporary_id_observed && click("确认合成") {
+        if !settings_open
+            && confirmations == 0
+            && !temporary_id_observed
+            && click("确认合成")
+            && !page.awaiting_observed_response()
+        {
             mark(SubmitMark::SettingsOpen)?;
             settings_open = true;
         }
@@ -354,8 +421,10 @@ pub(crate) fn submit_and_track(
             && click("确认合成")
             && let Some(button) = modal_button(page, "确认合成")?
         {
-            mark(SubmitMark::MaySubmit)?;
-            page.click_expression(&button)?;
+            page.click_with_boundary(&button, |_| {
+                ensure!(active()?, "已停止生成");
+                mark(SubmitMark::MaySubmit)
+            })?;
             confirmations += 1;
         }
         let timeout = if cfg!(test) {
@@ -388,6 +457,7 @@ fn wait_for_audio_url(
     ensure!(active()?, "已停止生成");
     let started = Instant::now();
     let mut page_index = 1;
+    let mut last_direct_probe = None;
     loop {
         ensure!(active()?, "已停止生成");
         // 作品列表先按精确 worksId 找记录；列表有记录但音频地址还没补齐时，
@@ -422,14 +492,20 @@ fn wait_for_audio_url(
                     })
                 })
         });
-        if let Some(item) = matched {
-            if let Some(url) = item
-                .get("audioUrl")
+        if let Some(url) = matched.and_then(|item| {
+            item.get("audioUrl")
                 .and_then(Value::as_str)
                 .filter(|url| !url.is_empty())
-            {
-                return Ok(url.to_owned());
-            }
+        }) {
+            return Ok(url.to_owned());
+        }
+        // The work can be available by ID while the list is still updating.
+        if matched.is_some()
+            || (page_index == 1
+                && last_direct_probe
+                    .is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(10)))
+        {
+            last_direct_probe = Some(Instant::now());
             match signed_url(page, request_context, sign_url, works_id) {
                 Ok(Some(url)) => return Ok(url),
                 Err(error) if error.is::<LoginExpired>() || page.browser_closed() => {
@@ -687,6 +763,7 @@ fn download(
         super::catalog::looks_like_mp3(&head),
         "讯飞下载内容不是 MP3"
     );
+    staged.as_file().sync_all()?;
     staged.persist(path)?;
     Ok(())
 }
@@ -982,6 +1059,32 @@ mod tests {
                 &json!({"code":200,"data":{"worksId":"old"}}),
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn recovers_a_submission_only_from_one_exact_work_name() {
+        let response = |list| json!({"data":{"userWorksList":list}});
+        let record = |id, name| json!({"id": id, "worksName": name});
+        let target = "wordtts_abc";
+        assert_eq!(
+            unique_named_work(
+                &response(vec![record(1, "wordtts_abcd"), record(2, target)]),
+                target
+            )
+            .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            unique_named_work(&response(vec![record(1, "wordtts_abcd")]), target),
+            None
+        );
+        assert_eq!(
+            unique_named_work(
+                &response(vec![record(1, target), record(2, target)]),
+                target
+            ),
+            None
         );
     }
 }

@@ -361,13 +361,13 @@ fn imports_real_documents_and_restores_history() -> Result<()> {
     Ok(())
 }
 
-// 复现样例：Reading Plus 直接跟在语篇跟读文章之后，
+// 用户报障的真实文档：Reading Plus 直接跟在语篇跟读文章之后，
 // 必须整篇导入为独立章节，正文、译文和原文段落都不能少。
 #[test]
-fn imports_unit6_fixture_with_reading_plus_chapter() -> Result<()> {
+fn imports_reported_unit6_document_with_reading_plus_chapter() -> Result<()> {
     let server = Server::start()?;
-    let name = "课文跟读-7上-Unit6 Reading Practice.docx";
-    let bytes = fs::read(sample(&format!("regression/{name}")))?;
+    let name = "课文跟读-7上-Unit6 A Day in the Life.docx";
+    let bytes = fs::read(sample(&format!("reported/{name}")))?;
     let job = server.import_bytes(name, &bytes)?;
     let review = job.manuscript.review.as_ref().unwrap();
     assert_eq!(review.kind, ReviewKind::Textbook);
@@ -378,9 +378,9 @@ fn imports_unit6_fixture_with_reading_plus_chapter() -> Result<()> {
             .map(|group| group.title.as_str())
             .collect::<Vec<_>>(),
         [
-            "Unit 6 Reading Practice / Section A",
-            "Unit 6 Reading Practice / Section B",
-            "Unit 6 Reading Practice / Reading Plus",
+            "Unit 6 A Day in the Life / Section A",
+            "Unit 6 A Day in the Life / Section B",
+            "Unit 6 A Day in the Life / Reading Plus",
         ]
     );
     let reading_plus = review.groups.last().unwrap();

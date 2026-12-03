@@ -1,16 +1,15 @@
 //! 将透明提示面板放在受控浏览器的普通窗口层。父进程通过管道控制显示和退出。
 //! 只有同一浏览器进程的主窗口唯一可定位时才绘制。
 
-use std::io::{BufRead, stdin};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use objc2::{MainThreadMarker, rc::Retained, rc::autoreleasepool};
+use objc2::{MainThreadMarker, msg_send, rc::Retained, rc::autoreleasepool, runtime::Bool};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSPanel, NSScreen,
-    NSWindowAnimationBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowAnimationBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
@@ -22,37 +21,20 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSDate, NSRunLoop};
 use objc2_quartz_core::{CALayer, CATransaction};
 
+use super::curtain::{Curtain, color};
+use super::track::{BORDER, HALO};
+use super::{CommandLine, read_commands};
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 
-const TICK: Duration = Duration::from_millis(40);
+const WINDOW_TICK: Duration = Duration::from_millis(40);
+const ANIMATION_TICK: Duration = Duration::from_millis(16);
 const GLOW_MARGIN: f64 = 16.0;
 const CORNER_RADIUS: f64 = 12.0;
-// 与视觉规范一致：主色 #096AFF、夜间焦点环 #9CC6FF，柔光取两者之间。
-const BORDER_RGBA: (f64, f64, f64, f64) = (0.035, 0.416, 1.0, 0.90);
-const GLOW_RGBA: (f64, f64, f64, f64) = (0.302, 0.565, 1.0, 1.0);
-const LINE_RGBA: (f64, f64, f64, f64) = (0.612, 0.776, 1.0, 0.95);
 
 type WindowInfo = CFDictionary<CFString, CFType>;
-
-/// 父进程经 stdin 下发的控制命令。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Command {
-    Show,
-    Hide,
-    Quit,
-}
-
-/// 只认小写协议行；空行与未知行忽略，保持向前兼容。
-fn parse_command(line: &str) -> Option<Command> {
-    match line.trim() {
-        "show" => Some(Command::Show),
-        "hide" => Some(Command::Hide),
-        "quit" => Some(Command::Quit),
-        _ => None,
-    }
-}
 
 /// CGWindowList 顺序里的一个窗口（front-to-back）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,46 +87,58 @@ pub fn run(pid: u32) -> Result<()> {
     let main_thread = MainThreadMarker::new().context("窗口光效需要在 macOS 主线程启动")?;
     let commands = read_commands();
     let mut glow = WindowGlow::new(main_thread, i64::from(pid))?;
-    let mut desired = false;
+    let mut desired = None;
     let mut reported = false;
+    let mut started = Instant::now();
+    let mut last_sync = None;
     loop {
         loop {
             match commands.try_recv() {
-                Ok(Command::Show) => desired = true,
-                Ok(Command::Hide) => {
-                    desired = false;
+                Ok(CommandLine::Show { animated }) => {
+                    let reduced: Bool = unsafe {
+                        msg_send![
+                            &*NSWorkspace::sharedWorkspace(),
+                            accessibilityDisplayShouldReduceMotion
+                        ]
+                    };
+                    let mode = Some(animated && !reduced.as_bool());
+                    if desired != mode {
+                        desired = mode;
+                        started = Instant::now();
+                        last_sync = None;
+                    }
+                }
+                Ok(CommandLine::Hide) => {
+                    desired = None;
                     glow.hide();
                 }
-                Ok(Command::Quit) => return Ok(()),
+                Ok(CommandLine::Quit) => return Ok(()),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        autoreleasepool(|_| glow.sync(desired));
+        if last_sync.is_none_or(|instant: Instant| instant.elapsed() >= WINDOW_TICK) {
+            autoreleasepool(|_| glow.sync(desired));
+            last_sync = Some(Instant::now());
+        }
         if glow.visible != reported {
             reported = glow.visible;
             super::report_visibility(reported)?;
         }
-        pump_appkit();
+        let tick = if desired == Some(true)
+            && let Some(bounds) = glow.shown_bounds
+        {
+            autoreleasepool(|_| {
+                glow.curtain
+                    .advance(bounds.size, CORNER_RADIUS, started.elapsed().as_secs_f64());
+                CATransaction::flush();
+            });
+            ANIMATION_TICK
+        } else {
+            WINDOW_TICK
+        };
+        pump_appkit(tick);
     }
-}
-
-/// 读取线程只解析协议并转发；EOF 时丢弃 sender，让主循环自然退出。
-fn read_commands() -> Receiver<Command> {
-    let (sender, receiver) = channel();
-    thread::spawn(move || {
-        for line in stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            let Some(command) = parse_command(&line) else {
-                continue;
-            };
-            let quit = command == Command::Quit;
-            if sender.send(command).is_err() || quit {
-                return;
-            }
-        }
-    });
-    receiver
 }
 
 struct WindowGlow {
@@ -152,9 +146,10 @@ struct WindowGlow {
     pid: i64,
     panel: Retained<NSPanel>,
     halo: Retained<CALayer>,
-    line: Retained<CALayer>,
+    curtain: Curtain,
     visible: bool,
     shown_bounds: Option<CGRect>,
+    animated: bool,
 }
 
 struct Placement {
@@ -195,43 +190,51 @@ impl WindowGlow {
 
         let halo = CALayer::layer();
         halo.setCornerRadius(CORNER_RADIUS);
-        halo.setBorderWidth(2.8);
-        halo.setBorderColor(Some(&color(BORDER_RGBA).CGColor()));
-        halo.setShadowColor(Some(&color(GLOW_RGBA).CGColor()));
-        halo.setShadowOpacity(0.95);
+        halo.setBorderWidth(1.25);
+        halo.setBorderColor(Some(&color(BORDER, 0.70).CGColor()));
+        halo.setShadowColor(Some(&color(HALO, 1.0).CGColor()));
+        halo.setShadowOpacity(0.74);
         halo.setShadowOffset(CGSize::ZERO);
         halo.setShadowRadius(7.5);
         layer.addSublayer(&halo);
 
-        let line = CALayer::layer();
-        line.setCornerRadius(CORNER_RADIUS - 0.6);
-        line.setBorderWidth(1.25);
-        line.setBorderColor(Some(&color(LINE_RGBA).CGColor()));
-        layer.addSublayer(&line);
+        let curtain = Curtain::new(&layer);
 
         Ok(Self {
             main_thread,
             pid,
             panel,
             halo,
-            line,
+            curtain,
             visible: false,
             shown_bounds: None,
+            animated: false,
         })
     }
 
-    fn sync(&mut self, desired: bool) {
-        if !desired {
+    fn sync(&mut self, desired: Option<bool>) {
+        let Some(animated) = desired else {
             self.hide();
             return;
-        }
+        };
         let Some(placement) = self.lookup() else {
             self.hide();
             return;
         };
+        let resized = self
+            .shown_bounds
+            .is_none_or(|bounds| bounds.size != placement.bounds.size);
         if self.shown_bounds != Some(placement.bounds) {
             self.align(placement.bounds);
             self.shown_bounds = Some(placement.bounds);
+        }
+        if resized || self.animated != animated {
+            let frame = CGRect::new(
+                CGPoint::new(GLOW_MARGIN, GLOW_MARGIN),
+                placement.bounds.size,
+            );
+            self.curtain.configure(frame, CORNER_RADIUS, animated);
+            self.animated = animated;
         }
         if !self.visible || !placement.directly_above {
             // 始终紧贴浏览器窗口上方，其他应用前层窗口可以覆盖两者。
@@ -248,6 +251,7 @@ impl WindowGlow {
     fn hide(&mut self) {
         self.shown_bounds = None;
         if std::mem::replace(&mut self.visible, false) {
+            self.curtain.stop();
             self.panel.orderOut(None);
             CATransaction::flush();
         }
@@ -277,11 +281,6 @@ impl WindowGlow {
             CGPoint::new(GLOW_MARGIN, GLOW_MARGIN),
             bounds.size,
         ));
-        let line_inset = GLOW_MARGIN + 0.7;
-        self.line.setFrame(CGRect::new(
-            CGPoint::new(line_inset, line_inset),
-            CGSize::new(bounds.size.width - 1.4, bounds.size.height - 1.4),
-        ));
         CATransaction::commit();
     }
 }
@@ -291,10 +290,6 @@ impl Drop for WindowGlow {
         self.panel.orderOut(None);
         CATransaction::flush();
     }
-}
-
-fn color((red, green, blue, alpha): (f64, f64, f64, f64)) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, alpha)
 }
 
 fn display_top(main_thread: MainThreadMarker) -> f64 {
@@ -350,13 +345,13 @@ fn window_number_value(info: &WindowInfo, key: &CFString) -> Option<i64> {
     info.get(key)?.downcast::<CFNumber>().ok()?.as_i64()
 }
 
-fn pump_appkit() {
+fn pump_appkit(tick: Duration) {
     let start = Instant::now();
     autoreleasepool(|_| {
         NSRunLoop::currentRunLoop()
-            .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(TICK.as_secs_f64()));
+            .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(tick.as_secs_f64()));
     });
-    if let Some(remaining) = TICK.checked_sub(start.elapsed()) {
+    if let Some(remaining) = tick.checked_sub(start.elapsed()) {
         thread::sleep(remaining);
     }
 }

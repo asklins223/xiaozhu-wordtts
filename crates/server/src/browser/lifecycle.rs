@@ -5,7 +5,7 @@
 //! 浏览器。外部已有浏览器（通过 DevTools 端口附着的实例）从不登记。
 
 use std::collections::BTreeMap;
-use std::process::{Child, ChildStdin, ChildStdout, Command};
+use std::process::{Child, ChildStdin, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -123,14 +123,6 @@ impl BrowserProcess {
     pub(super) fn take_stdin(&self) -> Option<ChildStdin> {
         match &mut *self.lock() {
             Process::Child(child) => child.stdin.take(),
-            #[cfg(target_os = "macos")]
-            Process::Application(_) => None,
-        }
-    }
-
-    pub(super) fn take_stdout(&self) -> Option<ChildStdout> {
-        match &mut *self.lock() {
-            Process::Child(child) => child.stdout.take(),
             #[cfg(target_os = "macos")]
             Process::Application(_) => None,
         }

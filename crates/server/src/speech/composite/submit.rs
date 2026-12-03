@@ -7,13 +7,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::page;
 use super::plan::Work;
+use crate::speech::{sha256_file, xunfei};
 use crate::store::{Store, read_json, write_json};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -21,6 +22,8 @@ struct PendingWork {
     works_id: String,
     #[serde(default)]
     submission_uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_sha256: Option<String>,
 }
 
 fn pending_path(root: &Path) -> PathBuf {
@@ -82,38 +85,34 @@ pub(crate) fn clear_pending(root: &Path, work_ids: &[String]) -> Result<()> {
     save_pending(root, &pending)
 }
 
-pub(crate) struct MergedWork {
-    pub audio: Option<PathBuf>,
-    pub error: Option<String>,
-}
-
-/// 页面提交/下载的可复现失败最多重试三次，指数退避；已点击生成但未拿到
-/// worksId 的错误不允许自动重试，避免重复计费。
+/// 下载重试使用同一平台编号。
 fn with_retries<T>(
     attempts: usize,
     backoff: Duration,
+    active: &dyn Fn() -> Result<bool>,
     mut op: impl FnMut(usize) -> Result<T>,
 ) -> Result<T> {
-    let attempts = attempts.max(1);
-    let mut last = None;
-    for attempt in 1..=attempts {
+    let mut attempt = 1;
+    loop {
+        ensure!(active()?, "已停止生成");
         match op(attempt) {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                if uncertain_submission(&error) || attempt == attempts {
-                    return Err(error);
-                }
-                last = Some(error);
-                std::thread::sleep(backoff * attempt as u32);
-            }
+            Err(_) if attempt < attempts => wait_to_retry(backoff * attempt as u32, active)?,
+            result => return result,
         }
+        attempt += 1;
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("重试未执行")))
 }
 
-fn uncertain_submission(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}");
-    text.contains("请勿直接重复提交") || text.contains("未确认 worksId")
+fn wait_to_retry(delay: Duration, active: &dyn Fn() -> Result<bool>) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        ensure!(active()?, "已停止生成");
+        let remaining = delay.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
 }
 
 fn retryable_prepare(error: &anyhow::Error) -> bool {
@@ -136,7 +135,7 @@ fn retryable_prepare(error: &anyhow::Error) -> bool {
         .any(|needle| text.contains(needle))
 }
 
-/// 提交并下载所有合并作品；单个作品失败不阻断其它作品。
+/// 顺序操作同一个编辑器。已有回执的作品在其余作品提交期间可继续在讯飞合成。
 pub(crate) fn synthesize(
     store: &Store,
     job_id: Uuid,
@@ -145,139 +144,194 @@ pub(crate) fn synthesize(
     merged_dir: &Path,
     active: &dyn Fn() -> Result<bool>,
     progress: &mut dyn FnMut(f64, String),
-) -> Result<Vec<MergedWork>> {
+) -> Result<Vec<Result<PathBuf>>> {
     ensure!(!works.is_empty(), "没有需要生成的作品");
     fs::create_dir_all(merged_dir)?;
     let total = works.len();
-    let root = store.root.clone();
-    let mut results = Vec::with_capacity(total);
-    let mut seen_works = HashSet::new();
+    let root = &store.root;
+    let mut pending = load_pending(root)?;
+    let keys = works
+        .iter()
+        .map(|work| submission_key(job_id, generation, work))
+        .collect::<Vec<_>>();
+    for (work, key) in works.iter().zip(&keys) {
+        if !pending
+            .get(key)
+            .is_some_and(|entry| entry.submission_uncertain)
+        {
+            continue;
+        }
+        ensure!(active()?, "已停止生成");
+        progress(0.0, format!("正在核对讯飞作品「{}」", work.name));
+        let found = xunfei::with_page(root, job_id, active, |page, context| {
+            xunfei::lookup_work_by_name(page, context, &work.name)
+        });
+        if let Ok(Some(id)) = found {
+            pending.insert(
+                key.clone(),
+                PendingWork {
+                    works_id: id,
+                    ..Default::default()
+                },
+            );
+            save_pending(root, &pending)?;
+        }
+    }
+    let mut can_submit = !keys.iter().any(|key| {
+        pending
+            .get(key)
+            .is_some_and(|entry| entry.submission_uncertain)
+    });
+    let mut submitted = Vec::with_capacity(total);
     for (index, work) in works.iter().enumerate() {
         ensure!(active()?, "已停止生成");
-        let merged = merged_dir.join(format!("{}.mp3", work.id.replace(':', "-")));
-        let key = submission_key(job_id, generation, work);
-        let mut pending = load_pending(&root)?;
-        let works_id = match pending.get(&key) {
-            Some(entry) if entry.submission_uncertain => {
-                bail!(
-                    "合并作品「{}」未确认 worksId，请先在讯飞作品页核对，避免重复计费",
-                    work.name
-                )
-            }
-            Some(entry) if !entry.works_id.is_empty() => entry.works_id.clone(),
+        let key = &keys[index];
+        let result = match pending.get(key) {
+            Some(entry) if entry.submission_uncertain => Err(anyhow!(
+                "合并作品「{}」未确认 worksId，请先在讯飞作品页核对，避免重复计费",
+                work.name
+            )),
+            Some(entry) if !entry.works_id.is_empty() => Ok(entry.works_id.clone()),
+            _ if !can_submit => Err(anyhow!("批次中的其他作品需要处理，当前作品尚未提交")),
             _ => {
-                let label = format!("{}（{} 段）", "正在准备合并作品", work.items.len());
                 progress(
-                    index as f64 / total as f64,
-                    format!("{label} {}", index + 1),
+                    index as f64 / total as f64 * 0.55,
+                    format!(
+                        "正在准备合并作品 {}/{}（{} 段）",
+                        index + 1,
+                        total,
+                        work.items.len()
+                    ),
                 );
-                let mut submission_started = false;
-                let mut attempt = 0;
-                let works_id = loop {
-                    let result = crate::speech::xunfei::with_page(
-                        &root,
-                        job_id,
-                        active,
-                        |page, request_context| {
-                            page::prepare_and_submit(
-                                page,
-                                request_context,
-                                work,
-                                active,
-                                |phase| {
-                                    let may_submit = phase == page::SubmitMark::MaySubmit;
-                                    if may_submit == submission_started {
-                                        return Ok(());
-                                    }
-                                    if may_submit {
-                                        pending.insert(
-                                            key.clone(),
-                                            PendingWork {
-                                                works_id: String::new(),
-                                                submission_uncertain: true,
-                                            },
-                                        );
-                                    } else {
-                                        pending.remove(&key);
-                                    }
-                                    save_pending(&root, &pending)?;
-                                    submission_started = may_submit;
-                                    Ok(())
-                                },
-                                &mut |fraction, label| {
-                                    progress((index as f64 + fraction * 0.7) / total as f64, label);
-                                },
-                            )
-                        },
-                    );
-                    match result {
-                        Ok(id) => break id,
-                        Err(error)
-                            if !submission_started && attempt < 3 && retryable_prepare(&error) =>
-                        {
-                            attempt += 1;
-                            std::thread::sleep(Duration::from_secs(2 * attempt as u64));
-                        }
-                        Err(error) if submission_started => {
-                            let message = format!("「{}」的提交结果待核对：{error}", work.name);
-                            return Err(error.context(message));
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                pending.insert(
+                submit_work(
+                    root,
+                    job_id,
+                    &mut pending,
                     key,
-                    PendingWork {
-                        works_id: works_id.clone(),
-                        submission_uncertain: false,
+                    work,
+                    active,
+                    &mut |fraction, label| {
+                        progress((index as f64 + fraction) / total as f64 * 0.55, label);
                     },
-                );
-                save_pending(&root, &pending)?;
-                works_id
+                )
             }
         };
-        ensure!(
-            seen_works.insert(works_id.clone()),
-            "批次内出现重复 worksId，已停止下载以避免音频错配"
-        );
+        can_submit &= result.is_ok();
+        submitted.push(result);
+    }
+
+    let mut seen = HashSet::new();
+    let duplicates = submitted
+        .iter()
+        .filter_map(|result| result.as_ref().ok())
+        .filter(|id| !seen.insert(*id))
+        .collect::<HashSet<_>>();
+    let mut results = Vec::with_capacity(total);
+    for (index, (work, submission)) in works.iter().zip(&submitted).enumerate() {
         ensure!(active()?, "已停止生成");
+        let works_id = match submission {
+            Err(error) => {
+                results.push(Err(anyhow!("{error:#}")));
+                continue;
+            }
+            Ok(id) if duplicates.contains(id) => {
+                results.push(Err(anyhow!(
+                    "批次内出现重复 worksId {id}，无法确认本作品的音频"
+                )));
+                continue;
+            }
+            Ok(id) => id,
+        };
+        let merged = merged_dir.join(format!("{}.mp3", work.id.replace(':', "-")));
+        let entry = pending.get(&keys[index]).context("缺少讯飞作品回执")?;
+        if entry
+            .merged_sha256
+            .as_ref()
+            .is_some_and(|expected| sha256_file(&merged).is_ok_and(|actual| &actual == expected))
+        {
+            results.push(Ok(merged));
+            continue;
+        }
         progress(
-            (index as f64 + 0.75) / total as f64,
-            format!("正在下载合并作品 {}/{}", index + 1, total),
+            0.55 + index as f64 / total as f64 * 0.45,
+            format!("正在等待或下载合并作品 {}/{}", index + 1, total),
         );
-        let result = with_retries(3, Duration::from_secs(2), |_| {
-            ensure!(active()?, "已停止生成");
-            // An expired session or a closed browser can be reopened between
-            // attempts. Keep using the recorded worksId after signing in again.
-            crate::speech::xunfei::with_page(&root, job_id, active, |page, request_context| {
-                crate::speech::xunfei::download_work_audio(
-                    page,
-                    request_context,
-                    &works_id,
-                    &merged,
-                    active,
-                )
+        let result = with_retries(3, Duration::from_secs(2), active, |_| {
+            xunfei::with_page(root, job_id, active, |page, request_context| {
+                xunfei::download_work_audio(page, request_context, works_id, &merged, active)
             })
         });
-        results.push(match result {
-            Ok(()) => {
-                progress(
-                    (index + 1) as f64 / total as f64,
-                    format!("已下载合并作品 {}/{}", index + 1, total),
-                );
-                MergedWork {
-                    audio: Some(merged),
-                    error: None,
-                }
-            }
-            Err(error) => MergedWork {
-                audio: None,
-                error: Some(format!("{error:#}")),
-            },
-        });
-        ensure!(active()?, "已停止生成");
+        results.push(result.and_then(|()| {
+            pending
+                .get_mut(&keys[index])
+                .context("缺少讯飞作品回执")?
+                .merged_sha256 = Some(sha256_file(&merged)?);
+            save_pending(root, &pending)?;
+            Ok(merged)
+        }));
     }
     Ok(results)
+}
+
+fn submit_work(
+    root: &Path,
+    job_id: Uuid,
+    pending: &mut BTreeMap<String, PendingWork>,
+    key: &str,
+    work: &Work,
+    active: &dyn Fn() -> Result<bool>,
+    progress: &mut dyn FnMut(f64, String),
+) -> Result<String> {
+    for attempt in 1..=4 {
+        ensure!(active()?, "已停止生成");
+        let result = xunfei::with_page(root, job_id, active, |page, request_context| {
+            if attempt > 1 {
+                xunfei::reload_editor(page, job_id, active)?;
+            }
+            page::prepare_and_submit(
+                page,
+                request_context,
+                work,
+                active,
+                |phase| {
+                    match phase {
+                        page::SubmitMark::SettingsOpen if pending.remove(key).is_some() => {}
+                        page::SubmitMark::MaySubmit if !pending.contains_key(key) => {
+                            pending.insert(
+                                key.into(),
+                                PendingWork {
+                                    submission_uncertain: true,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        page::SubmitMark::Confirmed(id) => {
+                            pending.insert(
+                                key.into(),
+                                PendingWork {
+                                    works_id: id.into(),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        _ => return Ok(()),
+                    }
+                    save_pending(root, pending)
+                },
+                progress,
+            )
+        });
+        match result {
+            Err(error) if pending.contains_key(key) => {
+                return Err(error.context(format!("「{}」的提交结果待核对", work.name)));
+            }
+            Err(error) if attempt < 4 && retryable_prepare(&error) => {
+                wait_to_retry(Duration::from_secs(2 * attempt), active)?;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("每次提交都有终止结果")
 }
 
 #[cfg(test)]
@@ -287,7 +341,7 @@ mod retry_tests {
     #[test]
     fn retries_until_success() {
         let mut calls = 0;
-        let value = with_retries(3, Duration::ZERO, |_| {
+        let value = with_retries(3, Duration::ZERO, &|| Ok(true), |_| {
             calls += 1;
             if calls < 3 {
                 anyhow::bail!("页面尚未就绪");
@@ -300,20 +354,21 @@ mod retry_tests {
     }
 
     #[test]
-    fn stops_when_submission_is_uncertain() {
-        let mut calls = 0;
-        let result: Result<()> = with_retries(3, Duration::ZERO, |_| {
-            calls += 1;
-            anyhow::bail!("讯飞已点击生成但未拿到 worksId，请勿直接重复提交")
-        });
+    fn download_backoff_stops_when_the_job_is_cancelled() {
+        let calls = std::cell::Cell::new(0);
+        let result: Result<()> =
+            with_retries(3, Duration::from_secs(20), &|| Ok(calls.get() == 0), |_| {
+                calls.set(calls.get() + 1);
+                anyhow::bail!("下载失败")
+            });
         assert!(result.is_err());
-        assert_eq!(calls, 1);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
     fn gives_up_after_attempts() {
         let mut calls = 0;
-        let result: Result<()> = with_retries(2, Duration::ZERO, |_| {
+        let result: Result<()> = with_retries(2, Duration::ZERO, &|| Ok(true), |_| {
             calls += 1;
             anyhow::bail!("下载失败")
         });

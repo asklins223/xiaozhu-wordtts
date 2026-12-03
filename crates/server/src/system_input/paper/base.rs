@@ -1,16 +1,18 @@
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use wordtts_protocol::{PaperCategory, PaperConfig};
 
-use crate::browser::Page;
+use crate::browser::{Page, text_control};
+use crate::system_input::form;
 
-use super::{field_component, fill_labeled_input, wait_for_expression};
+use super::{
+    NEXT_TO_CONTENT, field_component, fill_labeled_input, labeled_input, wait_for_expression,
+};
 
 pub(super) fn fill(page: &mut Page<'_>, config: &PaperConfig) -> Result<()> {
     select_one(page, "试卷分类", config.category.label())?;
-    fill_labeled_input(page, "试卷名称", &config.name)?;
+    ensure_title(page, &config.name)?;
     select_option(page, "省份", &config.province_label, &config.province_id)?;
     select_option(page, "城市", &config.city_label, &config.city_id)?;
     select_districts(page, config)?;
@@ -33,12 +35,17 @@ pub(super) fn fill(page: &mut Page<'_>, config: &PaperConfig) -> Result<()> {
 }
 
 pub(super) fn select_template(page: &mut Page<'_>, config: &PaperConfig) -> Result<()> {
-    const SEARCH: &str = r#"Array.from(document.querySelectorAll('input[placeholder="搜索题型模板..."],input[placeholder="搜索试卷模板..."]')).find(el => el.getBoundingClientRect().width > 0)"#;
+    const SEARCH: &str = r#"Array.from(document.querySelectorAll('input[placeholder^="搜索题型模板"],input[placeholder^="搜索试卷模板"]')).find(el => el.getBoundingClientRect().width > 0 && getComputedStyle(el).visibility === 'visible')"#;
     let name = &config.template_name;
     let name_json = serde_json::to_string(name)?;
     let id_json = serde_json::to_string(&config.template_id)?;
     let same_name = format!(
-        "Array.from(document.querySelectorAll('.cardContent')).filter(card => card.getBoundingClientRect().width > 0 && card.getBoundingClientRect().height > 0 && card.querySelector('.nameFont')?.textContent.trim() === {name_json})"
+        r#"(() => {{
+            const normalize = value => String(value ?? '').replace(/\s+/g, '').toLowerCase();
+            return Array.from(document.querySelectorAll('.cardContent')).filter(card => card.getBoundingClientRect().width > 0
+                && card.getBoundingClientRect().height > 0 && getComputedStyle(card).visibility === 'visible'
+                && normalize(card.querySelector('.nameFont')?.textContent) === normalize({name_json}));
+        }})()"#
     );
     let card = format!(
         r#"(() => {{
@@ -55,7 +62,7 @@ pub(super) fn select_template(page: &mut Page<'_>, config: &PaperConfig) -> Resu
         Duration::from_secs(20),
     )
     .with_context(|| format!("页面未加载题型模板「{name}」"))?;
-    if page.eval(&format!("!!({SEARCH})"))?.as_bool() == Some(true) {
+    if page.eval(&format!("!({card}) && !!({SEARCH})"))?.as_bool() == Some(true) {
         page.fill_expression(SEARCH, name)?;
         let search_icon =
             format!("({SEARCH})?.closest('.inputBack')?.querySelector('img.cursor-pointer')");
@@ -65,16 +72,8 @@ pub(super) fn select_template(page: &mut Page<'_>, config: &PaperConfig) -> Resu
             page.press_enter()?;
         }
     }
-    wait_for_expression(
-        page,
-        &format!("({same_name}).length > 0"),
-        Duration::from_secs(20),
-    )
-    .with_context(|| format!("未找到题型模板「{name}」"))?;
-    ensure!(
-        page.eval(&format!("!!({card})"))?.as_bool() == Some(true),
-        "模板「{name}」在平台中重名或编号已变更，请重新同步模板"
-    );
+    wait_for_expression(page, &card, Duration::from_secs(20))
+        .with_context(|| format!("未找到唯一匹配的模板「{name}」，请核对平台模板"))?;
     let control = format!(
         r#"(() => {{
             const card = ({card});
@@ -89,19 +88,44 @@ pub(super) fn select_template(page: &mut Page<'_>, config: &PaperConfig) -> Resu
             return card;
         }})()"#
     );
-    page.click_expression(&control)?;
+    let next = text_control(NEXT_TO_CONTENT)?;
+    let next_was_enabled = page.eval(&format!("!!({next})"))?.as_bool() == Some(true);
+    let selected = format!(
+        r#"(() => {{
+            const card = ({card});
+            const selected = '.is-selected,.isSelected,.is-checked,.active,.selected,[aria-selected="true"],[aria-checked="true"],[data-selected="true"],input:checked';
+            return !!card && (card.matches(selected) || !!card.querySelector(selected));
+        }})()"#
+    );
+    if page.eval(&selected)?.as_bool() != Some(true) {
+        page.click_expression(&control)
+            .with_context(|| format!("无法选择题型模板「{name}」"))?;
+    }
     wait_for_expression(
         page,
-        &format!(
-            r#"(() => {{
-                const card = ({card});
-                const selected = '.is-selected,.isSelected,.is-checked,.active,[aria-selected="true"],[aria-checked="true"],input:checked';
-                return !!card && (card.matches(selected) || !!card.querySelector(selected));
-            }})()"#
-        ),
+        &format!("({selected}) || (!{next_was_enabled} && !!({card}) && !!({next}))"),
         Duration::from_secs(10),
     )
     .with_context(|| format!("题型模板「{name}」未选中"))
+}
+
+pub(super) fn ensure_title(page: &mut Page<'_>, name: &str) -> Result<()> {
+    let labeled = labeled_input(&["试卷名称"], 0);
+    let input = format!(
+        r#"Array.from(document.querySelectorAll('input[placeholder^="请输入完整试卷名称"]'))
+        .find(input => input.getClientRects().length && getComputedStyle(input).visibility === 'visible') || ({labeled})"#
+    );
+    wait_for_expression(page, &input, Duration::from_secs(10))?;
+    let value = format!("({input})?.value");
+    if page.eval(&value)?.as_str() != Some(name) {
+        page.fill_expression(&input, name)?;
+        page.press_tab()?;
+        ensure!(
+            page.eval(&value)?.as_str() == Some(name),
+            "填写试卷名称后回读不一致"
+        );
+    }
+    Ok(())
 }
 
 fn select_one(page: &mut Page<'_>, label: &str, value: &str) -> Result<()> {
@@ -110,65 +134,10 @@ fn select_one(page: &mut Page<'_>, label: &str, value: &str) -> Result<()> {
 
 fn select_option(page: &mut Page<'_>, label: &str, value: &str, id: &str) -> Result<()> {
     let component = field_component(label);
-    page.click_expression(&component)?;
-    // 旧版打开下拉失败会再开一次；菜单挂载慢时单击会漏掉。
-    let option = match find_option(page, label, value, id) {
-        Ok(option) => option,
-        Err(first) => {
-            thread::sleep(Duration::from_millis(400));
-            page.click_expression(&component)?;
-            find_option(page, label, value, id).map_err(|_| first)?
-        }
-    };
-    page.click_expression(&option)?;
-    let value = serde_json::to_string(value)?;
-    let selected = format!("({component})?.innerText.includes({value}) || false");
-    wait_for_expression(page, &selected, Duration::from_secs(10))
-}
-
-fn find_option(page: &mut Page<'_>, label: &str, value: &str, id: &str) -> Result<String> {
-    let value_json = serde_json::to_string(value)?;
-    let id_json = serde_json::to_string(id)?;
-    // 旧版匹配是「去空白 + 大小写兜底的包含」，并带 data-value 编号优先；
-    // 重名时直接失败而不是随便点第一个。
-    let option = format!(
-        r#"(() => {{
-            const value = {value_json};
-            const id = {id_json};
-            const normalize = text => String(text || '').replace(/\s+/g, '').toLowerCase();
-            const visible = el => {{
-                const rect = el.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden'
-                    && !el.matches('[aria-disabled="true"],.is-disabled');
-            }};
-            const all = Array.from(document.querySelectorAll('.el-select-dropdown__item,[role="option"]')).filter(visible);
-            if (!all.length) return null;
-            const exact = all.filter(el => el.textContent.trim() === value);
-            const identified = id ? exact.filter(el => el.getAttribute('data-value') === id) : [];
-            if (identified.length === 1) return identified[0];
-            if (exact.length === 1 && (!id || !exact[0].hasAttribute('data-value'))) return exact[0];
-            const wanted = normalize(value);
-            const fuzzy = all.filter(el => {{
-                const text = normalize(el.textContent);
-                return text === wanted || (wanted.length >= 2 && text.includes(wanted));
-            }});
-            if (fuzzy.length === 1) return fuzzy[0];
-            return null;
-        }})()"#
-    );
-    wait_for_expression(
-        page,
-        &format!(
-            "!!(({option})) || Array.from(document.querySelectorAll('.el-select-dropdown__item,[role=\"option\"]')).some(el => {{ const rect = el.getBoundingClientRect(); return rect.width > 0 && rect.height > 0; }})"
-        ),
-        Duration::from_secs(15),
-    )
-    .with_context(|| format!("找不到{label}「{value}」的选项列表"))?;
-    ensure!(
-        page.eval(&format!("!!({option})"))?.as_bool() == Some(true),
-        "{label}「{value}」在平台中重名或编号已变更"
-    );
-    Ok(option)
+    wait_for_expression(page, &component, Duration::from_secs(10))
+        .with_context(|| format!("{label}下拉框未加载"))?;
+    form::select_option(page, &component, value, id)
+        .with_context(|| format!("选择{label}「{value}」失败"))
 }
 
 fn select_districts(page: &mut Page<'_>, config: &PaperConfig) -> Result<()> {
@@ -198,8 +167,10 @@ fn select_districts(page: &mut Page<'_>, config: &PaperConfig) -> Result<()> {
         .zip(&config.district_labels)
         .enumerate()
     {
-        page.click_expression(&component)?;
-        let option = find_option(page, LABEL, district, id)?;
+        form::open_dropdown(page, &component)?;
+        let option = form::dropdown_option(&component, district, id)?;
+        form::wait_for_option(page, &option)
+            .with_context(|| format!("找不到区县「{district}」"))?;
         page.click_expression(&option)?;
         wait_for_expression(
             page,

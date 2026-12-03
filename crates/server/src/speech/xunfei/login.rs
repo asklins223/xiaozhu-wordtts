@@ -20,11 +20,12 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(140);
 const PHONE: &str = "document.querySelector('#phone')";
 const CODE: &str = "document.querySelector('#validCode')";
 const SMS: &str = "document.querySelector('.h5_sms_code_btn')";
-const OPEN: &str = "exact('登录', 'button, a, [role=button]') || exact('登录/注册', 'button, a, [role=button], div')";
+const OPEN: &str = "exact(['登录', '立即登录', '登录/注册', '登录注册', '扫码登录', '手机号登录'], 'button, a, [role=button], div')";
 const PAGE_HELPERS: &str = r#"
     const visible = el => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
-    const exact = (text, selectors) => Array.from(document.querySelectorAll(selectors))
-        .find(el => visible(el) && el.textContent.trim() === text);
+    const exact = (labels, selectors) => Array.from(document.querySelectorAll(selectors))
+        .find(el => visible(el) && (el.tagName !== 'DIV' || !el.querySelector('button,a,[role=button]'))
+            && labels.includes(el.innerText?.replace(/\s+/g, '')));
 "#;
 
 static LOGIN: LoginHub = LoginHub {
@@ -122,31 +123,27 @@ struct ProviderPage {
     login_button: bool,
     phone_form: bool,
     editor: bool,
-    has_session: bool,
 }
 
 impl ProviderPage {
     fn authenticated(&self) -> bool {
-        self.editor && self.has_session && !self.login_button && !self.phone_form
+        self.editor && !self.login_button && !self.phone_form
     }
 }
 
 fn observe(page: &mut Page<'_>, origin: &str) -> Result<Option<ProviderPage>> {
-    let credentials = super::GET_CREDENTIALS;
     let expression = format!(
-        "(() => {{
+        r#"(() => {{
             if (location.origin !== {origin}) return null;
             {PAGE_HELPERS}
             const phone = {PHONE};
             const sms = {SMS};
-            const session = ({credentials})();
             return {{
                 login_button: visible({OPEN}),
                 phone_form: visible(phone) && visible({CODE}) && visible(sms),
-                editor: visible(document.querySelector('.ssml-editor')),
-                has_session: !!session.userId && !!session.sessid,
+                editor: document.readyState !== 'loading' && visible(document.querySelector('.ssml-editor[contenteditable="true"]')),
             }};
-        }})()"
+        }})()"#
     );
     page.clear_events();
     let value = page.eval(&expression)?;

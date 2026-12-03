@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Result, ensure};
 use oxml_layout::{Rect, Transform, walk};
@@ -20,7 +21,7 @@ use super::{ExtractedImage, MAX_XML_BYTES};
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const CJK: &str = "CJK";
 // Noto Sans CJK SC, Sans2.004. License: assets/fonts/NotoSansCJK-OFL.txt.
-const FALLBACK_CJK: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf");
+const FALLBACK_CJK_XZ: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf.xz");
 type CallerFonts = (
     Vec<(&'static str, Cow<'static, [u8]>)>,
     Vec<(String, &'static str)>,
@@ -94,10 +95,13 @@ pub fn render(
 }
 
 fn caller_fonts(path: &Path) -> Result<CallerFonts> {
-    Ok(select_fonts(declared_fonts(path)?, font_path))
+    select_fonts(declared_fonts(path)?, font_path)
 }
 
-fn select_fonts(names: BTreeSet<String>, locate: impl Fn(&str) -> Option<PathBuf>) -> CallerFonts {
+fn select_fonts(
+    names: BTreeSet<String>,
+    locate: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<CallerFonts> {
     let mut selected = BTreeMap::<&str, Vec<String>>::new();
     // Theme defaults and Word files without a font table still need a CJK fallback.
     selected.insert(CJK, Vec::new());
@@ -116,14 +120,26 @@ fn select_fonts(names: BTreeSet<String>, locate: impl Fn(&str) -> Option<PathBuf
         let bytes = if let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) {
             Cow::Owned(bytes)
         } else if family == CJK {
-            Cow::Borrowed(FALLBACK_CJK)
+            Cow::Borrowed(fallback_cjk()?)
         } else {
             continue;
         };
         fonts.push((family, bytes));
         aliases.extend(names.into_iter().map(|name| (name, family)));
     }
-    (fonts, aliases)
+    Ok((fonts, aliases))
+}
+
+fn fallback_cjk() -> Result<&'static [u8]> {
+    static FONT: OnceLock<io::Result<Vec<u8>>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let mut font = Vec::new();
+        xz2::read::XzDecoder::new(FALLBACK_CJK_XZ)
+            .read_to_end(&mut font)
+            .map(|_| font)
+    })
+    .as_deref()
+    .map_err(|error| anyhow::anyhow!("无法解压内置中文字体：{error}"))
 }
 
 fn declared_fonts(path: &Path) -> Result<BTreeSet<String>> {
@@ -587,7 +603,7 @@ mod tests {
 
     #[test]
     fn renders_mixed_chinese_and_symbols_without_any_system_font() -> Result<()> {
-        let (fonts, _) = select_fonts(BTreeSet::new(), |_| None);
+        let (fonts, _) = select_fonts(BTreeSet::new(), |_| None)?;
         let font_refs = fonts
             .iter()
             .map(|(name, data)| (*name, data.as_ref()))

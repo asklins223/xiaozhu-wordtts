@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 use wordtts_protocol::{Job, Stage, Voice};
 
+use crate::client::IncompatibleBackend;
 use crate::{Client, Desktop};
 
 mod check;
@@ -77,7 +78,19 @@ enum LaunchIssue {
     Resources,
     Key,
     RequiredUpdate(UpdateNotice),
-    Backend(String),
+    IncompatibleBackend,
+    Backend,
+}
+
+impl LaunchIssue {
+    fn backend(error: anyhow::Error) -> Self {
+        eprintln!("后端连接失败：{error:#}");
+        if error.is::<IncompatibleBackend>() {
+            Self::IncompatibleBackend
+        } else {
+            Self::Backend
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -339,9 +352,7 @@ impl Desktop {
             },
             |this, result, cx| match result {
                 Ok((client, recent)) => this.load_launch_voices(client, recent, cx),
-                Err(error) => {
-                    this.finish_launch(Outcome::Issue(LaunchIssue::Backend(error.to_string())))
-                }
+                Err(error) => this.finish_launch(Outcome::Issue(LaunchIssue::backend(error))),
             },
         );
     }
@@ -361,7 +372,7 @@ impl Desktop {
             |this, result, _| {
                 let outcome = match result {
                     Ok(session) => Outcome::Workspace(Box::new(session)),
-                    Err(error) => Outcome::Issue(LaunchIssue::Backend(error.to_string())),
+                    Err(error) => Outcome::Issue(LaunchIssue::backend(error)),
                 };
                 this.finish_launch(outcome);
             },

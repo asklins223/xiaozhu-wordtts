@@ -140,7 +140,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype6-dev pkg-config squashfs-tools
       - name: Download the Windows delta baseline
         id: baseline
         if: runner.os == 'Windows'
@@ -189,7 +189,7 @@ jobs:
           test -s "$dir/releases.${{ matrix.channel }}.json"
           test -n "$(find "$dir" -maxdepth 1 -name '*-full.nupkg' -print -quit)"
           case "${{ matrix.platform }}" in
-            macos) test -n "$(find "$dir" -maxdepth 1 -name '*.pkg' -print -quit)" ;;
+            macos) test -s "$dir/XiaozhuWordTTS-osx-Setup.dmg" ;;
             windows) test -s "$dir/XiaozhuWordTTS-win-Setup.exe" ;;
             linux) test -n "$(find "$dir" -maxdepth 1 -name '*.AppImage' -print -quit)" ;;
           esac

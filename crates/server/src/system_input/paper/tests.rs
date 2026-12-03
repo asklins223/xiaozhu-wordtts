@@ -442,13 +442,12 @@ fn enters_paper_through_mock_platform_and_captures_receipt() -> Result<()> {
             }
             if request.starts_with("GET /admin-api/system/paper/content/get") {
                 let after_save = server_saved.load(Ordering::Relaxed);
-                let content = if after_save {
-                    saved_choice_content()
+                let data = if after_save {
+                    json!({"paperId": 987654, "content": saved_choice_content()})
                 } else {
-                    String::new()
+                    serde_json::Value::Null
                 };
-                let body = json!({"code": 200, "data": {"paperId": 987654, "content": content}})
-                    .to_string();
+                let body = json!({"code": 200, "data": data}).to_string();
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -500,18 +499,24 @@ document.querySelector('#search').onclick=()=> {
 <div class="selectContent" onclick="if(!this.querySelector('.el-select-dropdown__item'))this.insertAdjacentHTML('beforeend','<div class=el-select onclick=event.stopPropagation()><div class=el-select-dropdown__item onclick=this.parentElement.parentElement.insertAdjacentText(\'beforeend\',this.textContent)>题型专项</div></div>')">试卷分类</div>
 <div class="inputContent"><span>试卷名称</span><input></div>
 <div class="selectContent" onclick="if(!this.querySelector('.el-select-dropdown__item'))this.insertAdjacentHTML('beforeend','<div class=el-select onclick=event.stopPropagation()><div class=el-select-dropdown__item onclick=this.parentElement.parentElement.insertAdjacentText(\'beforeend\',this.textContent)>湖北省</div></div>')">省份</div>
-<div class="selectContent" onclick="if(!this.querySelector('.el-select-dropdown__item'))this.insertAdjacentHTML('beforeend','<div class=el-select onclick=event.stopPropagation()><div class=el-select-dropdown__item onclick=this.parentElement.parentElement.insertAdjacentText(\'beforeend\',this.textContent)>武汉市</div></div>')">城市</div>
+<div class="selectContent">城市<div class="el-select" id="city" aria-controls="city-options">请选择</div></div><div id="city-options"></div>
 <div class="selectContent" onclick="if(!this.querySelector('.el-select-dropdown__item'))this.insertAdjacentHTML('beforeend','<div class=el-select onclick=event.stopPropagation()><div class=el-select-dropdown__item onclick=this.parentElement.parentElement.insertAdjacentText(\'beforeend\',this.textContent)>初中</div></div>')">学段</div>
 <div class="selectContent" onclick="if(!this.querySelector('.el-select-dropdown__item'))this.insertAdjacentHTML('beforeend','<div class=el-select onclick=event.stopPropagation()><div class=el-select-dropdown__item onclick=this.parentElement.parentElement.insertAdjacentText(\'beforeend\',this.textContent)>八年级</div></div>')">年级</div>
 <div class="inputContent"><span>年份</span><input></div><div class="inputContent"><span>大约答题时长（分钟）</span><input></div>
-<div class="cardContent" onclick="this.className='cardContent is-selected'"><span class="nameFont">测试听说模板</span></div>
-<button onclick="if(!document.querySelector('.is-selected'))return;fetch('/admin-api/system/paper/create',{method:'POST'}).then(()=>fetch('/admin-api/system/paper/content/get?paperId=987654')).then(()=>{document.querySelector('#form').style.display='none';document.querySelector('#paper-content').style.display='block';document.querySelector('#group').style.display='inline-block';})">下一步：录入试题内容</button></div>
+<div class="cardContent"><span class="nameFont">测试听说模板</span><button role="radio" onclick="document.querySelector('#next').setAttribute('aria-disabled','false');document.querySelector('#form input').value='';this.parentElement.replaceWith(this.parentElement.cloneNode(true))">选择</button></div>
+<div id="next" role="button" aria-disabled="true" style="cursor:pointer" onclick="if(this.getAttribute('aria-disabled')==='true'||document.querySelector('#form input').value!=='测试试卷'||document.querySelector('#city').dataset.selected!=='2')return;fetch('/admin-api/system/paper/create',{method:'POST'}).then(()=>fetch('/admin-api/system/paper/content/get?paperId=987654')).then(()=>{document.querySelector('#form').style.display='none';document.querySelector('#paper-content').style.display='block';document.querySelector('#group').style.display='inline-block';})">下一步: 录入试题内容</div></div>
 <div id="paper-content" style="display:none"><h2>第二步：录入试卷内容</h2>
 <button id="group" style="display:none" onclick="document.getElementById('material').style.display='block';document.getElementById('cards').style.display='block'">听后选择</button>
 <div id="material" style="display:none"><div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true"></div></div></div><div><span>原文音频</span><div class="examAudioContent"><input type="file" onchange="this.parentElement.querySelector('.showNameContent').textContent=this.files[0]?.name||''"><span class="showNameContent"></span></div></div></div>
 <div id="cards" style="display:none"><div class="card"><div>小题 1(选择题)</div><div><span>题干</span><div class="rich-text-editor"><div class="editor-content" data-placeholder="请输入题干" contenteditable="true"></div></div></div><div><span>选项</span><div class="rich-text-editor"><div class="editor-content" data-placeholder="请输入选项" contenteditable="true"></div></div><div class="rich-text-editor"><div class="editor-content" data-placeholder="请输入选项" contenteditable="true"></div></div></div><div><span>分数</span><input></div><button class="answerNormal" onclick="this.className='answerSelected'">A</button><button class="answerNormal" onclick="this.className='answerSelected'">B</button></div></div>
 <button id="save" onclick="if(!document.body.innerText.includes('Library')||!document.body.innerText.includes('Park')||!document.querySelector('.answerSelected'))return;fetch('/admin-api/system/paper/content/update',{method:'POST'}).then(()=>document.body.append(document.createTextNode('保存成功')))">保存试卷</button></div>
-</body></html>"#;
+<script>
+const city=document.querySelector('#city'), menu=document.querySelector('#city-options');
+city.onclick=()=>{
+  menu.innerHTML='<button role="option" data-value="old" onclick="city.dataset.selected=\'old\';menu.replaceChildren()">武汉市</button>';
+  setTimeout(()=>{menu.innerHTML='<button role="option" data-value="2" onclick="city.dataset.selected=\'2\';city.textContent=this.textContent;menu.replaceChildren()">武汉市</button>'},400);
+};
+</script></body></html>"#;
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
