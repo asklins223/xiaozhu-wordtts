@@ -17,6 +17,34 @@ concurrency:
   queue: max
 
 jobs:
+  prepare-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Prepare private release draft
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = true
+          if gh release view "$GITHUB_REF_NAME" --json isDraft >/dev/null; then exit 0; fi
+          cat > "$RUNNER_TEMP/wordtts-notes.md" <<'EOF'
+          ## 安装包
+
+          - Windows x64 使用 `XiaozhuWordTTS-win-Setup.exe`。
+          - macOS Apple Silicon 使用 `XiaozhuWordTTS-osx-Setup.dmg`，将应用拖到 Applications 安装。
+          - Linux x64 使用 `XiaozhuWordTTS.AppImage`。
+
+          应用内更新使用 WordTTS 更新服务器。
+          EOF
+          flags=(--draft --verify-tag --title "小猪 WordTTS $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/wordtts-notes.md")
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}"
+
   checks:
     name: Test workspace
     runs-on: ubuntu-24.04
@@ -53,6 +81,8 @@ jobs:
         run: xvfb-run -a cargo test --locked -p wordtts-server --bin wordtts-server -- --ignored --test-threads=1
 
   build:
+    needs: prepare-release
+    if: ${{ !cancelled() && (github.ref_type != 'tag' || needs.prepare-release.result == 'success') }}
     name: Build ${{ matrix.artifact }}
     timeout-minutes: 60
     strategy:
@@ -79,7 +109,7 @@ jobs:
             rustflags: ''
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: read
+      contents: write
       actions: read
     env:
       # sherpa-onnx 的 Windows 预编译静态库固定使用 /MT。
@@ -89,6 +119,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
       - name: Install .NET SDK
@@ -164,9 +196,11 @@ jobs:
           name="XiaozhuWordTTS-$base-full.nupkg"
           temporary=$(mktemp -d)
           trap 'rm -rf "$temporary"' EXIT
-          run=$(gh run list --workflow release.yml --branch "v$base" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-          if [[ -z "$run" ]] || ! gh run download "$run" --name xiaozhu-wordtts-windows-x64 --dir "$temporary" || [[ ! -s "$temporary/$name" ]]; then
-            gh release download "v$base" --pattern "$name" --pattern releases.win.json --dir "$temporary" --clobber
+          if ! gh release download "v$base" --pattern "$name" --pattern releases.win.json --dir "$temporary" || [[ ! -s "$temporary/$name" ]]; then
+            run=$(gh run list --workflow release.yml --branch "v$base" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            test -n "$run"
+            gh run download "$run" --name xiaozhu-wordtts-windows-x64 --dir "$temporary/ci"
+            cp "$temporary/ci/$name" "$temporary/ci/releases.win.json" "$temporary/"
           fi
           test -s "$temporary/$name"
           feed=$(curl -fsS --retry 3 --max-time 20 https://103.106.191.159/asklins223/xiaozhu-wordtts/releases.win.json)
@@ -210,7 +244,7 @@ jobs:
           fi
 
       - name: Upload Windows update draft
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
         with:
           name: xiaozhu-wordtts-windows-update
@@ -219,6 +253,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload installers for manual distribution
+        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
         with:
           name: xiaozhu-wordtts-${{ matrix.artifact }}
@@ -226,39 +261,51 @@ jobs:
           path: target/release/Releases/*
           if-no-files-found: error
 
+      - name: Upload verified assets to the private release draft
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          dir=target/release/Releases
+          version=${GITHUB_REF_NAME#v}
+          case "$PLATFORM" in
+            macos) assets=("$dir/XiaozhuWordTTS-osx-Setup.dmg") ;;
+            windows) assets=("$dir/XiaozhuWordTTS-win-Setup.exe" "$dir/XiaozhuWordTTS-$version-full.nupkg" target/update/*) ;;
+            linux) assets=("$dir/XiaozhuWordTTS.AppImage") ;;
+          esac
+          bash scripts/upload-release-assets.sh "$GITHUB_REF_NAME" "${assets[@]}"
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [checks, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Download Windows update draft
-        uses: actions/download-artifact@v4
-        with:
-          name: xiaozhu-wordtts-windows-update
-          path: update
-
-      - name: Download macOS installer
-        uses: actions/download-artifact@v4
-        with:
-          name: xiaozhu-wordtts-macos-arm64
-          path: installers/macos
-
-      - name: Download Windows installer
-        uses: actions/download-artifact@v4
-        with:
-          name: xiaozhu-wordtts-windows-x64
-          path: installers/windows
-
-      - name: Download Linux installer
-        uses: actions/download-artifact@v4
-        with:
-          name: xiaozhu-wordtts-linux-x64
-          path: installers/linux
+      - name: Download validated private release assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          gh release download "$GITHUB_REF_NAME" --dir release-assets \
+            --pattern release.json --pattern releases.win.json --pattern '*-delta.nupkg' \
+            --pattern XiaozhuWordTTS-osx-Setup.dmg --pattern XiaozhuWordTTS-win-Setup.exe --pattern XiaozhuWordTTS.AppImage
+          mkdir -p update installers/{macos,windows,linux}
+          cp release-assets/release.json release-assets/releases.win.json release-assets/*-delta.nupkg update/
+          cp release-assets/XiaozhuWordTTS-osx-Setup.dmg installers/macos/
+          cp release-assets/XiaozhuWordTTS-win-Setup.exe installers/windows/
+          cp release-assets/XiaozhuWordTTS.AppImage installers/linux/
 
       - name: Add platform installers to the release
         run: node scripts/append-installers.mjs update installers
@@ -268,3 +315,11 @@ jobs:
           UPDATE_SERVER_SSH_KEY: ${{ secrets.UPDATE_SERVER_SSH_KEY }}
           UPDATE_SERVER_KNOWN_HOSTS: ${{ secrets.UPDATE_SERVER_KNOWN_HOSTS }}
         run: bash scripts/publish-update.sh update
+
+      - name: Publish private GitHub Release
+        run: |
+          set -euo pipefail
+          if [[ $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft) == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
+          gh release view "$GITHUB_REF_NAME" --json url,assets --jq '{url, assets: [.assets[] | .name]}'

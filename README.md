@@ -50,7 +50,7 @@ Linux 和 Windows 分别在目标系统使用 `bash scripts/bundle-linux.sh` 与
 
 通过 Velopack 安装的 Windows 客户端可以下载增量包，完成后选择「稍后」或「重启并安装」。macOS、Linux 和便携版 Windows 在发现新版本后显示「下载安装包」，用系统浏览器从更新服务器取得对应安装包：macOS 打开 DMG 后将应用拖到 Applications，Linux 替换当前 AppImage，Windows 运行安装程序。
 
-推送与 Cargo 工作区版本一致的 `v<版本>` tag 后，GitHub Actions 运行工作区测试并构建三个平台。各 tag 依次构建和发布，Windows 以服务器当前激活版本为基线生成差分。三个平台的产物通过校验后，发布任务将差分、安装包和元数据上传到更新服务器，自动激活较新的版本，并回读公开的更新清单。私有 GitHub Releases 同步提供 Windows EXE、macOS DMG 和 Linux AppImage，并保留用于下次生成差分的 Windows 全量包和清单。可以手动运行 `Publish private installers` 并填写先前成功的 tag 构建 run ID 来补挂安装包。
+推送与 Cargo 工作区版本一致的 `v<版本>` tag 后，GitHub Actions 运行工作区测试并构建三个平台。各 tag 依次构建和发布，Windows 以服务器当前激活版本为基线生成差分。三个平台把校验后的安装包和更新文件上传到私有 GitHub Release 草稿。发布任务将差分、安装包和元数据上传到更新服务器，自动激活较新的版本，回读公开更新清单通过后发布 GitHub Release。Release 提供 Windows EXE、macOS DMG 和 Linux AppImage，并保留用于下次生成差分的 Windows 全量包和清单。可以手动运行 `Publish private installers` 并填写历史 tag 的成功构建 run ID 来补挂安装包。
 
 首次发布或依赖有较大变动时，可先在默认分支手动运行一次该工作流以预热缓存，再推送版本 tag。GitHub Actions 的缓存按分支和 tag 隔离，后续 tag 可以复用默认分支缓存，不能直接复用其他 tag 的缓存。
 
