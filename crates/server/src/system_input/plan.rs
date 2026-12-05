@@ -3,13 +3,16 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
 use wordtts_protocol::{
-    EntryKind, EntryUnit, Job, ManuscriptReview, ReviewEntry, ReviewGroup, ReviewKind,
-    SystemInputConfig, SystemInputPlan, SystemInputRequest, TextbookInputDraft,
+    EntryKind, EntryUnit, Job, ManuscriptReview, PaperCategory, ReviewEntry, ReviewGroup,
+    ReviewKind, SystemInputConfig, SystemInputPlan, SystemInputRequest, TextbookInputDraft,
 };
 
 use super::hash_bytes;
 
 mod textbook;
+
+// 佛山「模仿朗读」专项模板固定为一张录音题卡。
+const SINGLE_IMITATION_TEMPLATE: &str = "2084468679583596544";
 
 pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInputPlan> {
     let review = job.manuscript.review.as_ref().context("此文稿只支持音频")?;
@@ -17,7 +20,9 @@ pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInpu
         review.kind.entry_kind().as_ref() == Some(&request.kind),
         "文稿与录入类型不匹配"
     );
-    let units = included_units(job, review)?;
+    let split_numbered_imitation = matches!(&request.config, SystemInputConfig::Paper(paper)
+        if paper.category == PaperCategory::QuestionPractice && paper.template_id == SINGLE_IMITATION_TEMPLATE);
+    let units = included_units(job, review, split_numbered_imitation)?;
     let config = match (request.kind, request.config) {
         (EntryKind::Textbook, SystemInputConfig::Textbook(config)) => {
             SystemInputConfig::Textbook(textbook::resolve(&job.manuscript, review, &units, config)?)
@@ -42,10 +47,14 @@ pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInpu
 pub(super) fn textbook_draft(job: &Job) -> Result<TextbookInputDraft> {
     let review = job.manuscript.review.as_ref().context("文稿缺少核对结构")?;
     ensure!(review.kind == ReviewKind::Textbook, "此文稿不支持课文录入");
-    textbook::draft(&job.manuscript, review, included_units(job, review)?)
+    textbook::draft(&job.manuscript, review, included_units(job, review, false)?)
 }
 
-fn included_units(job: &Job, review: &ManuscriptReview) -> Result<Vec<EntryUnit>> {
+fn included_units(
+    job: &Job,
+    review: &ManuscriptReview,
+    split_numbered_imitation: bool,
+) -> Result<Vec<EntryUnit>> {
     let included: HashSet<_> = job
         .manuscript
         .segments
@@ -54,7 +63,7 @@ fn included_units(job: &Job, review: &ManuscriptReview) -> Result<Vec<EntryUnit>
         .map(|segment| segment.id)
         .collect();
     let audio: HashSet<_> = job.audio.iter().map(|clip| clip.segment_id).collect();
-    let mut units = units(review);
+    let mut units = units(review, split_numbered_imitation);
     for unit in &mut units {
         unit.segment_ids.retain(|id| included.contains(id));
         ensure!(
@@ -68,35 +77,50 @@ fn included_units(job: &Job, review: &ManuscriptReview) -> Result<Vec<EntryUnit>
     Ok(units)
 }
 
-pub(super) fn units(review: &ManuscriptReview) -> Vec<EntryUnit> {
+pub(super) fn units(review: &ManuscriptReview, split_numbered_imitation: bool) -> Vec<EntryUnit> {
     let mut units = Vec::new();
     match review.kind {
         ReviewKind::Vocabulary => {}
         ReviewKind::Textbook => collect_textbook_units(&review.groups, &[], "", &mut units),
         ReviewKind::Paper => {
+            let single_numbered_suite = split_numbered_imitation && review.groups.len() == 1;
             for (suite_index, suite) in review.groups.iter().enumerate() {
                 if let [major] = suite.groups.as_slice()
                     && major.is_imitation()
                     && !major.entries.is_empty()
-                    && major.entries.iter().all(|entry| {
+                {
+                    let drafts = major.entries.iter().all(|entry| {
                         entry.number.is_none()
                             && ["外网", "教材"]
                                 .iter()
                                 .any(|label| entry.prompt.starts_with(label))
-                    })
-                {
-                    for entry in &major.entries {
-                        let title = format!("{} · {}", suite.title, entry.prompt);
-                        units.push(make_unit(major, vec![suite_index, 0], title, Some(entry)));
+                    });
+                    let numbered = single_numbered_suite
+                        && major.entries.len() > 1
+                        && major
+                            .entries
+                            .iter()
+                            .filter_map(|entry| entry.number)
+                            .collect::<HashSet<_>>()
+                            .len()
+                            == major.entries.len();
+                    if drafts || numbered {
+                        for entry in &major.entries {
+                            let title = entry.number.map_or_else(
+                                || format!("{} · {}", suite.title, entry.prompt),
+                                |number| format!("第{number}题"),
+                            );
+                            units.push(make_unit(major, vec![suite_index, 0], title, Some(entry)));
+                        }
+                        continue;
                     }
-                } else {
-                    units.push(make_unit(
-                        suite,
-                        vec![suite_index],
-                        suite.title.clone(),
-                        None,
-                    ));
                 }
+                units.push(make_unit(
+                    suite,
+                    vec![suite_index],
+                    suite.title.clone(),
+                    None,
+                ));
             }
         }
     }

@@ -10,6 +10,8 @@ use anyhow::{Context, Result};
 
 use super::lifecycle::BrowserProcess;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod badge;
 #[cfg(target_os = "macos")]
 mod curtain;
 #[cfg(target_os = "macos")]
@@ -17,7 +19,7 @@ mod macos;
 #[cfg(any(target_os = "windows", test))]
 mod raster;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
-mod track;
+mod style;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 

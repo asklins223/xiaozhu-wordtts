@@ -3,48 +3,61 @@
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_app_kit::NSColor;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSNumber};
-use objc2_quartz_core::{CAGradientLayer, CALayer, CATransaction, kCAGradientLayerRadial};
+use objc2_foundation::{NSArray, NSNumber, ns_string};
+use objc2_quartz_core::{
+    CABasicAnimation, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CATransaction, kCAMediaTimingFunctionEaseInEaseOut,
+};
 
-use super::track::{CURTAIN, HALO, HIGHLIGHT, INWARD_STOPS, SPEED, Track};
+use super::style::{
+    BORDER, BRIGHT, CURTAIN, DIM, HALF_CYCLE, HALO, INWARD_STOPS, STILL, curtain_depth,
+};
 
 pub(super) struct Curtain {
     root: Retained<CALayer>,
+    halo: Retained<CALayer>,
+    interior: Retained<CALayer>,
     edges: [Retained<CAGradientLayer>; 4],
-    light: Retained<CAGradientLayer>,
 }
 
 impl Curtain {
     pub(super) fn new(parent: &CALayer) -> Self {
         let root = CALayer::layer();
-        root.setMasksToBounds(true);
-        let edges = edges(&root, CURTAIN);
+        root.setOpacity(STILL as f32);
+        let halo = CALayer::layer();
+        halo.setBorderWidth(1.0);
+        halo.setBorderColor(Some(&color(BORDER, 0.43).CGColor()));
+        halo.setShadowColor(Some(&color(HALO, 1.0).CGColor()));
+        halo.setShadowOpacity(0.45);
+        halo.setShadowOffset(CGSize::ZERO);
+        halo.setShadowRadius(9.0);
+        root.addSublayer(&halo);
 
-        let light = gradient(&[
-            (0.0, HIGHLIGHT, 0.75),
-            (0.42, HIGHLIGHT, 0.44),
-            (0.72, HALO, 0.14),
-            (1.0, HALO, 0.0),
-        ]);
-        light.setType(unsafe { kCAGradientLayerRadial });
-        light.setStartPoint(CGPoint::new(0.5, 0.5));
-        light.setEndPoint(CGPoint::new(1.0, 0.5));
-        light.setHidden(true);
-        root.addSublayer(&light);
+        let interior = CALayer::layer();
+        interior.setMasksToBounds(true);
+        let edges = edges(&interior);
+        root.addSublayer(&interior);
         parent.addSublayer(&root);
-        Self { root, edges, light }
+        Self {
+            root,
+            halo,
+            interior,
+            edges,
+        }
     }
 
-    pub(super) fn configure(&self, frame: CGRect, radius: f64, animated: bool) {
-        let size = frame.size;
-        let geometry = Track::new(size.width, size.height, radius);
-        let depth = geometry.curtain_depth(1.0);
-        let diameter = 2.0 * geometry.light_radius(1.0);
+    pub(super) fn configure(&self, browser: CGRect, panel_size: CGSize, radius: f64) {
+        let size = browser.size;
+        let radius = radius.min(size.width.min(size.height) * 0.5);
+        let depth = curtain_depth(size.width, size.height, 1.0);
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        self.root.setFrame(frame);
-        self.root.setCornerRadius(geometry.radius);
+        self.root.setFrame(CGRect::new(CGPoint::ZERO, panel_size));
+        self.halo.setFrame(browser);
+        self.halo.setCornerRadius(radius);
+        self.interior.setFrame(browser);
+        self.interior.setCornerRadius(radius);
         for (layer, frame) in self.edges.iter().zip([
             CGRect::new(CGPoint::ZERO, CGSize::new(size.width, depth)),
             CGRect::new(
@@ -59,39 +72,41 @@ impl Curtain {
         ]) {
             layer.setFrame(frame);
         }
-        self.light
-            .setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(diameter, diameter)));
-        self.light.setHidden(!animated);
         CATransaction::commit();
     }
 
-    pub(super) fn advance(&self, size: CGSize, radius: f64, seconds: f64) {
-        let track = Track::new(size.width, size.height, radius);
-        let (x, y) = track.point(seconds * SPEED);
-        // Place the center just outside the window so the broader tail
-        // illuminates the chrome without reaching the center of the content.
-        let from_center = (x - size.width * 0.5, y - size.height * 0.5);
-        let offset = 0.095 * track.light_radius(1.0) / from_center.0.hypot(from_center.1);
-        let x = x + from_center.0 * offset;
-        let y = y + from_center.1 * offset;
-        // The transparent panel is updated independently of the browser process.
-        // Per frame, the compositor only receives a new position for the light.
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        self.light.setPosition(CGPoint::new(x, size.height - y));
-        CATransaction::commit();
-    }
-
-    pub(super) fn stop(&self) {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        self.light.setHidden(true);
-        CATransaction::commit();
+    pub(super) fn set_breathing(&self, animated: bool) {
+        let key = ns_string!("opacity");
+        self.root.removeAnimationForKey(key);
+        if animated {
+            let animation = CABasicAnimation::animationWithKeyPath(Some(key));
+            let dim = NSNumber::numberWithDouble(DIM);
+            let bright = NSNumber::numberWithDouble(BRIGHT);
+            // SAFETY: Core Animation expects NSNumber values for layer opacity.
+            unsafe {
+                animation.setFromValue(Some(&dim));
+                animation.setToValue(Some(&bright));
+            }
+            animation.setDuration(HALF_CYCLE);
+            animation.setAutoreverses(true);
+            animation.setRepeatCount(f32::INFINITY);
+            animation.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe {
+                kCAMediaTimingFunctionEaseInEaseOut
+            })));
+            self.root.addAnimation_forKey(&animation, Some(key));
+        }
     }
 }
 
-fn edges(parent: &CALayer, color: [u8; 3]) -> [Retained<CAGradientLayer>; 4] {
-    let stops = INWARD_STOPS.map(|(position, alpha)| (position, color, alpha));
+fn edges(parent: &CALayer) -> [Retained<CAGradientLayer>; 4] {
+    let colors = INWARD_STOPS.map(|(_, alpha)| color(CURTAIN, alpha).CGColor());
+    let objects = colors.each_ref().map(|color| {
+        // SAFETY: Core Animation accepts CGColor objects in an Objective-C array.
+        unsafe { &*Retained::as_ptr(color).cast::<AnyObject>() }
+    });
+    let colors = NSArray::from_slice(&objects);
+    let locations = INWARD_STOPS.map(|(position, _)| NSNumber::numberWithDouble(position));
+    let locations = NSArray::from_retained_slice(&locations);
     [
         ((0.5, 0.0), (0.5, 1.0)),
         ((1.0, 0.5), (0.0, 0.5)),
@@ -99,34 +114,15 @@ fn edges(parent: &CALayer, color: [u8; 3]) -> [Retained<CAGradientLayer>; 4] {
         ((0.0, 0.5), (1.0, 0.5)),
     ]
     .map(|((x0, y0), (x1, y1))| {
-        let layer = gradient(&stops);
+        let layer = CAGradientLayer::layer();
+        // SAFETY: The array contains only CGColor instances.
+        unsafe { layer.setColors(Some(&colors)) };
+        layer.setLocations(Some(&locations));
         layer.setStartPoint(CGPoint::new(x0, y0));
         layer.setEndPoint(CGPoint::new(x1, y1));
         parent.addSublayer(&layer);
         layer
     })
-}
-
-fn gradient(stops: &[(f64, [u8; 3], f64)]) -> Retained<CAGradientLayer> {
-    let layer = CAGradientLayer::layer();
-    let colors: Vec<_> = stops
-        .iter()
-        .map(|&(_, rgb, alpha)| color(rgb, alpha).CGColor())
-        .collect();
-    let objects: Vec<&AnyObject> = colors
-        .iter()
-        .map(|color| {
-            // Core Animation expects CGColor objects in an Objective-C array.
-            unsafe { &*Retained::as_ptr(color).cast::<AnyObject>() }
-        })
-        .collect();
-    unsafe { layer.setColors(Some(&NSArray::from_slice(&objects))) };
-    let locations: Vec<_> = stops
-        .iter()
-        .map(|&(position, _, _)| NSNumber::numberWithDouble(position))
-        .collect();
-    layer.setLocations(Some(&NSArray::from_retained_slice(&locations)));
-    layer
 }
 
 pub(super) fn color([red, green, blue]: [u8; 3], alpha: f64) -> Retained<NSColor> {

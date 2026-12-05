@@ -12,12 +12,13 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
                 </style>
                 <body><main>
                 <nav>
-                    <div class="partName">一、模仿朗读</div><div class="qBox">第1题(录音题)</div>
                     <div class="partName">二、信息获取</div>
+                    <div class="subsections">
                     <div class="oneWord">第一节 听选信息（共3分）</div>
-                    <div class="qBox" onclick="document.getElementById('questions').hidden=false">第2题(录音题)</div>
+                    <div class="qBox" onclick="if (!event.isTrusted) {document.querySelector('.isSelectBox').classList.remove('isSelectBox');this.classList.add('isSelectBox');document.getElementById('questions').hidden=false}">第2题(录音题)</div>
                     <div class="qBox">第3题(录音题)</div>
-                    <div class="oneWord">第二节 回答问题（共1.5分）</div><div class="qBox">第4题(录音题)</div>
+                    <div class="oneWord">第二节 回答问题（共1.5分）</div><div class="qBox isSelectBox">第4题(录音题)</div>
+                    </div>
                 </nav>
                 <div id="questions" hidden>
                 <section hidden><div><span>原文音频</span><div class="examAudioContent"><input type="file"></div></div></section>

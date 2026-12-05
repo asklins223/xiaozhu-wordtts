@@ -10,7 +10,6 @@ use crate::browser::Page;
 
 const PAPER_CONTENT: &str = "/admin-api/system/paper/content/get";
 pub(super) const PAPER_LIST: &str = "/admin-api/system/paper/page";
-pub(super) const TEXTBOOK_LIST: &str = "/admin-api/system/textbook/page";
 pub(super) const PAPER_TITLES: &[&str] = &["title", "paperName", "name"];
 pub(super) const PAPER_IDS: &[&str] = &["paperId", "id"];
 pub(super) const TEXTBOOK_TITLES: &[&str] = &[
@@ -24,6 +23,13 @@ pub(super) const TEXTBOOK_TITLES: &[&str] = &[
 ];
 pub(super) const TEXTBOOK_IDS: &[&str] = &["textbookId", "textId", "id"];
 const API_ORIGIN: &str = "https://api.lexuejun.cn";
+
+pub(super) fn is_textbook_list(path: &str) -> bool {
+    matches!(
+        path,
+        "/admin-api/system/text/page" | "/admin-api/system/textbook/page"
+    )
+}
 
 pub(super) fn paper_content_id(
     page: &mut Page<'_>,

@@ -20,7 +20,7 @@ use super::verify::{expect_number, expect_text, verify_card};
 use super::{
     card_expression, fill_answer_fields, fill_editor_in_scope, fill_figure_fields,
     fill_score_fields, labeled_editor_in_scope, labeled_file_in_scope, labeled_input_in_scope,
-    wait_for_expression,
+    saved_image, wait_for_expression,
 };
 use crate::browser::Page;
 use crate::store::Store;
@@ -43,8 +43,7 @@ static CARD_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^第\s*(\d+)\s*题?\s*[（(]\s*(选择题|填空题|录音题)\s*[）)]$").unwrap()
 });
 
-// 可见大纲行：大题标题、分节标题和编号题卡，按文档顺序返回。容器从首张
-// 可见题卡向上找到同时包含全部题卡的祖先，避免页面其它同名控件混入。
+// 大题标题可能是容纳所有题卡的列表的兄弟节点，读取时向上补齐该标题。
 const OUTLINE_ROWS: &str = r#"() => {
     const CARD = /^第\s*(\d+)\s*题?\s*[（(]\s*(选择题|填空题|录音题)\s*[）)]$/;
     const visible = node => {
@@ -61,6 +60,12 @@ const OUTLINE_ROWS: &str = r#"() => {
         container = container.parentElement;
     }
     if (!container) return [];
+    for (let ancestor = container; ancestor && ancestor !== document.body; ancestor = ancestor.parentElement) {
+        if (Array.from(ancestor.querySelectorAll('.partName')).some(visible)) {
+            container = ancestor;
+            break;
+        }
+    }
     const rows = [];
     for (const node of container.querySelectorAll('*')) {
         const text = String(node.innerText || '').trim();
@@ -144,10 +149,11 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                 &card_stem(entry, *second),
             )
             .with_context(|| format!("第 {number} 题"))?;
-            if let Some(material) = entry
-                .materials
-                .iter()
-                .find(|material| !material.is_prompt_audio())
+            if let Some((editor, _)) = listening_fields(page, entry, &scope, &number)?
+                && let Some(material) = entry
+                    .materials
+                    .iter()
+                    .find(|material| !material.is_prompt_audio())
             {
                 let segment = job
                     .manuscript
@@ -155,13 +161,8 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                     .iter()
                     .find(|segment| segment.id == material.segment_id)
                     .context("听力材料缺少正文")?;
-                expect_text(
-                    page,
-                    &labeled_editor_in_scope(&scope, "听力原文"),
-                    &segment.text,
-                    "听力原文",
-                )
-                .with_context(|| format!("第 {number} 题"))?;
+                expect_text(page, &editor, &segment.text, "听力原文")
+                    .with_context(|| format!("第 {number} 题"))?;
                 // 旧版保存后没有内容回读；重新打开时只核对文稿能指定的值。
                 // 音频文件名/预览没有可靠的持久化证据，不做断言。
                 if let Some(plays) = material.plays {
@@ -176,6 +177,15 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                     expect_number(page, &input, f32::from(plays), "播放次数")
                         .with_context(|| format!("第 {number} 题"))?;
                 }
+            }
+            if !entry.figure_ids.is_empty() {
+                let picture = saved_image(&scope);
+                ensure!(
+                    page.eval(&format!("!!({picture})?.getAttribute('src')"))?
+                        .as_bool()
+                        == Some(true),
+                    "保存后的第{number}题缺少配图"
+                );
             }
             if *second {
                 let guidance = screen_question_scope(page, &scope)?
@@ -254,7 +264,10 @@ fn outline_from_rows(rows: &Value) -> Option<Outline> {
                 title = Some(
                     PART_TITLE
                         .captures(text)
-                        .map_or_else(|| text.to_owned(), |matched| matched[1].trim().to_owned()),
+                        .map_or(text, |matched| matched.get(1).unwrap().as_str())
+                        .trim_end_matches(['。', '．', '，', '：', ':', '.'])
+                        .trim()
+                        .to_owned(),
                 );
             }
             "subsection" if title.is_some() => pending_subsection = Some(text.to_owned()),
@@ -333,8 +346,28 @@ fn subsection_offset(section: &OutlineSection, keyword: &str) -> Option<usize> {
 
 pub(super) fn open_outline_subsection(
     page: &mut Page<'_>,
-    part: &str,
+    parts: &[&str],
     title: &str,
+    kind: &str,
+    expected: usize,
+) -> Result<bool> {
+    open_outline_panel(page, parts, Some(title), kind, expected)
+}
+
+pub(super) fn open_outline_part(
+    page: &mut Page<'_>,
+    part: &str,
+    kind: &str,
+    expected: usize,
+) -> Result<bool> {
+    open_outline_panel(page, &[part], None, kind, expected)
+}
+
+fn open_outline_panel(
+    page: &mut Page<'_>,
+    parts: &[&str],
+    subsection: Option<&str>,
+    kind: &str,
     expected: usize,
 ) -> Result<bool> {
     let Some(outline) = outline(page)? else {
@@ -343,29 +376,59 @@ pub(super) fn open_outline_subsection(
     let mut sections = outline
         .sections
         .iter()
-        .filter(|section| section.title.contains(part));
+        .filter(|section| parts.contains(&section.title.as_str()));
     let Some(section) = sections.next() else {
         return Ok(false);
     };
-    ensure!(sections.next().is_none(), "试卷大纲有多处「{part}」");
-    let start = subsection_offset(section, title)
-        .with_context(|| format!("试卷大纲无法唯一定位「{part}」中的「{title}」"))?;
-    let end = section
-        .subsections
-        .iter()
-        .map(|(_, offset)| *offset)
-        .find(|offset| *offset > start)
-        .unwrap_or(section.cards.len());
+    let title = subsection.unwrap_or(&section.title);
+    ensure!(
+        sections.next().is_none(),
+        "试卷大纲有多处「{}」",
+        section.title
+    );
+    let (start, end) = if let Some(subsection) = subsection {
+        let Some(start) = subsection_offset(section, subsection) else {
+            return Ok(false);
+        };
+        let end = section
+            .subsections
+            .iter()
+            .map(|(_, offset)| *offset)
+            .find(|offset| *offset > start)
+            .unwrap_or(section.cards.len());
+        (start, end)
+    } else {
+        (0, section.cards.len())
+    };
     let cards = &section.cards[start..end];
     ensure!(
-        cards.len() == expected && cards.iter().all(|card| card.kind == KIND),
-        "「{title}」大纲有 {} 张题卡，文稿需要 {expected} 张录音题卡",
+        cards.len() == expected && cards.iter().all(|card| card.kind == kind),
+        "「{title}」大纲有 {} 张题卡，文稿需要 {expected} 张{kind}卡",
         cards.len()
     );
     let target = outline.card_target(section.card_offset + start)?;
-    page.click_expression(&outline_click_expression(&target))
-        .with_context(|| format!("无法打开「{title}」的题目导航"))?;
+    click_outline_card(page, &target).with_context(|| format!("无法打开「{title}」的题目导航"))?;
     Ok(true)
+}
+
+fn click_outline_card(page: &mut Page<'_>, target: &Target) -> Result<()> {
+    let control = outline_click_expression(target);
+    let has_selection = page
+        .eval("!!document.querySelector('.qBox.isSelectBox')")?
+        .as_bool()
+        == Some(true);
+    page.click_expression(&control)?;
+    if !has_selection {
+        return Ok(());
+    }
+    let selected = format!("({control})?.classList.contains('isSelectBox')");
+    if wait_for_expression(page, &selected, Duration::from_millis(900)).is_err() {
+        // Some platform builds leave the previous panel selected after the
+        // first pointer click. The same confirmed outline item can be opened again.
+        page.eval(&format!("({control})?.click()"))?;
+        wait_for_expression(page, &selected, Duration::from_secs(5))?;
+    }
+    Ok(())
 }
 
 fn panels<'a>(
@@ -443,19 +506,8 @@ fn preflight(page: &mut Page<'_>, panels: &[Panel<'_>]) -> Result<()> {
                 problems.push(format!("第{number}题无法定位题目页"));
                 continue;
             }
-            if entry
-                .materials
-                .iter()
-                .any(|material| !material.is_prompt_audio())
-            {
-                let editor = labeled_editor_in_scope(&scope, "听力原文");
-                if page.eval(&format!("!!({editor})"))?.as_bool() != Some(true) {
-                    problems.push(format!("第{number}题缺少“听力原文”编辑器"));
-                }
-                let region = audio_region(&scope, "原文音频");
-                if page.eval(&format!("!!({region})"))?.as_bool() != Some(true) {
-                    problems.push(format!("第{number}题缺少“原文音频”上传控件"));
-                }
+            if let Err(error) = listening_fields(page, entry, &scope, &number) {
+                problems.push(error.to_string());
             }
             if *second && screen_question_scope(page, &scope)?.is_none() {
                 problems.push(format!("第{number}题无法唯一定位屏幕问题（Q:）指导文字"));
@@ -475,8 +527,7 @@ fn open(page: &mut Page<'_>, panel: &Panel<'_>) -> Result<()> {
 }
 
 fn open_target(page: &mut Page<'_>, target: &Target, expected: usize) -> Result<()> {
-    let expression = outline_click_expression(target);
-    page.click_expression(&expression)
+    click_outline_card(page, target)
         .with_context(|| format!("第二步没有找到“{}”题目导航入口", target.text))?;
     let exact = format!(
         "({}) && !({})",
@@ -528,7 +579,7 @@ fn fill_question(
     }
     fill_editor_in_scope(page, &card, "题干", &card_stem(entry, second))?;
     fill_answer_fields(page, entry, &card, &number)?;
-    fill_figure_fields(page, store, job, entry, &scope, &number)?;
+    fill_figure_fields(page, store, job, &entry.figure_ids, &scope, &number)?;
     fill_score_fields(page, entry, &card, false)
 }
 
@@ -540,6 +591,9 @@ fn fill_listening(
     scope: &str,
     number: &str,
 ) -> Result<()> {
+    let Some((editor, region)) = listening_fields(page, entry, scope, number)? else {
+        return Ok(());
+    };
     let Some(material) = entry
         .materials
         .iter()
@@ -554,16 +608,11 @@ fn fill_listening(
         .iter()
         .find(|segment| segment.id == material.segment_id)
         .context("听力材料缺少正文")?;
-    fill_editor_in_scope(page, scope, "听力原文", &segment.text)?;
+    page.fill_expression(&editor, &segment.text)?;
     let audio = store.clip_path(job, material.segment_id);
     // 旧版只承认本题“原文音频”字段自己的 .examAudioContent：上传后必须
     // 在该字段的 .showNameContent 看到本次文件名；没有文件名显示时才接受
     // 字段内可见的 audio[src]。整页同名文本不能证明本题字段已绑定音频。
-    let region = audio_region(scope, "原文音频");
-    ensure!(
-        page.eval(&format!("!!({region})"))?.as_bool() == Some(true),
-        "第{number}题没有找到题卡内的“原文音频”音频字段"
-    );
     let input = audio_ensure_input(page, &region, &format!("第{number}题“原文音频”"))?;
     page.set_files_expression(&input, std::slice::from_ref(&audio))?;
     let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
@@ -579,6 +628,33 @@ fn fill_listening(
         page.fill_expression(&input, &plays.to_string())?;
     }
     Ok(())
+}
+
+fn listening_fields(
+    page: &mut Page<'_>,
+    entry: &ReviewEntry,
+    scope: &str,
+    number: &str,
+) -> Result<Option<(String, String)>> {
+    let editor = labeled_editor_in_scope(scope, "听力原文");
+    let region = audio_region(scope, "原文音频");
+    let fields = page.eval(&format!("[!!({editor}), !!({region})]"))?;
+    // 武汉新题型的看图应答没有听力控件，音频只随文稿导出。
+    if !entry.figure_ids.is_empty()
+        && fields[0].as_bool() == Some(false)
+        && fields[1].as_bool() == Some(false)
+    {
+        return Ok(None);
+    }
+    ensure!(
+        fields[0].as_bool() == Some(true),
+        "第{number}题缺少“听力原文”编辑器"
+    );
+    ensure!(
+        fields[1].as_bool() == Some(true),
+        "第{number}题缺少“原文音频”上传控件"
+    );
+    Ok(Some((editor, region)))
 }
 
 fn fill_screen_question(

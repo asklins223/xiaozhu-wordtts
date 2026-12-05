@@ -431,7 +431,10 @@ fn page_html() -> String {
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
 <h1>模板管理</h1>
-<button id="question-tab">题型模板管理</button><button id="paper-tab">试卷模板管理</button>
+<div class="topContent">
+  <div class="selectBtnNormal" id="question-tab"><svg width="12" height="12"></svg>题型模板管理<span></span></div>
+  <div class="selectBtnNormal" id="paper-tab"><svg width="12" height="12"></svg>试卷模板管理</div>
+</div>
 <div class="el-pagination"><button class="btn-next" aria-label="下一页">下一页</button></div>
 <script>
 const next = document.querySelector('.btn-next');

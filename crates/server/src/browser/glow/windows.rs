@@ -111,9 +111,11 @@ mod platform {
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-        CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-        HBITMAP, HDC, HGDIOBJ, ReleaseDC, SelectObject,
+        AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+        BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+        DeleteDC, DeleteObject, DrawTextW, FW_MEDIUM, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ,
+        OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::{
@@ -138,7 +140,9 @@ mod platform {
         select_target,
     };
     use crate::browser::glow::CommandLine;
+    use crate::browser::glow::badge;
     use crate::browser::glow::raster::{Frame, Region};
+    use crate::browser::glow::style::{STILL, breath_opacity};
 
     pub(super) fn run(pid: u32, receiver: Receiver<CommandLine>) -> Result<()> {
         ensure!(pid != 0, "浏览器 PID 无效");
@@ -306,7 +310,8 @@ mod platform {
         instance: HINSTANCE,
         surface: Option<Surface>,
         frame: Option<((u32, u32, u32, bool), Frame)>,
-        light: Option<(f32, f32)>,
+        badge: Option<StatusBadge>,
+        opacity: u8,
         position: Option<(i32, i32)>,
         shown: bool,
     }
@@ -361,7 +366,8 @@ mod platform {
                 instance,
                 surface: None,
                 frame: None,
-                light: None,
+                badge: None,
+                opacity: 0,
                 position: None,
                 shown: false,
             })
@@ -393,6 +399,7 @@ mod platform {
                     key,
                     Frame::new(width as u32, height as u32, margin as u32, dpi, maximized),
                 ));
+                self.badge = StatusBadge::render(total_width, total_height, margin as u32, dpi)?;
                 if self.surface.as_ref().is_none_or(|surface| {
                     surface.width != total_width || surface.height != total_height
                 }) {
@@ -400,30 +407,23 @@ mod platform {
                 }
             }
             let (_, frame) = self.frame.as_ref().context("缺少窗口光幕几何信息")?;
-            let light = elapsed.map(|seconds| frame.light(seconds));
-            let dirty = if rebuild {
-                Some(frame.full_region())
-            } else {
-                frame.dirty(self.light, light)
-            };
+            let opacity = (elapsed.map_or(STILL, breath_opacity) * 255.0).round() as u8;
+            let changed = rebuild || self.opacity != opacity;
             let surface = self.surface.as_mut().context("光效表面未建立")?;
-            if let Some(region) = dirty {
+            if changed {
                 let pixels = surface.pixels();
                 if rebuild {
                     pixels.fill(0);
                 }
-                frame.draw(pixels, region, light);
+                frame.draw(pixels, opacity);
+                if let Some(badge) = &self.badge {
+                    badge.paint(pixels, total_width);
+                }
+                self.opacity = opacity;
             }
-            self.light = light;
             let position = (target.bounds.left - margin, target.bounds.top - margin);
-            let moved = self.position != Some(position);
-            if moved || dirty.is_some() {
-                let surface = self.surface.as_ref().context("光效表面未建立")?;
-                self.update(
-                    position,
-                    surface,
-                    if rebuild || moved { None } else { dirty },
-                )?;
+            if changed || self.position != Some(position) {
+                self.update(position, self.surface.as_ref().context("光效表面未建立")?)?;
                 self.position = Some(position);
             }
             if !self.shown {
@@ -457,12 +457,7 @@ mod platform {
             unsafe { SetWindowPos(self.hwnd, insert_after, 0, 0, 0, 0, flags) != 0 }
         }
 
-        fn update(
-            &self,
-            position: (i32, i32),
-            surface: &Surface,
-            dirty: Option<Region>,
-        ) -> Result<()> {
+        fn update(&self, position: (i32, i32), surface: &Surface) -> Result<()> {
             let dst = POINT {
                 x: position.0,
                 y: position.1,
@@ -478,12 +473,6 @@ mod platform {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let dirty = dirty.map(|region| RECT {
-                left: region.left as i32,
-                top: region.top as i32,
-                right: region.right as i32,
-                bottom: region.bottom as i32,
-            });
             let info = UPDATELAYEREDWINDOWINFO {
                 cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
                 pptDst: &dst,
@@ -492,7 +481,6 @@ mod platform {
                 pptSrc: &source,
                 pblend: &blend,
                 dwFlags: ULW_ALPHA,
-                prcDirty: dirty.as_ref().map_or(ptr::null(), |rect| rect),
                 ..Default::default()
             };
             // 预乘 BGRA 由 ULW_ALPHA 直接合成；从不调用 SetForegroundWindow。
@@ -525,6 +513,141 @@ mod platform {
                 }
             }
         }
+    }
+
+    struct StatusBadge {
+        bounds: Region,
+        width: u32,
+        pixels: Vec<u8>,
+    }
+
+    impl StatusBadge {
+        fn render(
+            window_width: u32,
+            window_height: u32,
+            margin: u32,
+            dpi: u32,
+        ) -> Result<Option<Self>> {
+            let scale = f64::from(dpi.clamp(96, 384)) / 96.0;
+            let width = (badge::WIDTH * scale).round() as u32;
+            let height = (badge::HEIGHT * scale).round() as u32;
+            let inset = (badge::BOTTOM * scale).round() as u32 + margin;
+            if window_width < width + margin * 2
+                || window_height < (132.0 * scale).ceil() as u32 + margin * 2
+            {
+                return Ok(None);
+            }
+            let left = (window_width - width) / 2;
+            let bottom = window_height - inset;
+            let mut mask = Surface::new(width, height)?;
+            render_label(&mut mask, scale)?;
+            let mut pixels = vec![0; mask.pixels().len()];
+            let radius = f64::from(height) * 0.5;
+            for (index, (mask_pixel, pixel)) in mask
+                .pixels()
+                .chunks_exact(4)
+                .zip(pixels.chunks_exact_mut(4))
+                .enumerate()
+            {
+                let x = (index % width as usize) as f64 + 0.5;
+                let y = (index / width as usize) as f64 + 0.5;
+                let dx = ((x - f64::from(width) * 0.5).abs() - (f64::from(width) * 0.5 - radius))
+                    .max(0.0);
+                let distance = dx.hypot(y - radius) - radius;
+                let coverage = (0.5 - distance).clamp(0.0, 1.0);
+                let outline = coverage - (0.5 - distance - scale).clamp(0.0, 1.0);
+                let dot =
+                    (0.5 + 3.5 * scale - (x - 18.5 * scale).hypot(y - radius)).clamp(0.0, 1.0);
+                let glyph = f64::from(mask_pixel[0]) / 255.0;
+                tint(pixel, badge::BACKGROUND, coverage * 0.96);
+                tint(pixel, badge::OUTLINE, outline * 0.42);
+                tint(pixel, badge::SIGNAL, dot);
+                tint(pixel, badge::TEXT, glyph);
+            }
+            Ok(Some(Self {
+                bounds: Region {
+                    left,
+                    top: bottom - height,
+                    right: left + width,
+                    bottom,
+                },
+                width,
+                pixels,
+            }))
+        }
+
+        fn paint(&self, destination: &mut [u8], window_width: u32) {
+            let bounds = self.bounds;
+            for y in bounds.top..bounds.bottom {
+                for x in bounds.left..bounds.right {
+                    let offset = ((y as usize - bounds.top as usize) * self.width as usize
+                        + x as usize
+                        - bounds.left as usize)
+                        * 4;
+                    let index = (y as usize * window_width as usize + x as usize) * 4;
+                    let source = &self.pixels[offset..offset + 4];
+                    let remaining = u16::from(255 - source[3]);
+                    for (dst, &src) in destination[index..index + 4].iter_mut().zip(source) {
+                        *dst = src + ((u16::from(*dst) * remaining + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    fn tint(pixel: &mut [u8], rgb: [u8; 3], alpha: f64) {
+        for (channel, color) in pixel.iter_mut().zip([rgb[2], rgb[1], rgb[0], 255]) {
+            *channel =
+                (f64::from(*channel) * (1.0 - alpha) + f64::from(color) * alpha).round() as u8;
+        }
+    }
+
+    fn render_label(mask: &mut Surface, scale: f64) -> Result<()> {
+        mask.pixels().fill(0);
+        let family = wide("Microsoft YaHei UI");
+        let label = wide(badge::LABEL);
+        let font = unsafe {
+            CreateFontW(
+                -(badge::FONT_SIZE * scale).round() as i32,
+                0,
+                0,
+                0,
+                FW_MEDIUM as i32,
+                0,
+                0,
+                0,
+                u32::from(DEFAULT_CHARSET),
+                u32::from(OUT_DEFAULT_PRECIS),
+                u32::from(CLIP_DEFAULT_PRECIS),
+                u32::from(ANTIALIASED_QUALITY),
+                u32::from(DEFAULT_PITCH),
+                family.as_ptr(),
+            )
+        };
+        ensure!(!font.is_null(), "无法创建控制状态字体");
+        let mut bounds = RECT {
+            left: (31.0 * scale).round() as i32,
+            top: 0,
+            right: mask.width as i32,
+            bottom: mask.height as i32,
+        };
+        unsafe {
+            let previous = SelectObject(mask.dc, font);
+            SetBkMode(mask.dc, TRANSPARENT as i32);
+            SetTextColor(mask.dc, 0x00ff_ffff);
+            let height = DrawTextW(
+                mask.dc,
+                label.as_ptr(),
+                -1,
+                &mut bounds,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            GdiFlush();
+            SelectObject(mask.dc, previous);
+            DeleteObject(font);
+            ensure!(height > 0, "无法绘制控制状态文字");
+        }
+        Ok(())
     }
 
     struct Surface {

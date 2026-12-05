@@ -11,7 +11,7 @@ use tungstenite::http::Uri;
 use super::super::textbook_catalog::browser::{
     ListCollection, ListRoute, Relogin, Shell, api_uri, reload_and_wait,
 };
-use crate::browser::{Browser, Page};
+use crate::browser::{Browser, Page, text_control};
 
 const QUESTION_TYPE_TEMPLATE_PAGE_PATH: &str = "/admin-api/system/question-type-template/page";
 const QUESTION_TYPE_LIBRARY_PAGE_PATH: &str =
@@ -147,14 +147,16 @@ fn open_tab(page: &mut Page<'_>, kind: TemplateList) -> Result<()> {
     let label = kind.tab_label();
     page.wait_for_text_timeout(label, TAB_TIMEOUT)
         .with_context(|| format!("模板管理页面缺少{label}"))?;
-    click_leaf_text(page, label).with_context(|| format!("无法点击{label}页签"))
-}
-
-/// 点击文本完全一致的最内层可见元素；Element 页签的文字节点在 div/span 上。
-fn click_leaf_text(page: &mut Page<'_>, text: &str) -> Result<()> {
-    let wanted = serde_json::to_string(text)?;
+    let wanted = serde_json::to_string(label)?;
+    let fallback = text_control(label)?;
     let expression = format!(
-        r#"(() => {{ const wanted = {wanted}; const nodes = document.querySelectorAll('button,a,.el-button,.el-tabs__item,span,div'); return Array.from(nodes).reverse().find(el => {{ const rect = el.getBoundingClientRect(); return rect.width > 0 && rect.height > 0 && el.childElementCount === 0 && el.textContent.trim() === wanted; }}) || null; }})()"#
+        r#"(() => {{
+            const tabs = document.querySelectorAll('.topContent .selectBtnNormal,.el-tabs__item');
+            return Array.from(tabs).find(el => el.getClientRects().length > 0
+                && getComputedStyle(el).visibility === 'visible'
+                && el.innerText.replace(/\s+/g, '') === {wanted}) || ({fallback});
+        }})()"#
     );
     page.click_expression(&expression)
+        .with_context(|| format!("无法点击{label}页签"))
 }

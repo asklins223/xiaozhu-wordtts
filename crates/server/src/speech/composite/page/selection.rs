@@ -120,8 +120,19 @@ fn apply_ranges(
     let mut selected = String::new();
     for range in indices.chunk_by(|before, after| *after == *before + 1) {
         ensure!(active()?, "已停止生成");
-        select_rows(page, rows, range[0], range[range.len() - 1])?;
-        let speaker = apply_voice(page, signature, rows, range, active)?;
+        let apply = |page: &mut Page<'_>| -> Result<String> {
+            select_rows(page, rows, range[0], range[range.len() - 1])?;
+            apply_voice(page, signature, rows, range, active)
+        };
+        let speaker = match apply(page) {
+            Ok(speaker) => speaker,
+            Err(error) => {
+                ensure!(active()?, "已停止生成");
+                ensure!(!page.browser_closed(), "浏览器已关闭，任务已停止");
+                close_panel(page, active)?;
+                apply(page).with_context(|| format!("重新标注音色失败，首次错误为 {error:#}"))?
+            }
+        };
         ensure!(
             selected.is_empty() || selected == speaker,
             "同一配置的音色回读不一致"

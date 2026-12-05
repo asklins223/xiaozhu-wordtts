@@ -93,7 +93,7 @@ pub(super) fn select_template(page: &mut Page<'_>, config: &PaperConfig) -> Resu
     let selected = format!(
         r#"(() => {{
             const card = ({card});
-            const selected = '.is-selected,.isSelected,.is-checked,.active,.selected,[aria-selected="true"],[aria-checked="true"],[data-selected="true"],input:checked';
+            const selected = '.cardSelected,.is-selected,.isSelected,.is-checked,.active,.selected,[aria-selected="true"],[aria-checked="true"],[data-selected="true"],input:checked';
             return !!card && (card.matches(selected) || !!card.querySelector(selected));
         }})()"#
     );

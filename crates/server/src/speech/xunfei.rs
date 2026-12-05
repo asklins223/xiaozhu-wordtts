@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::browser::{Browser, Page};
 use anyhow::{Context, Result, ensure};
+use base64::Engine;
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -15,6 +16,7 @@ pub(crate) mod login;
 use super::composite::page::SubmitMark;
 
 const HOME: &str = "https://peiyin.xunfei.cn/make";
+const MAX_WORK_BYTES: u64 = 128 * 1024 * 1024;
 
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 
@@ -33,6 +35,15 @@ struct Session {
     browser: Browser,
     url: String,
     request_context: RequestContext,
+    used_editor: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageMode {
+    Compose,
+    Readback,
+    #[cfg(test)]
+    HeadlessCompose,
 }
 
 /// Defaults observed on the provider page itself. The session token stays in memory.
@@ -93,7 +104,16 @@ pub(crate) fn with_page<T>(
     active: &dyn Fn() -> Result<bool>,
     run: impl FnOnce(&mut Page<'_>, &mut RequestContext) -> Result<T>,
 ) -> Result<T> {
-    with_page_url(root, job, active, HOME, false, run)
+    with_page_url(root, job, active, HOME, PageMode::Readback, run)
+}
+
+pub(crate) fn with_fresh_editor<T>(
+    root: &Path,
+    job: Uuid,
+    active: &dyn Fn() -> Result<bool>,
+    run: impl FnOnce(&mut Page<'_>, &mut RequestContext) -> Result<T>,
+) -> Result<T> {
+    with_page_url(root, job, active, HOME, PageMode::Compose, run)
 }
 
 #[cfg(test)]
@@ -104,7 +124,7 @@ pub(crate) fn with_page_at<T>(
     url: &str,
     run: impl FnOnce(&mut Page<'_>, &mut RequestContext) -> Result<T>,
 ) -> Result<T> {
-    with_page_url(root, job, active, url, true, run)
+    with_page_url(root, job, active, url, PageMode::HeadlessCompose, run)
 }
 
 fn with_page_url<T>(
@@ -112,7 +132,7 @@ fn with_page_url<T>(
     job: Uuid,
     active: &dyn Fn() -> Result<bool>,
     url: &str,
-    headless: bool,
+    mode: PageMode,
     run: impl FnOnce(&mut Page<'_>, &mut RequestContext) -> Result<T>,
 ) -> Result<T> {
     let mut guard = match SESSION.get_or_init(|| Mutex::new(None)).lock() {
@@ -132,6 +152,10 @@ fn with_page_url<T>(
         guard.take();
     }
     if guard.is_none() {
+        #[cfg(test)]
+        let headless = mode == PageMode::HeadlessCompose;
+        #[cfg(not(test))]
+        let headless = false;
         let browser = if headless {
             Browser::open_headless(&root.join("xunfei-headless"), url)?
         } else {
@@ -142,11 +166,20 @@ fn with_page_url<T>(
             browser,
             url: url.to_owned(),
             request_context: RequestContext::default(),
+            used_editor: false,
         });
     }
     let session = guard.as_mut().context("讯飞会话未启动")?;
     let mut page = session.browser.page();
-    if let Err(error) = login::ensure_editor(&mut page, &RenderTarget { url, job, active }) {
+    let target = RenderTarget { url, job, active };
+    let entering_editor = (|| {
+        if mode != PageMode::Readback && std::mem::replace(&mut session.used_editor, true) {
+            // The site's order dialog keeps state after closing. Start the next composition in a new document.
+            page.navigate_discarding_editor(target.url, target.active)?;
+        }
+        login::ensure_editor(&mut page, &target)
+    })();
+    if let Err(error) = entering_editor {
         guard.take();
         return Err(error);
     }
@@ -190,33 +223,20 @@ pub(crate) fn download_work_audio(
         active,
     )?;
     let referer = format!("{origin}/");
-    let result = download(&url, output, &referer, active);
-    if result.is_err()
-        && active()?
-        && let Some(fresh) = signed_url(page, request_context, &sign_url, works_id)?
-        && fresh != url
-    {
-        return download(&fresh, output, &referer, active);
+    let Err(mut failed) = download(&url, output, &referer, active) else {
+        return Ok(());
+    };
+    ensure!(active()?, "已停止生成");
+    let fresh = signed_url(page, request_context, &sign_url, works_id)?;
+    let retry_url = fresh.as_deref().unwrap_or(&url);
+    if retry_url != url {
+        let Err(error) = download(retry_url, output, &referer, active) else {
+            return Ok(());
+        };
+        failed = error;
     }
-    result
-}
-
-pub(crate) fn reload_editor(
-    page: &mut Page<'_>,
-    job: Uuid,
-    active: &dyn Fn() -> Result<bool>,
-) -> Result<()> {
-    page.navigate(HOME)?;
-    login::ensure_editor(
-        page,
-        &RenderTarget {
-            url: HOME,
-            job,
-            active,
-        },
-    )?;
-    page.set_control_feedback(true);
-    Ok(())
+    download_in_browser(page, retry_url, output, active)
+        .with_context(|| format!("直连下载失败：{failed}"))
 }
 
 pub(crate) fn lookup_work_by_name(
@@ -723,8 +743,8 @@ fn download(
     referer: &str,
     active: &dyn Fn() -> Result<bool>,
 ) -> Result<()> {
-    const MAX_WORK_BYTES: u64 = 128 * 1024 * 1024;
     let response = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(300)))
         .http_status_as_error(false)
         .build()
@@ -734,7 +754,18 @@ fn download(
         .header("User-Agent", "Mozilla/5.0 WordTTS/1.0")
         .header("Referer", referer)
         .call()
-        .map_err(|_| anyhow::anyhow!("无法连接讯飞音频下载地址"))?;
+        .map_err(|error| {
+            let reason = match error {
+                ureq::Error::BadUri(_) | ureq::Error::Http(_) => "地址格式无效",
+                ureq::Error::HostNotFound => "域名解析失败",
+                ureq::Error::Timeout(_) => "连接超时",
+                ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::TlsRequired => {
+                    "TLS 连接失败"
+                }
+                _ => "网络连接失败",
+            };
+            anyhow::anyhow!("无法连接讯飞音频下载地址（{reason}）")
+        })?;
     ensure!(
         response.status().is_success(),
         "讯飞音频下载失败（HTTP {}）",
@@ -755,7 +786,76 @@ fn download(
         ensure!(bytes <= MAX_WORK_BYTES, "讯飞音频文件过大");
         staged.write_all(&buffer[..read])?;
     }
-    ensure!(bytes > 0, "讯飞音频不完整");
+    finish_download(staged, path)
+}
+
+fn download_in_browser(
+    page: &mut Page<'_>,
+    url: &str,
+    path: &Path,
+    active: &dyn Fn() -> Result<bool>,
+) -> Result<()> {
+    ensure!(active()?, "已停止生成");
+    let uri: ureq::http::Uri = url
+        .parse()
+        .map_err(|_| anyhow::anyhow!("讯飞下载地址无效"))?;
+    ensure!(
+        matches!(uri.scheme_str(), Some("https" | "http")) && uri.host().is_some(),
+        "讯飞下载地址无效"
+    );
+    // Chromium can use the system proxy even when the backend has no proxy environment.
+    let frame = page.call("Page.getFrameTree", json!({}))?;
+    let frame = frame
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .context("找不到讯飞浏览器页面")?;
+    let result = page.call(
+        "Network.loadNetworkResource",
+        json!({"frameId": frame, "url": url, "options": {"disableCache": true, "includeCredentials": false}}),
+    ).map_err(|_| anyhow::anyhow!("浏览器未能下载讯飞音频"))?;
+    let resource = &result["resource"];
+    let status = resource["httpStatusCode"].as_u64();
+    let reason = match resource["netErrorName"].as_str() {
+        Some("net::ERR_CERT_DATE_INVALID") => "讯飞下载服务器的证书日期无效",
+        Some(error) => error,
+        None => "无下载响应",
+    };
+    let stream = resource["stream"].as_str();
+    let outcome = (|| -> Result<()> {
+        ensure!(
+            resource["success"].as_bool() == Some(true)
+                && status.is_none_or(|code| (200..300).contains(&code)),
+            "浏览器下载讯飞音频失败（{}）",
+            status.map_or_else(|| reason.to_owned(), |status| format!("HTTP {status}"))
+        );
+        let stream = stream.context("浏览器未返回讯飞音频流")?;
+        let mut staged = tempfile::NamedTempFile::new_in(path.parent().context("缺少音频目录")?)?;
+        let mut bytes = 0_u64;
+        loop {
+            ensure!(active()?, "已停止生成");
+            let chunk = page.call("IO.read", json!({"handle": stream, "size": 65536}))?;
+            let data = chunk["data"].as_str().context("浏览器音频流无效")?;
+            let decoded = if chunk["base64Encoded"].as_bool() == Some(true) {
+                Cow::Owned(base64::engine::general_purpose::STANDARD.decode(data)?)
+            } else {
+                Cow::Borrowed(data.as_bytes())
+            };
+            bytes += decoded.len() as u64;
+            ensure!(bytes <= MAX_WORK_BYTES, "讯飞音频文件过大");
+            staged.write_all(&decoded)?;
+            if chunk["eof"].as_bool() == Some(true) {
+                return finish_download(staged, path);
+            }
+            ensure!(!decoded.is_empty(), "浏览器音频流提前终止");
+        }
+    })();
+    if let Some(stream) = stream {
+        let _ = page.call("IO.close", json!({"handle": stream}));
+    }
+    outcome
+}
+
+fn finish_download(mut staged: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     let mut head = [0; 4];
     staged.rewind()?;
     staged.read_exact(&mut head).context("讯飞音频不完整")?;
@@ -979,6 +1079,59 @@ return {httpStatus:response.status, data};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn browser_download_keeps_binary_audio_bytes() -> Result<()> {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let mut audio = vec![0xff; 70_000];
+        audio[..4].copy_from_slice(b"ID3\x04");
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok((mut connection, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = connection.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut request = [0; 4096];
+                    let Ok(count) = connection.read(&mut request) else {
+                        continue;
+                    };
+                    let request = String::from_utf8_lossy(&request[..count]);
+                    let (kind, body): (&str, &[u8]) = if request.starts_with("GET /work.mp3 ") {
+                        ("audio/mpeg", &audio)
+                    } else {
+                        ("text/html", b"<!doctype html><title>WordTTS</title>")
+                    };
+                    let _ = write!(connection, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = connection.write_all(body);
+                }
+            });
+            let result = (|| -> Result<()> {
+                let directory = tempfile::tempdir()?;
+                let mut browser = Browser::open_headless(&directory.path().join("profile"), &base)?;
+                let output = directory.path().join("work.mp3");
+                download_in_browser(
+                    &mut browser.page(),
+                    &format!("{base}/work.mp3"),
+                    &output,
+                    &|| Ok(true),
+                )?;
+                ensure!(std::fs::read(output)? == audio, "音频下载字节不一致");
+                Ok(())
+            })();
+            stop.store(true, Ordering::Relaxed);
+            worker.join().expect("HTTP fixture panicked");
+            result
+        })
+    }
 
     #[test]
     #[ignore = "requires an installed Chromium browser"]

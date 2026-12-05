@@ -95,6 +95,19 @@ jobs:
           assets=(dist/windows/XiaozhuWordTTS-win-Setup.exe "$macos" "${linux[0]}")
           for file in "${assets[@]}"; do test -s "$file"; done
 
+          # Later tags can use this Windows baseline even after CI artifacts expire.
+          version=${RELEASE_TAG#v}
+          full="XiaozhuWordTTS-$version-full.nupkg"
+          feed=dist/windows/releases.win.json
+          if [[ -s "$feed" && -s "dist/windows/$full" ]]; then
+            expected=$(jq -er --arg version "$version" --arg name "$full" '
+              .Assets[] | select(.Version == $version and .FileName == $name and .Type == "Full") | .SHA256 | ascii_downcase
+            ' "$feed")
+            actual=$(sha256sum "dist/windows/$full" | cut -d ' ' -f 1)
+            [[ "$actual" == "$expected" ]]
+            assets+=("dist/windows/$full" "$feed")
+          fi
+
           release_json="$RUNNER_TEMP/private-release.json"
           if ! gh release view "$RELEASE_TAG" --json isDraft,assets > "$release_json"; then
             cat > release-notes.md <<EOF

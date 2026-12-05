@@ -57,6 +57,7 @@ let savedRange = null;
 const queue = new Set();
 let toolbarTimer;
 let confirmCount = 0;
+let ignoredGeorge = false;
 const voiceButton = document.querySelector('#voices');
 const voiceSearch = document.querySelector('#voice-search');
 let voiceTimer;
@@ -122,6 +123,7 @@ document.addEventListener('keydown', event => {
 function pick(el) { picked = { id: el.dataset.speakerId, name: el.dataset.name }; }
 function applyVoice() {
   if (!picked) return;
+  if (picked.id === 'sp-george' && !ignoredGeorge) { ignoredGeorge = true; return; }
   const params = Array.from(document.querySelectorAll('#panel input.w-12')).map(input => input.value);
   const selected = savedRange ? savedRange.cloneContents().textContent : (window.getSelection()?.toString() || '');
   if (!selected && !queue.size) return;
@@ -487,11 +489,22 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
                 &|| Ok(true),
             )?;
             merged = Some(output);
+            page.eval("window.previousOrderDialog = true; window.addEventListener('beforeunload', event => { event.preventDefault(); event.returnValue = true; }); true")?;
             Ok(())
         },
     )?;
     assert_eq!(works_id, "mock-1");
     assert_eq!(confirmed, ["mock-1"]);
+    crate::speech::xunfei::with_page_at(
+        &root,
+        uuid::Uuid::new_v4(),
+        &|| Ok(true),
+        &fixture.url,
+        |page, _| {
+            assert_eq!(page.eval("window.previousOrderDialog === undefined")?, true);
+            Ok(())
+        },
+    )?;
     let requests = fixture.requests.lock().unwrap().clone();
     assert_eq!(
         requests

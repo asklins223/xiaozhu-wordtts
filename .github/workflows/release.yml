@@ -11,8 +11,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: xiaozhu-wordtts-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Windows reads its delta baseline before building. Keep tag builds ordered
+  # through activation so another build cannot start from a soon-to-be-old baseline.
+  group: ${{ github.ref_type == 'tag' && 'xiaozhu-wordtts-tag-release' || format('xiaozhu-wordtts-{0}-{1}', github.event_name, github.ref) }}
+  queue: max
 
 jobs:
   checks:
@@ -151,15 +153,12 @@ jobs:
         run: |
           set -euo pipefail
           policy=$(curl -fsS --retry 3 --max-time 20 https://103.106.191.159/asklins223/xiaozhu-wordtts/release.json)
-          base=$(jq -er '.version | select(test("^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$"))' <<< "$policy")
+          base=$(jq -er 'select(has("version")) | if .version == null then "" else .version | strings end' <<< "$policy")
           version=$(cargo pkgid -p wordtts-desktop)
           version=${version##*@}
           output=target/release/Releases
-          if [[ "$version" == "$base" ]]; then
-            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-              echo "版本已在服务器激活：$version" >&2
-              exit 1
-            fi
+          order=$(node scripts/compare-release-versions.mjs "$version" "$base")
+          if [[ -z "$base" || "$order" != 1 ]]; then
             exit 0
           fi
           name="XiaozhuWordTTS-$base-full.nupkg"
@@ -264,25 +263,8 @@ jobs:
       - name: Add platform installers to the release
         run: node scripts/append-installers.mjs update installers
 
-      - name: Register draft on the update server
+      - name: Publish and activate on the update server
         env:
           UPDATE_SERVER_SSH_KEY: ${{ secrets.UPDATE_SERVER_SSH_KEY }}
           UPDATE_SERVER_KNOWN_HOSTS: ${{ secrets.UPDATE_SERVER_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
-          test -n "$UPDATE_SERVER_SSH_KEY" && test -n "$UPDATE_SERVER_KNOWN_HOSTS"
-          credentials=$(mktemp -d)
-          trap 'rm -rf "$credentials"' EXIT
-          printf '%s\n' "$UPDATE_SERVER_SSH_KEY" > "$credentials/key"
-          printf '%s\n' "$UPDATE_SERVER_KNOWN_HOSTS" > "$credentials/known_hosts"
-          chmod 600 "$credentials/key"
-          options=(-o Port=11587 -i "$credentials/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$credentials/known_hosts" -o ConnectTimeout=15)
-          host=root@103.106.191.159
-          stage="$GITHUB_REF_NAME-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          directory="/var/lib/wordtts-updates/xiaozhu-wordtts/incoming/$stage"
-          # shellcheck disable=SC2029
-          ssh "${options[@]}" "$host" "install -d -m 0755 '$directory'"
-          scp "${options[@]}" update/* "$host:$directory/"
-          # shellcheck disable=SC2029
-          ssh "${options[@]}" "$host" "docker exec wordtts-update-server node /app/cli.js publish xiaozhu-wordtts '$GITHUB_REF_NAME' '$stage'"
+        run: bash scripts/publish-update.sh update

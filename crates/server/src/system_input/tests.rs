@@ -36,10 +36,38 @@ fn keeps_paper_subsections_in_one_input_unit() {
         ..Default::default()
     }];
     let review = ManuscriptReview::new(ReviewKind::Paper, groups);
-    let units = plan::units(&review);
+    let units = plan::units(&review, false);
     assert_eq!(units.len(), 1);
     assert_eq!(units[0].title, "信息转述及询问");
     assert_eq!(units[0].segment_ids, [10]);
+}
+
+#[test]
+fn selects_each_original_imitation_question_for_the_single_card_template() -> Result<()> {
+    let name = "九上Unit1模仿朗读(1).docx";
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/documents")
+        .join(name);
+    let document = crate::source::parse(&file, name.into(), SourceFormat::Docx)?;
+    let review = document
+        .manuscript
+        .review
+        .as_ref()
+        .context("样例缺少核对结构")?;
+    assert_eq!(plan::units(review, false).len(), 1);
+    let records = plan::units(review, true);
+    assert_eq!(
+        records
+            .iter()
+            .map(|unit| unit.title.as_str())
+            .collect::<Vec<_>>(),
+        ["第16题", "第17题"]
+    );
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.segment_ids, [index as u32 + 1]);
+        assert!(record.question_id.is_some());
+    }
+    Ok(())
 }
 
 #[test]
@@ -76,7 +104,7 @@ fn real_documents_keep_their_external_record_boundaries() -> Result<()> {
             .review
             .as_ref()
             .context("样例缺少核对结构")?;
-        let units = plan::units(review);
+        let units = plan::units(review, false);
         assert_eq!(units.len(), number_of_units, "{name}");
         let segments = units
             .iter()

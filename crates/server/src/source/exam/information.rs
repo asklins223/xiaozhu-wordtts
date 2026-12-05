@@ -3,8 +3,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 use wordtts_protocol::{
-    ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewOption, SourceSpan,
-    VoiceRole,
+    ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewOption, VoiceRole,
 };
 
 static POINTS_PROMPT: LazyLock<Regex> = LazyLock::new(|| {
@@ -17,13 +16,15 @@ static PLAYBACK_PROMPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^下面[，,]?\s*(?:请)?听录音\s*[一二两三四五六七八九十0-9０-９]+\s*遍\s*[。.]?$")
         .unwrap()
 });
+static ASK_DURATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([0-9]{1,4})\s*秒(?:钟)?\s*(?:的)?提问时间").unwrap());
 
 use super::headings::section;
 use super::{
-    ANSWER_TIME, EXPECTED_COUNT, Paragraph, Script, Segments, answer_label, apply_marked_answer,
-    body_only, figures_in, is_english, item_score_in_text, letter_options, number_and_text,
-    numbered_answers, paragraph_span, plays_in, reference_answers, retelling, score_in_text,
-    scoring_annotation, scoring_fields, script_label, seconds_in, without_tech,
+    ANSWER_TIME, EXPECTED_COUNT, PREPARATION, Paragraph, Script, Segments, answer_label,
+    apply_marked_answer, body_only, figures_in, is_english, item_score_in_text, letter_options,
+    number_and_text, numbered_answers, paragraph_span, plays_in, reference_answers, retelling,
+    score_in_text, scoring_annotation, scoring_fields, script_label, seconds_in, without_tech,
 };
 
 pub(super) fn info_acquisition(
@@ -329,6 +330,11 @@ pub(super) fn info_retelling_ask(
             }
             let question_score = item_score_in_text(heading)
                 .or_else(|| score_in_text(heading).map(|score| score / starts.len().max(1) as f32));
+            let introduction = starts.first().and_then(|(index, _, _)| {
+                block[..*index]
+                    .iter()
+                    .find(|p| p.text.contains("问题") && p.text.contains("提问时间"))
+            });
             for (ordinal, &(index, number, ref prompt)) in starts.iter().enumerate() {
                 let end = starts
                     .get(ordinal + 1)
@@ -337,7 +343,7 @@ pub(super) fn info_retelling_ask(
                 let question = &block[index..end];
                 let source = paragraph_span(question);
                 let answers = answers_by_number.remove(&number).unwrap_or_default();
-                let entry = ReviewEntry {
+                let mut entry = ReviewEntry {
                     number: Some(number),
                     prompt: prompt.clone(),
                     source,
@@ -345,10 +351,43 @@ pub(super) fn info_retelling_ask(
                     answer_source: answers.references.source,
                     scoring: answers.scoring,
                     score: question_score,
-                    answer_seconds: seconds_in(block, &ANSWER_TIME),
+                    preparation_seconds: seconds_in(block, &PREPARATION),
+                    answer_seconds: seconds_in(block, &ASK_DURATION)
+                        .or_else(|| seconds_in(block, &ANSWER_TIME)),
                     figure_ids: figures_in(figures, source, false),
                     ..Default::default()
                 };
+                if ordinal == 0
+                    && let Some(introduction) = introduction
+                {
+                    add_retelling_cue(
+                        &mut entry,
+                        segments,
+                        introduction,
+                        &introduction.text,
+                        "询问信息题目指导文字",
+                        1,
+                    )?;
+                }
+                let previous = ordinal
+                    .checked_sub(1)
+                    .map_or(0, |previous| starts[previous].0 + 1);
+                if let Some(p) = block[previous..index]
+                    .iter()
+                    .rev()
+                    .find(|p| !p.text.trim().is_empty())
+                    && p.text.starts_with("请你准备")
+                    && p.text.contains("问题")
+                {
+                    add_retelling_cue(
+                        &mut entry,
+                        segments,
+                        p,
+                        &p.text,
+                        "询问信息准备指导文字",
+                        u32::from(number),
+                    )?;
+                }
                 section.entries.push(entry);
             }
             group.groups.push(section);
@@ -418,17 +457,6 @@ fn add_retelling_stems(
             });
         Some((*p, text[start..].trim()))
     });
-    let mut add = |p: &Paragraph, text: &str, kind: &str| -> Result<()> {
-        let source = SourceSpan {
-            first: p.number,
-            last: p.number,
-        };
-        if let Some(mut material) = segments.material(text, source, format!("{kind}-1"), None)? {
-            material.role = Some(wordtts_protocol::QUESTION_STEM_ROLE.into());
-            entry.materials.push(material);
-        }
-        Ok(())
-    };
     let first_text = first.text.trim();
     let instruction = prompt
         .filter(|(p, _)| p.number == first.number)
@@ -436,39 +464,72 @@ fn add_retelling_stems(
         .unwrap_or(first_text)
         .trim();
     if !is_english(instruction) {
-        add(first, instruction, "信息转述题目指导文字")?;
+        add_retelling_cue(
+            entry,
+            segments,
+            first,
+            instruction,
+            "信息转述题目指导文字",
+            1,
+        )?;
     }
-    for p in rest {
-        let text = p.text.trim();
-        if prompt.is_some_and(|(prompt, _)| p.number >= prompt.number) || is_english(text) {
-            continue;
-        }
-        let kind = if ["下面请听录音", "请听录音"]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
+    let cues = rest
+        .iter()
+        .copied()
+        .take_while(|p| prompt.is_none_or(|(after, _)| p.number <= after.number))
+        .flat_map(|p| {
+            let text = prompt
+                .filter(|(after, _)| p.number == after.number)
+                .and_then(|(_, end)| p.text.trim().strip_suffix(end))
+                .unwrap_or(p.text.trim());
+            text.split_inclusive(['。', '！', '？'])
+                .map(move |text| (p, text.trim()))
+        })
+        .filter(|(_, text)| !text.is_empty())
+        .collect::<Vec<_>>();
+    let is_playback = |text: &str| PLAYBACK_PROMPT.is_match(text) || text.starts_with("请听录音");
+    let playback = cues.iter().position(|(_, text)| is_playback(text));
+    for (index, (p, text)) in cues.into_iter().enumerate() {
+        let before_playback = playback.is_some_and(|position| index < position);
+        let kind = if is_playback(text) {
+            "信息转述播放指导文字"
+        } else if (with_points && POINTS_PROMPT.is_match(text))
+            || (before_playback
+                && text.starts_with("现在")
+                && text.contains("秒")
+                && (text.contains("阅读") || text.contains("准备")))
         {
-            Some(if with_points {
-                "信息转述播放指导文字"
-            } else {
-                "信息转述阅图指导文字"
-            })
-        } else if text.starts_with("现在") && text.contains("阅读") && text.contains("秒") {
-            Some("信息转述阅图指导文字")
+            "信息转述阅图提示"
         } else if (text.starts_with("现在") || text.starts_with("下面"))
             && text.contains("准备")
             && text.contains("秒")
         {
-            Some("信息转述准备指导文字")
+            "信息转述准备指导文字"
         } else {
-            None
+            continue;
         };
-        if let Some(kind) = kind {
-            add(p, text, kind)?;
-        }
+        add_retelling_cue(entry, segments, p, text, kind, 1)?;
     }
     if let Some((p, text)) = prompt {
-        add(p, text, "信息转述题干")?;
+        add_retelling_cue(entry, segments, p, text, "信息转述题干", 1)?;
         entry.prompt = text.into();
+    }
+    Ok(())
+}
+
+fn add_retelling_cue(
+    entry: &mut ReviewEntry,
+    segments: &mut Segments,
+    paragraph: &Paragraph,
+    text: &str,
+    kind: &str,
+    number: u32,
+) -> Result<()> {
+    if let Some(mut material) =
+        segments.material(text, paragraph.span(), format!("{kind}-{number}"), None)?
+    {
+        material.role = Some(wordtts_protocol::QUESTION_STEM_ROLE.into());
+        entry.materials.push(material);
     }
     Ok(())
 }

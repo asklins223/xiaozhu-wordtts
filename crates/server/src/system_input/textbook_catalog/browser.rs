@@ -409,7 +409,7 @@ pub(super) fn same_origin(left: &Uri, right: &Uri) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NextControl {
+pub(in crate::system_input) enum NextControl {
     Missing,
     Disabled,
     Enabled,
@@ -448,7 +448,7 @@ fn next_control_script(result: &str) -> String {
         .replace("//RESULT//", result)
 }
 
-fn next_control_state(page: &mut Page<'_>) -> Result<NextControl> {
+pub(in crate::system_input) fn next_control_state(page: &mut Page<'_>) -> Result<NextControl> {
     let script = next_control_script(
         "return disabled(button) || disabled(target) ? 'disabled' : 'enabled';",
     );
@@ -459,7 +459,7 @@ fn next_control_state(page: &mut Page<'_>) -> Result<NextControl> {
     })
 }
 
-fn click_next_control(page: &mut Page<'_>, label: &str) -> Result<()> {
+pub(in crate::system_input) fn click_next_control(page: &mut Page<'_>, label: &str) -> Result<()> {
     let script = next_control_script("return target;");
     page.click_expression(&script)
         .with_context(|| format!("无法点击{label}下一页"))

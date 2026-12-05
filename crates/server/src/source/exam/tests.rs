@@ -396,7 +396,7 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
         );
     }
 
-    let retelling = parse_document("信息转述及询问信息 7上- U1.docx")?;
+    let (_, retelling, retelling_audio) = parse_sample("信息转述及询问信息 7上- U1.docx")?;
     let major = &retelling.groups[0].groups[0];
     assert_eq!(major.title, "信息转述及询问");
     assert_eq!(major.groups.len(), 2);
@@ -404,7 +404,7 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
     assert_eq!(major.groups[0].entries.len(), 1);
     assert_eq!(major.groups[0].entries[0].score, Some(6.0));
     let entry = &major.groups[0].entries[0];
-    assert_eq!(entry.materials.len(), 3);
+    assert_eq!(entry.materials.len(), 6);
     assert!(entry.materials[0].role.is_none());
     assert!(
         entry.materials[1..]
@@ -412,6 +412,26 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
             .all(|part| part.role.as_deref() == Some(wordtts_protocol::QUESTION_STEM_ROLE))
     );
     assert!(entry.prompt.starts_with("你的介绍可以这样开始"));
+    let spoken_cues: Vec<_> = entry.materials[2..5]
+        .iter()
+        .map(|material| {
+            retelling_audio
+                .items
+                .iter()
+                .find(|segment| segment.id == material.segment_id)
+                .unwrap()
+                .text
+                .as_str()
+        })
+        .collect();
+    assert_eq!(
+        spoken_cues,
+        [
+            "现在，你有 15 秒钟的时间准备。",
+            "下面请听录音两遍。",
+            "下面你有 50 秒钟的时间准备。"
+        ]
+    );
     assert_eq!(major.groups[1].title, "询问信息");
     assert_eq!(major.groups[1].entries.len(), 2);
     assert!(
@@ -422,6 +442,14 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
     );
     assert_eq!(major.groups[1].entries[0].number, Some(11));
     assert_eq!(major.groups[1].entries[1].number, Some(12));
+    assert_eq!(major.groups[1].entries[0].materials.len(), 2);
+    assert_eq!(major.groups[1].entries[1].materials.len(), 1);
+    assert!(
+        major.groups[1]
+            .entries
+            .iter()
+            .all(|entry| entry.preparation_seconds == Some(15) && entry.answer_seconds == Some(8))
+    );
     assert_eq!(
         major.groups[1].entries[0].answers,
         ["What problem may you have with your plan?"]

@@ -6,10 +6,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use objc2::{MainThreadMarker, msg_send, rc::Retained, rc::autoreleasepool, runtime::Bool};
+use objc2::{
+    MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, rc::autoreleasepool,
+    runtime::Bool, runtime::NSObject,
+};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSPanel, NSScreen,
-    NSWindowAnimationBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSPanel,
+    NSResponder, NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
@@ -21,8 +25,8 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSDate, NSRunLoop};
 use objc2_quartz_core::{CALayer, CATransaction};
 
-use super::curtain::{Curtain, color};
-use super::track::{BORDER, HALO};
+use super::badge::macos::Badge;
+use super::curtain::Curtain;
 use super::{CommandLine, read_commands};
 
 #[cfg(test)]
@@ -30,11 +34,25 @@ use super::{CommandLine, read_commands};
 mod tests;
 
 const WINDOW_TICK: Duration = Duration::from_millis(40);
-const ANIMATION_TICK: Duration = Duration::from_millis(16);
 const GLOW_MARGIN: f64 = 16.0;
 const CORNER_RADIUS: f64 = 12.0;
 
 type WindowInfo = CFDictionary<CFString, CFType>;
+
+define_class!(
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "WordTTSGlowPanel"]
+    struct GlowPanel;
+
+    impl GlowPanel {
+        // 面板要跟随浏览器外沿，顶部光晕允许延伸到菜单栏所在区域。
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame(&self, frame: CGRect, _screen: Option<&NSScreen>) -> CGRect {
+            frame
+        }
+    }
+);
 
 /// CGWindowList 顺序里的一个窗口（front-to-back）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,7 +107,6 @@ pub fn run(pid: u32) -> Result<()> {
     let mut glow = WindowGlow::new(main_thread, i64::from(pid))?;
     let mut desired = None;
     let mut reported = false;
-    let mut started = Instant::now();
     let mut last_sync = None;
     loop {
         loop {
@@ -104,7 +121,6 @@ pub fn run(pid: u32) -> Result<()> {
                     let mode = Some(animated && !reduced.as_bool());
                     if desired != mode {
                         desired = mode;
-                        started = Instant::now();
                         last_sync = None;
                     }
                 }
@@ -125,28 +141,16 @@ pub fn run(pid: u32) -> Result<()> {
             reported = glow.visible;
             super::report_visibility(reported)?;
         }
-        let tick = if desired == Some(true)
-            && let Some(bounds) = glow.shown_bounds
-        {
-            autoreleasepool(|_| {
-                glow.curtain
-                    .advance(bounds.size, CORNER_RADIUS, started.elapsed().as_secs_f64());
-                CATransaction::flush();
-            });
-            ANIMATION_TICK
-        } else {
-            WINDOW_TICK
-        };
-        pump_appkit(tick);
+        pump_appkit(WINDOW_TICK);
     }
 }
 
 struct WindowGlow {
     main_thread: MainThreadMarker,
     pid: i64,
-    panel: Retained<NSPanel>,
-    halo: Retained<CALayer>,
+    panel: Retained<GlowPanel>,
     curtain: Curtain,
+    badge: Badge,
     visible: bool,
     shown_bounds: Option<CGRect>,
     animated: bool,
@@ -167,13 +171,18 @@ impl WindowGlow {
         );
         app.finishLaunching();
 
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            main_thread.alloc(),
-            CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0)),
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            false,
-        );
+        let initial_frame = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
+        let styles = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        // SAFETY: GlowPanel inherits NSPanel's designated initializer and is allocated on the main thread.
+        let panel: Retained<GlowPanel> = unsafe {
+            msg_send![
+                main_thread.alloc::<GlowPanel>(),
+                initWithContentRect: initial_frame,
+                styleMask: styles,
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ]
+        };
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(false);
@@ -188,24 +197,15 @@ impl WindowGlow {
         view.setLayer(Some(&layer));
         view.setWantsLayer(true);
 
-        let halo = CALayer::layer();
-        halo.setCornerRadius(CORNER_RADIUS);
-        halo.setBorderWidth(1.25);
-        halo.setBorderColor(Some(&color(BORDER, 0.70).CGColor()));
-        halo.setShadowColor(Some(&color(HALO, 1.0).CGColor()));
-        halo.setShadowOpacity(0.74);
-        halo.setShadowOffset(CGSize::ZERO);
-        halo.setShadowRadius(7.5);
-        layer.addSublayer(&halo);
-
         let curtain = Curtain::new(&layer);
+        let badge = Badge::new(&layer);
 
         Ok(Self {
             main_thread,
             pid,
             panel,
-            halo,
             curtain,
+            badge,
             visible: false,
             shown_bounds: None,
             animated: false,
@@ -228,12 +228,16 @@ impl WindowGlow {
             self.align(placement.bounds);
             self.shown_bounds = Some(placement.bounds);
         }
-        if resized || self.animated != animated {
-            let frame = CGRect::new(
+        if resized {
+            let browser = CGRect::new(
                 CGPoint::new(GLOW_MARGIN, GLOW_MARGIN),
                 placement.bounds.size,
             );
-            self.curtain.configure(frame, CORNER_RADIUS, animated);
+            self.curtain
+                .configure(browser, self.panel.frame().size, CORNER_RADIUS);
+        }
+        if !self.visible || self.animated != animated {
+            self.curtain.set_breathing(animated);
             self.animated = animated;
         }
         if !self.visible || !placement.directly_above {
@@ -251,7 +255,7 @@ impl WindowGlow {
     fn hide(&mut self) {
         self.shown_bounds = None;
         if std::mem::replace(&mut self.visible, false) {
-            self.curtain.stop();
+            self.curtain.set_breathing(false);
             self.panel.orderOut(None);
             CATransaction::flush();
         }
@@ -277,10 +281,8 @@ impl WindowGlow {
         );
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        self.halo.setFrame(CGRect::new(
-            CGPoint::new(GLOW_MARGIN, GLOW_MARGIN),
-            bounds.size,
-        ));
+        let browser = CGRect::new(CGPoint::new(GLOW_MARGIN, GLOW_MARGIN), bounds.size);
+        self.badge.align(browser, self.panel.backingScaleFactor());
         CATransaction::commit();
     }
 }

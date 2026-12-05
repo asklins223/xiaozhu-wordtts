@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use super::{
     Job, ReviewEntry, ReviewGroup, answer_rows_expression, answer_selected_expression,
     card_expression, card_prompt, choice_answer, labeled_editor, labeled_editor_in_scope,
-    labeled_input_in_scope, option_editor_expression, response, scoring, visit_sections,
+    labeled_input_in_scope, option_editor_expression, response, retelling, scoring, visit_sections,
 };
 use crate::browser::Page;
 
@@ -17,9 +17,12 @@ pub(in crate::system_input) fn verify_saved_groups(
     visit_sections(
         page,
         group,
-        &mut |page, entries, kind, info_acquisition| {
+        &mut |page, section, kind, info_acquisition| {
+            if retelling::applies(section) {
+                return retelling::verify(page, job, section);
+            }
             let mut materials = HashSet::new();
-            for (index, entry) in entries.iter().enumerate() {
+            for (index, entry) in section.entries.iter().enumerate() {
                 let number = entry.number.unwrap_or(index as u16 + 1).to_string();
                 verify_card(
                     page,

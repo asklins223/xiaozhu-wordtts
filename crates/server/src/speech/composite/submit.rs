@@ -284,10 +284,7 @@ fn submit_work(
 ) -> Result<String> {
     for attempt in 1..=4 {
         ensure!(active()?, "已停止生成");
-        let result = xunfei::with_page(root, job_id, active, |page, request_context| {
-            if attempt > 1 {
-                xunfei::reload_editor(page, job_id, active)?;
-            }
+        let result = xunfei::with_fresh_editor(root, job_id, active, |page, request_context| {
             page::prepare_and_submit(
                 page,
                 request_context,

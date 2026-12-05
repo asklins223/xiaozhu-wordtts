@@ -36,7 +36,7 @@ pub(crate) fn text_control(text: &str) -> Result<String> {
             const enabled = el => getComputedStyle(el).pointerEvents !== 'none'
                 && !el.closest(':disabled,[aria-disabled="true"],[data-disabled="true"],.is-disabled,.disabled');
             const match = el => visible(el) && enabled(el) && normalize(el.innerText) === expected;
-            const controls = 'button,a,[role="button"],[role="tab"],.el-button';
+            const controls = 'button,a,[role="button"],[role="tab"],.el-button,.baseBtn,.sureBtn';
             return Array.from(document.querySelectorAll(controls)).find(match)
                 || Array.from(document.querySelectorAll('span,div')).find(el => !el.children.length && !el.closest(controls) && match(el))
                 || null;
@@ -56,6 +56,7 @@ struct Cdp {
     next_id: u64,
     events: VecDeque<Value>,
     requests: HashMap<String, NetworkRequest>,
+    accept_before_unload: bool,
 }
 
 struct NetworkRequest {
@@ -270,6 +271,7 @@ impl Cdp {
             next_id: 1,
             events: VecDeque::new(),
             requests: HashMap::new(),
+            accept_before_unload: false,
         })
     }
 
@@ -347,10 +349,12 @@ impl Cdp {
                         // 页面弹出 alert/confirm 会阻塞后续 CDP 命令；按
                         // Playwright 的默认行为直接关掉（等同旧版自动 dismiss）。
                         if reply["method"].as_str() == Some("Page.javascriptDialogOpening") {
+                            let accept = self.accept_before_unload
+                                && reply["params"]["type"].as_str() == Some("beforeunload");
                             let mut dismiss = json!({
                                 "id": self.next_id,
                                 "method": "Page.handleJavaScriptDialog",
-                                "params": {"accept": false},
+                                "params": {"accept": accept},
                             });
                             self.next_id += 1;
                             if let Some(session) = session {
@@ -433,6 +437,36 @@ impl<'a> Page<'a> {
         self.set_control_feedback(false);
         self.call("Page.navigate", json!({"url": url}))?;
         Ok(())
+    }
+
+    pub(crate) fn navigate_discarding_editor(
+        &mut self,
+        url: &str,
+        active: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        let previous_document = self.eval("performance.timeOrigin")?;
+        self.cdp.accept_before_unload = true;
+        let result = (|| {
+            self.navigate(url)?;
+            let started = Instant::now();
+            loop {
+                ensure!(active()?, "已停止生成");
+                ensure!(!self.browser_closed(), "浏览器已关闭，任务已停止");
+                if self
+                    .eval("performance.timeOrigin")
+                    .is_ok_and(|document| document.is_number() && document != previous_document)
+                {
+                    return Ok(());
+                }
+                ensure!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "讯飞编辑器重新加载超时"
+                );
+                thread::sleep(WAIT_INTERVAL);
+            }
+        })();
+        self.cdp.accept_before_unload = false;
+        result
     }
 
     pub(crate) fn set_control_feedback(&mut self, active: bool) {

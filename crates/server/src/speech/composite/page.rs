@@ -472,24 +472,24 @@ fn apply_voice(
         )?;
     }
     click_control(page, "使用", Some(&panel))?;
-    let mut verified_speaker = String::new();
-    wait_until(
-        || {
-            ensure!(active()?, "已停止生成");
-            if let Ok(id) = verify_marks(page, &speaker_id, params, rows, indices) {
-                verified_speaker = id;
-                return Ok(true);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let verified_speaker = loop {
+        ensure!(active()?, "已停止生成");
+        ensure!(!page.browser_closed(), "浏览器已关闭，任务已停止");
+        match verify_marks(page, &speaker_id, params, rows, indices) {
+            Ok(id) => break id,
+            Err(error) if Instant::now() >= deadline => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "多人配音音色标记回读失败：{voice_name}，第 {} 行起共 {} 行",
+                        indices[0] + 1,
+                        indices.len()
+                    )
+                });
             }
-            Ok(false)
-        },
-        Duration::from_secs(8),
-        Duration::from_millis(120),
-        &format!(
-            "多人配音音色标记回读失败：{voice_name}，第 {} 行起共 {} 行",
-            indices[0] + 1,
-            indices.len()
-        ),
-    )?;
+            Err(_) => thread::sleep(Duration::from_millis(120)),
+        }
+    };
     close_panel(page, active)?;
     Ok(verified_speaker)
 }
@@ -676,6 +676,7 @@ pub(crate) fn prepare_and_submit(
         page.clear_events();
         mark(SubmitMark::MaySubmit)
     })?;
+    progress(0.72, "正在确认讯飞合成回执".into());
     let works_id = super::super::xunfei::submit_and_track(
         page,
         request_context,

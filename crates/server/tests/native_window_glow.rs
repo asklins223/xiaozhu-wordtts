@@ -181,6 +181,7 @@ impl Chromium {
             .arg("--disable-backgrounding-occluded-windows")
             .arg("--use-mock-keychain")
             .arg("--window-size=900,720")
+            .arg("--window-position=36,0")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -442,20 +443,29 @@ fn capture_curtain(browser: &Target, panel: &Target, directory: &Path) -> Result
     let across_toolbar = (inset_y as f64 * 64.0 / GLOW_MARGIN).round() as u32;
     let across_side = (inset_x as f64 * 64.0 / GLOW_MARGIN).round() as u32;
     let (center_x, center_y) = (curtain.width() / 2, curtain.height() / 2);
-    for (x, y) in [
+    let edges = [
         (center_x, inset_y + across_toolbar),
         (center_x, curtain.height() - inset_y - across_toolbar),
         (inset_x + across_side, center_y),
         (curtain.width() - inset_x - across_side, center_y),
-    ] {
+    ];
+    for (x, y) in edges {
         ensure!(
-            curtain.get_pixel(x, y).0[3] >= 24,
+            curtain.get_pixel(x, y).0[3] >= 16,
             "光幕没有覆盖到边缘内侧 ({x}, {y})"
         );
     }
     ensure!(
         curtain.get_pixel(center_x, center_y).0[3] <= 4,
         "窗口中央应保持透明"
+    );
+    let scale = f64::from(inset_y) / GLOW_MARGIN;
+    let badge_y = curtain.height() - inset_y - (36.0 * scale).round() as u32;
+    let badge_x = center_x - (55.0 * scale).round() as u32;
+    let badge_background = curtain.get_pixel(badge_x, badge_y);
+    ensure!(
+        badge_background.0[3] >= 225 && badge_background.0[0] < 100,
+        "浏览器底部中央应显示深色控制状态条"
     );
 
     let reduced: Bool = unsafe {
@@ -464,26 +474,29 @@ fn capture_curtain(browser: &Target, panel: &Target, directory: &Path) -> Result
             accessibilityDisplayShouldReduceMotion
         ]
     };
-    if !reduced.as_bool() {
-        thread::sleep(Duration::from_millis(400));
-        let later = capture(panel, "later.png")?;
-        let changed = curtain
-            .pixels()
-            .zip(later.pixels())
-            .filter(|(first, second)| {
-                first
-                    .0
-                    .iter()
-                    .zip(second.0)
-                    .any(|(before, after)| before.abs_diff(after) >= 6)
-            })
-            .count();
+    let peak = if !reduced.as_bool() {
+        thread::sleep(Duration::from_millis(1450));
+        let peak = capture(panel, "peak.png")?;
+        thread::sleep(Duration::from_millis(2450));
+        let faded = capture(panel, "faded.png")?;
+        let brightness = |frame: &image::RgbaImage| edges.map(|(x, y)| frame.get_pixel(x, y).0[3]);
+        let start = brightness(&curtain);
+        let high = brightness(&peak);
+        let finish = brightness(&faded);
         ensure!(
-            changed > 500,
-            "整窗光幕的高光应在连续画面中移动，变动像素数 {changed}"
+            (0..4).all(|edge| high[edge] >= start[edge] + 12 && high[edge] >= finish[edge] + 12),
+            "四边应该一起亮起再暗下：{start:?} → {high:?} → {finish:?}"
         );
-        eprintln!("整窗光幕高光在连续截图间移动，变动 {changed} 个像素");
-    }
+        let badge_alpha = |frame: &image::RgbaImage| frame.get_pixel(badge_x, badge_y).0[3];
+        ensure!(
+            badge_alpha(&peak).abs_diff(badge_alpha(&curtain)) <= 5,
+            "状态条不随光幕呼吸"
+        );
+        eprintln!("四边同步呼吸：{start:?} → {high:?} → {finish:?}");
+        Some(peak)
+    } else {
+        None
+    };
 
     let mut preview = image::RgbaImage::new(curtain.width(), curtain.height());
     image::imageops::overlay(
@@ -492,9 +505,14 @@ fn capture_curtain(browser: &Target, panel: &Target, directory: &Path) -> Result
         i64::from(inset_x),
         i64::from(inset_y),
     );
-    image::imageops::overlay(&mut preview, &curtain, 0, 0);
     fs::create_dir_all(directory)?;
-    preview.save(directory.join("browser-window-curtain.png"))?;
+    for (frame, name) in std::iter::once((curtain, "browser-window-curtain.png"))
+        .chain(peak.map(|peak| (peak, "browser-window-curtain-bright.png")))
+    {
+        let mut composed = preview.clone();
+        image::imageops::overlay(&mut composed, &frame, 0, 0);
+        composed.save(directory.join(name))?;
+    }
     Ok(())
 }
 

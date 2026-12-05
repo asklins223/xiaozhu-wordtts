@@ -15,6 +15,7 @@ use crate::store::Store;
 mod audio;
 mod base;
 mod response;
+mod retelling;
 mod scoring;
 mod verify;
 pub(super) use audio::ensure_input as ensure_audio_input;
@@ -82,7 +83,11 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                     }
                     existing
                 } else {
-                    page.navigate(url)?;
+                    super::readback::navigate_list(
+                        &mut page,
+                        url,
+                        &[CONTENT_STEP, NEXT_TO_CONTENT],
+                    )?;
                     super::auth::wait_for_page(
                         &mut page,
                         url,
@@ -184,8 +189,8 @@ fn fill_group(
     visit_sections(
         page,
         group,
-        &mut |page, entries, kind, info_acquisition| {
-            fill_section(page, store, job, entries, kind, info_acquisition)
+        &mut |page, section, kind, info_acquisition| {
+            fill_section(page, store, job, section, kind, info_acquisition)
         },
         &mut |page, group| response::fill(page, store, job, group),
     )?;
@@ -196,7 +201,7 @@ fn fill_group(
 fn visit_sections(
     page: &mut crate::browser::Page<'_>,
     group: &ReviewGroup,
-    visit: &mut impl FnMut(&mut crate::browser::Page<'_>, &[ReviewEntry], &str, bool) -> Result<()>,
+    visit: &mut impl FnMut(&mut crate::browser::Page<'_>, &ReviewGroup, &str, bool) -> Result<()>,
     section: &mut impl FnMut(&mut crate::browser::Page<'_>, &ReviewGroup) -> Result<()>,
 ) -> Result<()> {
     if response::applies(group) {
@@ -209,8 +214,9 @@ fn visit_sections(
         }
     } else {
         let (kind, info_acquisition) = open_section(page, title, group.entries.len())?;
-        wait_for_cards(page, kind, group.entries.len())?;
-        visit(page, &group.entries, kind, info_acquisition)?;
+        wait_for_cards(page, kind, group.entries.len())
+            .with_context(|| format!("核对「{title}」的模板题卡"))?;
+        visit(page, group, kind, info_acquisition)?;
     }
     for child in &group.groups {
         visit_sections(page, child, visit, section)?;
@@ -224,8 +230,41 @@ fn open_section(
     count: usize,
 ) -> Result<(&'static str, bool)> {
     let info_acquisition = matches!(title, "听选信息" | "回答问题");
-    if info_acquisition && response::open_outline_subsection(page, "信息获取", title, count)? {
-        return Ok(("录音题", true));
+    let kind = if title.contains("听后选择") {
+        "选择题"
+    } else if title.contains("听后记录") || title.contains("填空") {
+        "填空题"
+    } else {
+        "录音题"
+    };
+    let opened = match title {
+        "听选信息" | "回答问题" => {
+            response::open_outline_subsection(page, &["信息获取"], title, kind, count)?
+        }
+        "信息转述" | "询问信息" => response::open_outline_subsection(
+            page,
+            &["信息转述及询问", "短文复述及提问"],
+            title,
+            kind,
+            count,
+        )?,
+        "第一节 · 听后记录" | "第二节 · 信息转述" => {
+            response::open_outline_subsection(
+                page,
+                &["听后记录并转述信息"],
+                if title.starts_with("第一节") {
+                    "第一节"
+                } else {
+                    "第二节"
+                },
+                kind,
+                count,
+            )?
+        }
+        _ => response::open_outline_part(page, title, kind, count)?,
+    };
+    if opened {
+        return Ok((kind, info_acquisition));
     }
     match title {
         "听选信息" => click_any_text(
@@ -243,13 +282,6 @@ fn open_section(
         "第二节 · 信息转述" => click_any_text(page, &["信息转述"])?,
         _ => click_any_text(page, &[title])?,
     }
-    let kind = if title.contains("听后选择") {
-        "选择题"
-    } else if title.contains("听后记录") || title.contains("填空") {
-        "填空题"
-    } else {
-        "录音题"
-    };
     Ok((kind, info_acquisition))
 }
 
@@ -257,14 +289,26 @@ fn fill_section(
     page: &mut crate::browser::Page<'_>,
     store: &Store,
     job: &Job,
-    entries: &[ReviewEntry],
+    section: &ReviewGroup,
     kind: &str,
     info_acquisition: bool,
 ) -> Result<()> {
-    let mut cursor = 0usize;
+    if retelling::applies(section) {
+        return retelling::fill(page, store, job, section);
+    }
     let mut material_cursor = 0usize;
     let mut seen_materials = std::collections::HashSet::new();
-    for entry in entries {
+    let mut seen_figures = std::collections::HashSet::new();
+    let shared_record_table = section.title == "第一节 · 听后记录";
+    let repeat_source = (section.title == "第二节 · 信息转述")
+        .then_some(section.source)
+        .flatten();
+    let figures = job
+        .manuscript
+        .review
+        .as_ref()
+        .map_or(&[][..], |review| review.figures.as_slice());
+    for (index, entry) in section.entries.iter().enumerate() {
         for material in &entry.materials {
             if info_acquisition && material.is_prompt_audio() {
                 continue;
@@ -281,7 +325,31 @@ fn fill_section(
                 material_cursor += 1;
             }
         }
-        fill_card(page, store, job, entry, kind, &mut cursor, info_acquisition)?;
+        let card = card_expression(kind, index);
+        let number = entry.number.unwrap_or(index as u16 + 1).to_string();
+        fill_card(page, store, job, entry, kind, index, info_acquisition)
+            .with_context(|| format!("录入「{}」第{number}题", section.title))?;
+        let mut figure_ids = entry.figure_ids.clone();
+        if let Some(source) = repeat_source {
+            // 第二节复用第一节听力原文，记录表只保存在第一节。
+            figure_ids.retain(|id| {
+                figures
+                    .iter()
+                    .any(|figure| figure.id == *id && source.contains(figure.source.first))
+            });
+        }
+        if shared_record_table {
+            figure_ids.retain(|id| seen_figures.insert(*id));
+        }
+        let scope = if shared_record_table
+            || matches!(section.title.as_str(), "听后转述" | "信息转述")
+        {
+            format!("({card})?.closest('.rightMiddleContent') || ({card})")
+        } else {
+            card
+        };
+        fill_figure_fields(page, store, job, &figure_ids, &scope, &number)
+            .with_context(|| format!("录入「{}」第{number}题配图", section.title))?;
     }
     Ok(())
 }
@@ -395,13 +463,13 @@ fn fill_card(
     job: &Job,
     entry: &ReviewEntry,
     kind: &str,
-    cursor: &mut usize,
+    index: usize,
     info_acquisition: bool,
 ) -> Result<()> {
-    let card = card_expression(kind, *cursor);
-    let number = entry.number.unwrap_or(*cursor as u16 + 1).to_string();
+    let card = &card_expression(kind, index);
+    let number = &entry.number.unwrap_or(index as u16 + 1).to_string();
     let prompt = card_prompt(entry, info_acquisition);
-    fill_editor_in_scope(page, &card, "题干", &prompt)?;
+    fill_editor_in_scope(page, card, "题干", &prompt).context("填写题干")?;
     if info_acquisition
         && let Some(stem) = entry
             .materials
@@ -409,7 +477,7 @@ fn fill_card(
             .find(|material| material.is_prompt_audio())
     {
         let path = store.clip_path(job, stem.segment_id);
-        let region = audio::region_at(&card, "题干音频", 0);
+        let region = audio::region_at(card, "题干音频", 0);
         ensure!(
             page.eval(&format!("!!({region})"))?.as_bool() == Some(true),
             "第{number}题没有找到“题干音频”音频字段"
@@ -423,19 +491,18 @@ fn fill_card(
     if kind == "选择题" {
         ensure!(!entry.options.is_empty(), "第{number}题缺少选项");
         // 旧版 _ensure_option_count：多的删、少的加，把选项行整理成精确条数。
-        ensure_option_editors(page, &card, entry.options.len())
+        ensure_option_editors(page, card, entry.options.len())
             .with_context(|| format!("第{number}题选项行整理失败"))?;
         for (index, option) in entry.options.iter().enumerate() {
-            let editor = option_editor_expression(&card, index, entry.options.len());
-            page.fill_expression(&editor, &option.text)?;
+            let editor = option_editor_expression(card, index, entry.options.len());
+            page.fill_expression(&editor, &option.text)
+                .with_context(|| format!("填写第{}个选项", index + 1))?;
         }
-        select_answer(page, &card, choice_answer(entry, &number)?)?;
+        select_answer(page, card, choice_answer(entry, number)?).context("选择正确答案")?;
     } else {
-        fill_answer_fields(page, entry, &card, &number)?;
+        fill_answer_fields(page, entry, card, number)?;
     }
-    fill_figure_fields(page, store, job, entry, &card, &number)?;
-    fill_score_fields(page, entry, &card, info_acquisition)?;
-    *cursor += 1;
+    fill_score_fields(page, entry, card, info_acquisition)?;
     pacing::pace(Beat::Item);
     Ok(())
 }
@@ -455,11 +522,11 @@ fn fill_figure_fields(
     page: &mut crate::browser::Page<'_>,
     store: &Store,
     job: &Job,
-    entry: &ReviewEntry,
+    figure_ids: &[u32],
     scope: &str,
     number: &str,
 ) -> Result<()> {
-    for figure_id in &entry.figure_ids {
+    for figure_id in figure_ids {
         let figure = job
             .manuscript
             .review
@@ -793,7 +860,28 @@ fn figure_file_input(page: &mut crate::browser::Page<'_>, scope: &str) -> Result
 fn figure_upload_input(scope: &str, labels: &[&str]) -> String {
     let labels = serde_json::to_string(labels).unwrap();
     format!(
-        r#"(() => {{ const scope = ({scope}); if (!scope) return null; for (const label of {labels}) {{ const nodes = Array.from(scope.querySelectorAll('*')).filter(el => el.children.length === 0 && el.textContent.trim() === label); for (const labelEl of nodes) {{ let node = labelEl; for (let i = 0; i < 7 && node && node !== scope; i++, node = node.parentElement) {{ const inputs = Array.from(node.querySelectorAll('input[type="file"]')).filter(input => !input.closest('.examAudioContent')); if (inputs.length === 1) return inputs[0]; if (inputs.length > 1) break; }} }} }} return null; }})()"#
+        r#"(() => {{
+            const scope = ({scope});
+            if (!scope) return null;
+            const inputs = node => Array.from(node.querySelectorAll('input[type="file"]'))
+                .filter(input => !input.closest('.examAudioContent'));
+            const pictures = inputs(scope).filter(input => /(?:image\/|\.(?:jpe?g|png)\b)/i.test(input.accept));
+            if (pictures.length === 1) return pictures[0];
+            const normalize = text => text.replace(/\s+/g, '');
+            for (const label of {labels}) {{
+                const nodes = Array.from(scope.querySelectorAll('*')).filter(el => !el.children.length
+                    && normalize(el.textContent) === normalize(label));
+                for (const labelEl of nodes) {{
+                    let node = labelEl;
+                    for (let i = 0; i < 7 && node && node !== scope; i++, node = node.parentElement) {{
+                        const files = inputs(node);
+                        if (files.length === 1) return files[0];
+                        if (files.length > 1) break;
+                    }}
+                }}
+            }}
+            return null;
+        }})()"#
     )
 }
 
@@ -935,17 +1023,19 @@ fn wait_for_expression(
 }
 
 fn wait_for_cards(page: &mut crate::browser::Page<'_>, kind: &str, count: usize) -> Result<()> {
-    let expression = card_expression(kind, count.saturating_sub(1));
-    wait_for_expression(page, &expression, Duration::from_secs(60))?;
-    let actual = page
-        .eval(&format!("({}).length", cards_expression(kind)))?
-        .as_u64()
-        .unwrap_or(0);
-    ensure!(
-        actual == count as u64,
-        "当前页面有 {actual} 个{kind}，输入提供 {count} 个；请按页面实际题卡补齐后再执行"
-    );
-    Ok(())
+    let quantity = format!("({}).length", cards_expression(kind));
+    let started = Instant::now();
+    loop {
+        let actual = page.eval(&quantity)?.as_u64().unwrap_or(0);
+        if actual == count as u64 {
+            return Ok(());
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(60),
+            "当前模板显示 {actual} 个{kind}，文稿需要 {count} 个"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[cfg(test)]

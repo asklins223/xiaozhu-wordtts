@@ -410,10 +410,7 @@ impl Desktop {
             ),
             Some(EntryLookup::Found {
                 record_id: Some(id),
-            }) => (
-                format!("查到平台编号 {id}"),
-                kind == EntryKind::Paper && known.as_ref() == Some(id),
-            ),
+            }) => (format!("查到平台编号 {id}"), known.as_ref() == Some(id)),
             Some(EntryLookup::Found { record_id: None }) => {
                 ("查到一条同名记录，请核对平台编号。".into(), false)
             }
@@ -439,7 +436,10 @@ impl Desktop {
         let resume = can_resume.then(|| {
             self.control(
                 "system-input-resume-draft",
-                "继续录入原试卷",
+                match kind {
+                    EntryKind::Paper => "继续录入原试卷",
+                    EntryKind::Textbook => "继续录入原课文",
+                },
                 Tone::Secondary,
                 available,
                 palette,

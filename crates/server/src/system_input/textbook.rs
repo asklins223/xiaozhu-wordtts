@@ -1,4 +1,5 @@
 use super::pacing::{self, Beat};
+use super::textbook_catalog::browser::{NextControl, click_next_control, next_control_state};
 use super::{hash_bytes, now};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -18,9 +19,8 @@ use crate::store::Store;
 pub(super) const TEXTBOOK_LIST: &str = "https://admin.lexuejun.cn/#/resource/text";
 const TEXT_ROLE_LIST: &str = "https://admin.lexuejun.cn/#/text-role";
 const PARAGRAPHS: &str = "Array.from(document.querySelectorAll('.paragraphContent')).filter(el => el.getBoundingClientRect().width > 0)";
-const CREATE_TEXTBOOK: &str = "/admin-api/system/textbook/create";
-const SAVE_TEXTBOOK: &str = "/admin-api/system/textbook/content/update";
 const NEXT_TO_CONTENT: &str = "下一步：录入课文内容";
+pub(super) const EDITOR_STEPS: &[&str] = &["第二步：录入课文句子内容", NEXT_TO_CONTENT];
 
 pub(super) fn run(store: &Store, job: &Job) -> Result<()> {
     run_at_with_roles(store, job, TEXTBOOK_LIST, TEXT_ROLE_LIST)
@@ -78,54 +78,73 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
             } else {
                 Duration::from_secs(120)
             };
+            let existing = state.units[index].observed_record_id.clone();
             let entered = (|| -> Result<String> {
                 let paragraphs = unit_paragraphs(store, job, &unit)?;
                 let mut page = browser.page();
                 page.set_control(Some(&check));
-                page.navigate(url)?;
-                super::auth::wait_for_page(&mut page, url, "新增课文", super::auth::ENTRY_TIMEOUT)?;
-                if target.form == TextbookForm::RolePlay {
-                    let key = [
-                        classification.version.clone(),
-                        classification.stage.clone(),
-                        classification.grade.clone(),
-                        classification.volume.clone(),
-                    ];
-                    let verified = verified_roles.entry(key).or_default();
-                    let roles: Vec<_> = collect_roles(&paragraphs)
-                        .into_iter()
-                        .filter(|role| !verified.contains(&speaker_key(role)))
-                        .collect();
-                    if !roles.is_empty() {
-                        ensure_roles(&mut page, &roles, classification, role_url, url)?;
-                        verified.extend(roles.iter().map(|role| speaker_key(role)));
-                        super::auth::wait_for_page(
-                            &mut page,
-                            url,
-                            "新增课文",
-                            super::auth::ENTRY_TIMEOUT,
-                        )?;
-                    }
-                }
-                fill_base_form(&mut page, classification, target)?;
-                let next = text_control(NEXT_TO_CONTENT)?;
-                wait_for(&mut page, &next).context("课文基础信息尚未通过平台校验")?;
-                page.click_with_boundary(&next, |page| {
+                let external_id = if let Some(existing) = existing {
                     super::mark_submitted(store, job.id, &unit.id)?;
-                    page.clear_events();
-                    page.set_control(None);
-                    Ok(())
-                })?;
-                let external_id = super::feedback::wait_for_response(
-                    &mut page,
-                    url,
-                    &["POST", "PUT"],
-                    |path| path == CREATE_TEXTBOOK,
-                    timeout,
-                    |_, body| Ok(find_external_id(body)),
-                )
-                .context("无法确认新建课文的编号，请在平台核对草稿")?;
-                super::observe_record(store, job.id, &unit.id, &external_id)?;
+                    super::readback::open_textbook(&mut page, url, target, &existing, timeout)?;
+                    existing
+                } else {
+                    super::readback::navigate_list(&mut page, url, EDITOR_STEPS)?;
+                    super::auth::wait_for_page(
+                        &mut page,
+                        url,
+                        "新增课文",
+                        super::auth::ENTRY_TIMEOUT,
+                    )?;
+                    if target.form == TextbookForm::RolePlay {
+                        let key = [
+                            classification.version.clone(),
+                            classification.stage.clone(),
+                            classification.grade.clone(),
+                            classification.volume.clone(),
+                        ];
+                        let verified = verified_roles.entry(key).or_default();
+                        let roles: Vec<_> = collect_roles(&paragraphs)
+                            .into_iter()
+                            .filter(|role| !verified.contains(&speaker_key(role)))
+                            .collect();
+                        if !roles.is_empty() {
+                            ensure_roles(&mut page, &roles, classification, role_url, url)?;
+                            verified.extend(roles.iter().map(|role| speaker_key(role)));
+                            super::auth::wait_for_page(
+                                &mut page,
+                                url,
+                                "新增课文",
+                                super::auth::ENTRY_TIMEOUT,
+                            )?;
+                        }
+                    }
+                    fill_base_form(&mut page, classification, target)?;
+                    let next = text_control(NEXT_TO_CONTENT)?;
+                    wait_for(&mut page, &next).context("课文基础信息尚未通过平台校验")?;
+                    page.click_with_boundary(&next, |page| {
+                        super::mark_submitted(store, job.id, &unit.id)?;
+                        page.clear_events();
+                        page.set_control(None);
+                        Ok(())
+                    })?;
+                    let external_id = super::feedback::wait_for_response(
+                        &mut page,
+                        url,
+                        &["POST", "PUT"],
+                        |path| {
+                            matches!(
+                                path,
+                                "/admin-api/system/text/create"
+                                    | "/admin-api/system/textbook/create"
+                            )
+                        },
+                        timeout,
+                        |_, body| Ok(find_external_id(body)),
+                    )
+                    .context("无法确认新建课文的编号，请在平台核对草稿")?;
+                    super::observe_record(store, job.id, &unit.id, &external_id)?;
+                    external_id
+                };
                 page.set_control(Some(&check));
                 page.wait_for_text_timeout("第二步：录入课文句子内容", timeout)?;
                 fill_unit_content(&mut page, target.form, &paragraphs)?;
@@ -137,12 +156,19 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                     &mut page,
                     url,
                     &["POST", "PUT"],
-                    |path| path == SAVE_TEXTBOOK,
+                    |path| {
+                        matches!(
+                            path,
+                            "/admin-api/system/text/update"
+                                | "/admin-api/system/textbook/content/update"
+                        )
+                    },
                     timeout,
                     |_, body| {
                         let Some(data) = super::feedback::successful_data(body) else {
                             return Ok(None);
                         };
+                        ensure!(data.as_bool() != Some(false), "平台未保存课文内容");
                         let returned = data
                             .get("textbookId")
                             .or_else(|| data.get("textId"))
@@ -155,7 +181,7 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                     },
                 )
                 .context("平台未确认保存课文内容")?;
-                super::readback::textbook(&mut page, url, &target.name_zh, &external_id, timeout)?;
+                super::readback::textbook(&mut page, url, target, &external_id, timeout)?;
                 Ok(external_id)
             })();
             match entered {
@@ -201,7 +227,32 @@ fn ensure_roles(
     );
     page.navigate(role_url)?;
     super::auth::wait_for_page(page, role_url, "添加角色", super::auth::ENTRY_TIMEOUT)?;
-    wait_for(page, &ready)?;
+    let save = text_control("保存角色")?;
+    // 路由切换可保留上一次名称筛选后的第 0 页。角色册别匹配前恢复列表初始页。
+    let broken_page = format!("!!({})", super::auth::PAGINATION_WARNING);
+    let settled = format!("({ready}) || ({save}) || ({broken_page})");
+    wait_for(page, &settled).context("等待角色列表加载")?;
+    if page.eval(&broken_page)?.as_bool() == Some(true) {
+        if page.eval(&format!("({ROWS}).length > 0"))?.as_bool() == Some(true) {
+            super::auth::dismiss_pagination_warning(page)?;
+        } else {
+            page.set_control_feedback(false);
+            page.call("Page.reload", serde_json::json!({}))?;
+            super::auth::wait_for_page(page, role_url, "添加角色", super::auth::ENTRY_TIMEOUT)?;
+            wait_for(page, &settled).context("重新打开角色列表后未能恢复初始页")?;
+            ensure!(
+                page.eval(&broken_page)?.as_bool() != Some(true),
+                "重新打开后，乐学角色列表仍返回无效页码"
+            );
+        }
+    }
+    if page.eval(&format!("!!({save})"))?.as_bool() == Some(true) {
+        // The role list and editor share a route. The platform keeps an
+        // unfinished editor mounted when switching away and back to the list.
+        close_role_editor(page, &save).context("关闭上一次未完成的角色编辑")?;
+    }
+    let ready = format!("({ready}) && !({save})");
+    wait_for(page, &ready).context("等待角色列表加载")?;
     let values = [
         &classification.version,
         &classification.stage,
@@ -225,26 +276,27 @@ fn ensure_roles(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let next = r#"Array.from(document.querySelectorAll('.el-pagination .btn-next,.el-pagination [aria-label]')).find(el => {
-            const rect = el.getBoundingClientRect();
-            const label = String(el.getAttribute('aria-label') || el.textContent || '');
-            return rect.width > 0 && rect.height > 0 && !el.closest(':disabled,[aria-disabled="true"],.is-disabled')
-                && (el.classList.contains('btn-next') || /下一页|next/i.test(label));
-        })"#;
-        if page.eval(&format!("!!({next})"))?.as_bool() != Some(true) {
+        if next_control_state(page)? != NextControl::Enabled {
             break false;
         }
         ensure!(
             visited.len() < 100 && visited.insert(signature.clone()),
             "课文角色列表分页重复，无法确认册别是否已存在"
         );
-        page.click_expression(next)?;
+        click_next_control(page, "课文角色列表")?;
         let signature = serde_json::to_string(&signature)?;
         wait_for(page, &format!("({ready}) && (() => {{ const rows = {row_signature}; return !!rows && rows !== {signature}; }})()"))
             .context("等待课文角色列表翻页超时")?;
     };
     if exists {
-        click_text_in_scope(page, &row, "修改")?;
+        let edit = ["修改", "编辑"];
+        if let Err(error) = click_text_in_scope(page, &row, &edit) {
+            if page.eval(&broken_page)?.as_bool() != Some(true) {
+                return Err(error).context("打开当前册别的角色编辑");
+            }
+            super::auth::dismiss_pagination_warning(page)?;
+            click_text_in_scope(page, &row, &edit).context("打开当前册别的角色编辑")?;
+        }
     } else {
         click_any_label(page, &["添加角色"])?;
         wait_for(
@@ -263,42 +315,63 @@ fn ensure_roles(
             select_classification(page, index, value)?;
         }
     }
-    wait_for(
-        page,
-        "!!Array.from(document.querySelectorAll('*')).find(el => el.children.length === 0 && el.textContent.trim() === '保存角色')",
-    )?;
+    wait_for(page, &format!("!!({save})")).context("等待角色保存控件")?;
+    let inputs = r#"Array.from(document.querySelectorAll('input[placeholder="如 Li Lei"]')).filter(input => input.getClientRects().length)"#;
+    let empty = format!("({inputs}).findIndex(input => !input.value.trim())");
     let mut added = false;
     for role in roles {
         let selected = format!(
-            "Array.from(document.querySelectorAll('input[placeholder=\"如 Li Lei\"]')).some(input => input.value.trim().toLocaleLowerCase() === {})",
+            "({inputs}).some(input => input.value.trim().toLocaleLowerCase() === {})",
             serde_json::to_string(&role.to_lowercase())?
         );
         if page.eval(&selected)?.as_bool() == Some(true) {
             continue;
         }
-        let empty = "Array.from(document.querySelectorAll('input[placeholder=\"如 Li Lei\"]')).find(input => !input.value.trim()) || null";
-        if page.eval(&format!("!!({empty})"))?.as_bool() != Some(true) {
-            click_any_label(page, &["添加新角色"])?;
+        if page.eval(&empty)?.as_i64() == Some(-1) {
+            let button = text_control("添加新角色")?;
+            let add = format!(
+                "Array.from(document.querySelectorAll('.addNewCharacterBtn')).find(el => el.getClientRects().length && el.innerText.trim() === '添加新角色') || ({button})"
+            );
+            page.click_expression(&add).context("点击「添加新角色」")?;
+            wait_for(page, &format!("({empty}) >= 0")).context("等待新增角色输入框")?;
         }
-        page.fill_expression(empty, &role)?;
-        let role = serde_json::to_string(&role)?;
-        let actual = page.eval(&format!("Array.from(document.querySelectorAll('input[placeholder=\"如 Li Lei\"]')).some(input => input.value.trim() === {role})"))?;
-        ensure!(actual.as_bool() == Some(true), "角色名称回读失败：{role}");
+        let index = page
+            .eval(&empty)?
+            .as_u64()
+            .context("缺少可填写的空白角色输入框")?;
+        let input = format!("({inputs})[{index}]");
+        page.fill_expression(&input, role)
+            .with_context(|| format!("填写角色「{role}」"))?;
         added = true;
     }
     if added {
-        click_any_label(page, &["保存角色"])?;
+        page.click_expression(&save).context("点击「保存角色」")?;
+        let rejected = "Array.from(document.querySelectorAll('.tipContent')).some(el => el.getClientRects().length && el.innerText.includes('请勿重复添加'))";
         // 旧版保存后要等编辑表单关闭、列表数据恢复（含缓存行）才返回。
-        wait_for(
-            page,
-            "!Array.from(document.querySelectorAll('input[placeholder=\"如 Li Lei\"]')).some(el => el.getBoundingClientRect().width > 0)",
-        )?;
-        wait_for(page, &ready)?;
-    } else if let Ok(()) = click_any_label(page, &["取消"]) {
-        wait_for(page, "document.body.innerText.includes('查询')")?;
+        wait_for(page, &format!("({ready}) || ({rejected})")).context("保存后未返回角色列表")?;
+        if page.eval(rejected)?.as_bool() == Some(true) {
+            let same_volume = "Array.from(document.querySelectorAll('.tipContent')).find(el => el.getClientRects().length && el.innerText.includes('请勿重复添加'))";
+            click_text_in_scope(page, same_volume, &["确定"]).context("关闭重复册别提示")?;
+            close_role_editor(page, &save)?;
+            anyhow::bail!("乐学已有相同教材册别的角色，需从现有角色列表续录");
+        }
+    } else {
+        close_role_editor(page, &save)?;
     }
     page.navigate(return_url)?;
     Ok(())
+}
+
+fn close_role_editor(page: &mut crate::browser::Page<'_>, save: &str) -> Result<()> {
+    let confirm = text_control("确认退出")?;
+    if page.eval(&format!("!!({confirm})"))?.as_bool() != Some(true) {
+        page.click_text("取消")?;
+    }
+    wait_for(page, &format!("!({save}) || ({confirm})"))?;
+    if page.eval(&format!("!!({confirm})"))?.as_bool() == Some(true) {
+        page.click_expression(&confirm)?;
+    }
+    wait_for(page, &format!("!({save})"))
 }
 
 fn collect_roles(paragraphs: &[Paragraph]) -> Vec<&str> {
@@ -311,9 +384,13 @@ fn collect_roles(paragraphs: &[Paragraph]) -> Vec<&str> {
         .collect()
 }
 
-fn click_text_in_scope(page: &mut crate::browser::Page<'_>, scope: &str, text: &str) -> Result<()> {
+fn click_text_in_scope(
+    page: &mut crate::browser::Page<'_>,
+    scope: &str,
+    text: &[&str],
+) -> Result<()> {
     let text = serde_json::to_string(text)?;
-    page.click_expression(&format!("(() => {{ const scope = ({scope}); return scope && Array.from(scope.querySelectorAll('*')).find(el => el.children.length === 0 && el.textContent.trim() === {text} && el.getBoundingClientRect().width > 0) || null; }})()"))
+    page.click_expression(&format!("(() => {{ const scope = ({scope}); const labels = {text}; const controls = 'button,a,[role=button],.modifyBtn,.baseBtn,.sureBtn'; return scope && Array.from(scope.querySelectorAll(controls + ',span,div')).find(el => (el.matches(controls) || !el.children.length) && labels.includes(el.innerText.trim()) && el.getBoundingClientRect().width > 0) || null; }})()"))
 }
 
 fn wait_for(page: &mut crate::browser::Page<'_>, condition: &str) -> Result<()> {
@@ -605,13 +682,13 @@ fn replace_card_editor(
 ) -> Result<()> {
     wait_for(page, &format!("!!({field})"))?;
     page.click_expression(field)?;
+    page.select_all_in(field)?;
     ensure!(
-        page.eval(&format!("document.activeElement === ({field})"))?
+        page.eval(&format!("({field})?.contains(document.activeElement)"))?
             .as_bool()
             == Some(true),
         "录入编辑器未获得焦点"
     );
-    page.select_all_in(field)?;
     page.press_backspace()?;
     if !value.is_empty() {
         page.insert_text(value)?;
@@ -661,6 +738,12 @@ fn ensure_card_count(
     add_labels: &[&str],
 ) -> Result<()> {
     let quantity = format!("({cards}).length");
+    // The editor can mount before the initial outline arrives. Wait for its
+    // default card before adding any so the two operations cannot race.
+    let initial = std::time::Instant::now();
+    while page.eval(&quantity)?.as_u64() == Some(0) && initial.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(100));
+    }
     let mut current = page.eval(&quantity)?.as_u64().unwrap_or(0) as usize;
     while current < count {
         let labels = serde_json::to_string(add_labels)?;
@@ -668,8 +751,10 @@ fn ensure_card_count(
             r#"(() => {{
             const root = ({scope});
             const labels = {labels};
-            return Array.from(root?.querySelectorAll('button,[role="button"],.el-button') || [])
-                .find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true' && el.getBoundingClientRect().width > 0 && labels.includes(el.textContent.trim())) || null;
+            const controls = Array.from(root?.querySelectorAll('button,[role="button"],.el-button,.addNextBtn,.addBtn') || []);
+            return labels.map(label => controls.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+                && el.getClientRects().length && getComputedStyle(el).visibility === 'visible'
+                && el.innerText.trim() === label)).find(Boolean) || null;
         }})()"#
         );
         wait_for(page, &format!("!!({add})"))
@@ -681,7 +766,11 @@ fn ensure_card_count(
             .as_u64()
             .context("无法读取课文卡片数量")? as usize;
     }
-    ensure!(current == count, "课文页面卡片数量与文稿不一致");
+    ensure!(
+        current == count,
+        "「{}」所在区域有 {current} 张卡片，文稿需要 {count} 张",
+        add_labels[0]
+    );
     Ok(())
 }
 
@@ -724,6 +813,28 @@ mod tests {
         ReviewGroup, ReviewKind, ReviewMaterial, Segment, SourceFormat, SystemInputRequest,
         VoiceSettings,
     };
+
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn waits_for_the_platform_outline_before_adding_a_paragraph() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let mut browser = Browser::open_headless(profile.path(), "about:blank")?;
+        let mut page = browser.page();
+        page.eval(
+            r#"(() => {
+                document.body.innerHTML = '<section id="outline"></section><button>继续添加段落</button>';
+                const add = () => document.querySelector('#outline').insertAdjacentHTML('beforeend', '<div class="paragraphContent">新段落</div>');
+                window.addedByClick = 0;
+                document.querySelector('button').onclick = () => { window.addedByClick++; add(); };
+                setTimeout(add, 450);
+            })()"#,
+        )?;
+        ensure_card_count(&mut page, "document", PARAGRAPHS, 2, &["继续添加段落"])?;
+        assert_eq!(page.eval("window.addedByClick")?, 1);
+        assert_eq!(page.eval(&format!("({PARAGRAPHS}).length"))?, 2);
+        browser.close()?;
+        Ok(())
+    }
 
     #[test]
     fn collects_unique_roles_from_the_selected_paragraphs() {
@@ -770,7 +881,7 @@ mod tests {
             error: None,
         };
         let review = job.manuscript.review.as_ref().context("缺少文稿核对结构")?;
-        let units = super::super::plan::units(review);
+        let units = super::super::plan::units(review, false);
         let reading_plus = units
             .iter()
             .filter(|unit| unit.title.contains("Reading Plus"))
@@ -838,19 +949,24 @@ mod tests {
 <div class="el-select__wrapper" id="grade"><span>年级</span></div>
 <div class="el-select__wrapper" id="volume"><span>册别</span></div>
 <button id="add-role">添加新角色</button>
-<input placeholder="如 Li Lei" value="Li Lei"><button id="cancel-role">取消</button>
+<input placeholder="如 Li Lei" value="Han Meimei"><button id="cancel-role">取消</button>
 <button id="save-role">保存角色</button>
 </div>
 <div id="role-table"><div class="el-table__row">其他教材 / 初中 / 七年级 / 上册</div></div>
-<div class="el-pagination"><button class="btn-next">下一页</button></div>
+<div><button id="next-page"><span class="arrow-right">下一页</span></button></div>
 <script>
 const values={version:'人教版',stage:'初中',grade:'七年级',volume:'上册'};
-const next=document.querySelector('.btn-next');
+const next=document.querySelector('#next-page');
 next.onclick=()=>setTimeout(()=>{
-  document.querySelector('#role-table').innerHTML='<div class="el-table__row">人教版 / 初中 / 七年级 / 上册<button onclick="document.querySelector(\'#role-form\').style.display=\'block\'">修改</button></div>';
+  document.querySelector('#role-table').innerHTML='<div class="el-table__row">人教版 / 初中 / 七年级 / 上册<button onclick="document.querySelector(\'#role-form\').style.display=\'block\'">编辑</button></div>';
   next.disabled=true;
 },900);
 document.querySelector('#cancel-role').onclick=()=>{document.querySelector('#role-form').style.display='none'};
+document.querySelector('#add-role').onclick=()=>{document.querySelector('#cancel-role').insertAdjacentHTML('beforebegin','<input placeholder="如 Li Lei">')};
+document.querySelector('#save-role').onclick=()=>{
+  const names=Array.from(document.querySelectorAll('#role-form input')).map(input=>input.value);
+  if (names.join('|')==='Han Meimei|Li Lei') document.querySelector('#role-form').style.display='none';
+};
 for(const id of Object.keys(values))document.getElementById(id).onclick=function(){this.querySelector('span').textContent=values[id]};
 </script></body></html>"#;
                     let _ = write!(
@@ -878,7 +994,7 @@ for(const id of Object.keys(values))document.getElementById(id).onclick=function
                 }
                 if server_saved.load(Ordering::Relaxed) {
                     let body = r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
-<h1>课文管理</h1><button>新增课文</button>
+<h1>课文管理</h1><div class="baseBtn"><svg width="12" height="12"></svg>新增课文</div>
 <input placeholder="请输入课文名称">
 <div id="rows"></div>
 <script>
@@ -898,7 +1014,7 @@ document.querySelector('input[placeholder="请输入课文名称"]').addEventLis
                 }
                 let body = r#"<!doctype html><html><head><meta charset="utf-8">
 <style>.el-select__wrapper,.el-select-dropdown__item{width:140px;padding:6px;border:1px solid #ddd}</style></head><body>
-<button id="new" onclick="document.getElementById('form').style.display='block'">新增课文</button>
+<div class="baseBtn" id="new" onclick="document.getElementById('form').style.display='block'"><svg width="12" height="12"></svg>新增课文</div>
 <div id="form" style="display:none">
 <input placeholder="请输入课文名称（中文）"><input placeholder="请输入课文名称（英文）">
 <div class="el-select__wrapper" data-option="角色扮演">课文形式</div>
@@ -908,7 +1024,7 @@ document.querySelector('input[placeholder="请输入课文名称"]').addEventLis
 <div class="el-select__wrapper" data-option="上册">册别</div>
 <div class="el-select__wrapper" data-option="第三单元">教材单元</div>
 <div class="el-select__wrapper" data-option="第一课时">课时</div>
-<button id="next" onclick="if(![...document.querySelectorAll('.el-select__wrapper')].every(field=>field.innerText===field.dataset.option)||[...document.querySelectorAll('#form input')].some(field=>!field.value))return;fetch('/admin-api/system/textbook/create',{method:'POST'}).then(r=>r.json()).then(()=>document.getElementById('cards').style.display='block')">下一步:录入课文内容</button>
+<div id="next" class="sureBtn" onclick="if(![...document.querySelectorAll('.el-select__wrapper')].every(field=>field.innerText===field.dataset.option)||[...document.querySelectorAll('#form input')].some(field=>!field.value))return;fetch('/admin-api/system/textbook/create',{method:'POST'}).then(r=>r.json()).then(()=>document.getElementById('cards').style.display='block')"><svg width="12" height="12"></svg>下一步:录入课文内容</div>
 </div>
 <div id="cards" style="display:none"><h2>第二步：录入课文句子内容</h2><div class="expandContent">
 <button class="characterItem" onclick="this.classList.add('characterSelected')">Li Lei</button>

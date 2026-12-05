@@ -22,6 +22,9 @@ use wordtts_protocol::{
 #[path = "local_workflow/recordings.rs"]
 mod recordings;
 
+#[path = "local_workflow/scoring.rs"]
+mod scoring;
+
 #[cfg(unix)]
 #[path = "local_workflow/shutdown.rs"]
 mod shutdown;

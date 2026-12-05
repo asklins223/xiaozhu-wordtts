@@ -329,15 +329,14 @@ pub fn reconcile(
         return Err(ServiceError::conflict("条目不需要核对"));
     }
     if request.resume_existing {
-        if state.plan.kind != EntryKind::Paper
-            || request.not_submitted
+        if request.not_submitted
             || unit.observed_record_id.is_none()
             || unit.observed_record_id != request.external_record_id
         {
-            return Err(ServiceError::invalid("只能继续录入本次已取得编号的试卷"));
+            return Err(ServiceError::invalid("只能继续录入本次已取得的平台编号"));
         }
         unit.status = InputUnitStatus::FailedRetryable;
-        unit.error = Some("可继续录入原试卷".into());
+        unit.error = Some("可继续录入原记录".into());
     } else if request.not_submitted {
         unit.status = InputUnitStatus::FailedRetryable;
         unit.error = Some("已确认平台无记录，可重试".into());
