@@ -188,6 +188,7 @@ fn verify_textbook_draft(manuscript: Manuscript) -> Result<()> {
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio,
         error: None,
     };
@@ -333,6 +334,7 @@ fn input_state(status: InputRunStatus, unit_status: InputUnitStatus) -> SystemIn
             units: vec![unit.clone()],
             audio_revision: 1,
             payload_hash: "hash".into(),
+            unit_payloads: Default::default(),
         },
         units: vec![InputUnitState {
             unit,
@@ -340,6 +342,7 @@ fn input_state(status: InputRunStatus, unit_status: InputUnitStatus) -> SystemIn
             attempts: 0,
             error: None,
             observed_record_id: None,
+            external_draft: false,
             receipt: None,
         }],
     }
@@ -378,7 +381,6 @@ fn blocks_duplicate_runs_until_a_submitted_unit_is_reconciled() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
     let id = Uuid::new_v4();
-    std::fs::create_dir(store.job_dir(id))?;
     let job = Job {
         id,
         created_at: 0,
@@ -396,9 +398,11 @@ fn blocks_duplicate_runs_until_a_submitted_unit_is_reconciled() -> Result<()> {
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio: Vec::new(),
         error: None,
     };
+    store.create(&job, Vec::new(), None, None)?;
     let ready = input_state(InputRunStatus::Ready, InputUnitStatus::Pending);
     save(&store, id, &ready)?;
     let id_unit = &ready.units[0].unit.id;
@@ -455,7 +459,6 @@ fn cancel_preserves_stopped_state_and_allows_resume() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
     let id = Uuid::new_v4();
-    std::fs::create_dir(store.job_dir(id))?;
     let job = Job {
         id,
         created_at: 0,
@@ -473,9 +476,11 @@ fn cancel_preserves_stopped_state_and_allows_resume() -> Result<()> {
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio: Vec::new(),
         error: None,
     };
+    store.create(&job, Vec::new(), None, None)?;
     let ready = input_state(InputRunStatus::Ready, InputUnitStatus::Pending);
     save(&store, id, &ready)?;
     let running = begin_run(&store, &job, ready.version)?;
@@ -552,12 +557,13 @@ fn job_with_audio(mut manuscript: Manuscript) -> Job {
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio,
         error: None,
     }
 }
 
-fn parsed_job(name: &str) -> Result<Job> {
+pub(super) fn parsed_job(name: &str) -> Result<Job> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/documents")
         .join(name);
@@ -611,7 +617,7 @@ fn textbook_plan_keeps_source_units_and_audio_after_readback() -> Result<()> {
     }
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
-    std::fs::create_dir(store.job_dir(job.id))?;
+    store.create(&job, Vec::new(), None, None)?;
     let plan = started_plan(&store, &job, SystemInputConfig::Textbook(config.clone()))?;
     let state = load(&store, job.id)?.context("缺少录入状态")?;
     assert_eq!(state.plan.units.len(), 7);
@@ -660,7 +666,7 @@ fn paper_plan_keeps_region_template_and_seven_audio_clips() -> Result<()> {
     };
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
-    std::fs::create_dir(store.job_dir(job.id))?;
+    store.create(&job, Vec::new(), None, None)?;
     started_plan(&store, &job, SystemInputConfig::Paper(config.clone()))?;
     let state = load(&store, job.id)?.context("缺少录入状态")?;
     assert_eq!(state.plan.units.len(), 1);

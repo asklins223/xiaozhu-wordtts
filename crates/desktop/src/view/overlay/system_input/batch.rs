@@ -203,6 +203,7 @@ impl Desktop {
                         |this, window, cx| {
                             match this.system_input.apply_batch_edit() {
                                 Ok(()) => {
+                                    this.persist_input_choice("textbook:batch", cx);
                                     this.system_input.error = None;
                                     this.overlay = Some(Overlay::SystemInput);
                                     window.focus(&this.focus_item("system-input", cx), cx);

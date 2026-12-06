@@ -26,11 +26,16 @@ mod readback;
 mod textbook;
 pub(crate) mod textbook_catalog;
 
+pub(super) fn title_routes() -> axum::Router<crate::StateData> {
+    textbook::title_suggestion::routes()
+}
+
 const STATE_FILE: &str = "system-input.json";
 
 pub(super) struct RunControl {
     started: u64,
     stop: AtomicBool,
+    automatic: bool,
 }
 
 impl RunControl {
@@ -62,34 +67,64 @@ pub fn start(
     job: &Job,
     request: SystemInputRequest,
 ) -> Result<SystemInputState, ServiceError> {
+    configure(store, job, request, PlanUpdate::Create)
+}
+
+pub(super) enum PlanUpdate {
+    Create,
+    Revise { expected_input_version: u64 },
+    Automatic,
+}
+
+pub(super) fn configure(
+    store: &Store,
+    job: &Job,
+    request: SystemInputRequest,
+    update: PlanUpdate,
+) -> Result<SystemInputState, ServiceError> {
+    let _guard = store.input_write.lock().unwrap();
+    let (progress, _) = store.status(job.id)?;
+    if job.version != request.expected_version || progress.version != job.version {
+        return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
+    }
     if job.stage != Stage::Accepted {
         return Err(ServiceError::conflict("请先确认音频"));
     }
-    let _guard = store.input_write.lock().unwrap();
-    if load(store, job.id)
-        .map_err(ServiceError::internal)?
-        .is_some()
-    {
-        return Err(ServiceError::conflict("这批音频已有系统录入任务"));
+    let previous = load(store, job.id).map_err(ServiceError::internal)?;
+    match (update, previous.as_ref()) {
+        (PlanUpdate::Create, Some(_)) => {
+            return Err(ServiceError::conflict("这批音频已有系统录入任务"));
+        }
+        (PlanUpdate::Revise { .. }, None) => {
+            return Err(ServiceError::not_found("系统录入任务不存在"));
+        }
+        (
+            PlanUpdate::Revise {
+                expected_input_version,
+            },
+            Some(previous),
+        ) if previous.version != expected_input_version => {
+            return Err(ServiceError::conflict("录入状态已更新，请刷新后继续"));
+        }
+        (_, Some(previous)) if previous.status.is_active() => {
+            return Err(ServiceError::conflict("请等当前录入结束后再更新计划"));
+        }
+        _ => {}
     }
     let plan =
         plan::build(job, request).map_err(|error| ServiceError::invalid(error.to_string()))?;
-    let units = plan
-        .units
-        .iter()
-        .map(|unit| InputUnitState {
-            unit: unit.clone(),
-            status: InputUnitStatus::Pending,
-            attempts: 0,
-            error: None,
-            observed_record_id: None,
-            receipt: None,
-        })
-        .collect();
+    if let Some(previous) = &previous
+        && previous.plan.payload_hash == plan.payload_hash
+    {
+        return Ok(previous.clone());
+    }
+    let units = plan::replan::units(&plan, previous.as_ref())?;
     let state = SystemInputState {
-        version: 1,
-        run_id: Uuid::new_v4(),
-        status: InputRunStatus::Ready,
+        version: previous.as_ref().map_or(1, |state| state.version + 1),
+        run_id: previous
+            .as_ref()
+            .map_or_else(Uuid::new_v4, |state| state.run_id),
+        status: rollup(&units),
         plan,
         units,
     };
@@ -102,14 +137,27 @@ pub(super) fn begin_run(
     job: &Job,
     expected_version: u64,
 ) -> Result<SystemInputState, ServiceError> {
+    begin(store, job, expected_version, false)
+}
+
+pub(super) fn begin(
+    store: &Store,
+    job: &Job,
+    expected_version: u64,
+    automatic: bool,
+) -> Result<SystemInputState, ServiceError> {
     let _guard = store.input_write.lock().unwrap();
+    let (progress, generation) = store.status(job.id)?;
     let mut state = load(store, job.id)
         .map_err(ServiceError::internal)?
         .ok_or_else(|| ServiceError::not_found("系统录入任务不存在"))?;
     if state.version != expected_version {
         return Err(ServiceError::conflict("录入状态已更新，请刷新后继续"));
     }
-    if job.stage != Stage::Accepted || job.generation != state.plan.audio_revision {
+    if progress.stage != Stage::Accepted
+        || generation != job.generation
+        || job.generation != state.plan.audio_revision
+    {
         return Err(ServiceError::conflict("录入使用的音频已变更"));
     }
     if !state.can_run() {
@@ -122,6 +170,7 @@ pub(super) fn begin_run(
         Arc::new(RunControl {
             started: state.version,
             stop: AtomicBool::new(false),
+            automatic,
         }),
     );
     Ok(state)
@@ -161,7 +210,7 @@ pub(super) fn run(store: &Store, job: &Job, kind: EntryKind) {
 }
 
 pub fn load(store: &Store, id: Uuid) -> Result<Option<SystemInputState>> {
-    let path = store.job_dir(id).join(STATE_FILE);
+    let path = state_path(store, id);
     match read_json(&path) {
         Ok(state) => Ok(Some(state)),
         Err(error)
@@ -176,7 +225,13 @@ pub fn load(store: &Store, id: Uuid) -> Result<Option<SystemInputState>> {
 }
 
 fn save(store: &Store, id: Uuid, state: &SystemInputState) -> Result<()> {
-    write_json(&store.job_dir(id).join(STATE_FILE), state)
+    write_json(&state_path(store, id), state)?;
+    store.note_input_status(id, state.status);
+    Ok(())
+}
+
+pub(super) fn state_path(store: &Store, id: Uuid) -> std::path::PathBuf {
+    store.job_dir(id).join(STATE_FILE)
 }
 
 fn finish_run(store: &Store, id: Uuid, result: Result<()>) -> Result<SystemInputState> {
@@ -282,6 +337,7 @@ pub fn mark_confirmed(store: &Store, id: Uuid, unit_id: &str, receipt: EntryRece
         );
         unit.status = InputUnitStatus::Confirmed;
         unit.observed_record_id = None;
+        unit.external_draft = false;
         unit.receipt = Some(receipt);
         unit.error = None;
         Ok(())
@@ -320,6 +376,23 @@ pub fn reconcile(
     if state.status.is_active() {
         return Err(ServiceError::conflict("请等当前录入结束后再核对"));
     }
+    if let Some(record) = request
+        .external_record_id
+        .as_deref()
+        .and_then(valid_record_id)
+        && state.units.iter().any(|other| {
+            other.unit.id != request.unit_id
+                && (other.observed_record_id.as_deref() == Some(record)
+                    || other
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.external_record_id == record))
+        })
+    {
+        return Err(ServiceError::conflict(
+            "该平台编号已经关联到本任务的其他条目",
+        ));
+    }
     let unit = state
         .units
         .iter_mut()
@@ -329,24 +402,36 @@ pub fn reconcile(
         return Err(ServiceError::conflict("条目不需要核对"));
     }
     if request.resume_existing {
+        let record = request
+            .external_record_id
+            .as_deref()
+            .and_then(valid_record_id)
+            .ok_or_else(|| ServiceError::invalid("请输入要接续的平台编号"))?;
         if request.not_submitted
-            || unit.observed_record_id.is_none()
-            || unit.observed_record_id != request.external_record_id
+            || (unit.observed_record_id.is_none() && !unit.external_draft)
+            || unit
+                .observed_record_id
+                .as_deref()
+                .is_some_and(|known| known != record)
         {
-            return Err(ServiceError::invalid("只能继续录入本次已取得的平台编号"));
+            return Err(ServiceError::invalid("请核对要接续的原平台记录"));
         }
+        unit.observed_record_id = Some(record.into());
         unit.status = InputUnitStatus::FailedRetryable;
         unit.error = Some("可继续录入原记录".into());
     } else if request.not_submitted {
         unit.status = InputUnitStatus::FailedRetryable;
         unit.error = Some("已确认平台无记录，可重试".into());
+        if unit.external_draft && unit.receipt.is_some() {
+            return Err(ServiceError::conflict("原记录已有回执，请核对其平台编号"));
+        }
         unit.observed_record_id = None;
+        unit.external_draft = false;
     } else {
         let external_record_id = request
             .external_record_id
             .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
+            .and_then(valid_record_id)
             .ok_or_else(|| ServiceError::invalid("请输入有效的平台编号"))?;
         if unit
             .observed_record_id
@@ -365,11 +450,90 @@ pub fn reconcile(
         });
         unit.status = InputUnitStatus::Confirmed;
         unit.observed_record_id = None;
+        unit.external_draft = false;
         unit.error = None;
     }
     state.status = rollup(&state.units);
     save_update(store, id, &mut state).map_err(ServiceError::internal)?;
     Ok(state)
+}
+
+fn valid_record_id(value: &str) -> Option<&str> {
+    let id = value.trim();
+    (!id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)).then_some(id)
+}
+
+fn lookup_names<'a>(
+    plan: &'a wordtts_protocol::SystemInputPlan,
+    unit: &wordtts_protocol::EntryUnit,
+    name: &'a str,
+) -> Vec<&'a str> {
+    let mut names = vec![name];
+    if let wordtts_protocol::SystemInputConfig::Textbook(book) = &plan.config
+        && let Some(record) = book.units.iter().find(|record| record.unit_id == unit.id)
+        && !record.name_en.trim().is_empty()
+        && record.name_en.trim() != name.trim()
+    {
+        names.push(record.name_en.trim());
+    }
+    names
+}
+
+fn preflight(
+    store: &Store,
+    job: &Job,
+    page: &mut crate::browser::Page<'_>,
+    url: &str,
+    plan: &wordtts_protocol::SystemInputPlan,
+    unit: &wordtts_protocol::EntryUnit,
+) -> Result<bool> {
+    let name = plan.searchable_name(unit).context("缺少平台检索名称")?;
+    let names = lookup_names(plan, unit, &name);
+    let result = readback::lookup_names_at(page, url, plan.kind, &names)?;
+    crate::automation::workflow::platform_checked(store, job, &unit.id, &result)?;
+    let (record, message) = match result {
+        EntryLookup::NotFound => return Ok(true),
+        EntryLookup::Found {
+            record_id: Some(record),
+        } => (
+            Some(record),
+            "平台已有同名候选，请核对所属教材或试卷信息与内容后绑定",
+        ),
+        EntryLookup::Found { record_id: None } => (None, "同名记录缺少编号，请在平台核对"),
+        EntryLookup::MultipleMatches => (None, "平台有多条同名记录，请在平台核对"),
+        EntryLookup::Incomplete => (None, "平台搜索结果不完整，请核对后继续"),
+    };
+    update_unit(store, job.id, &unit.id, |status, unit| {
+        ensure!(
+            status == InputRunStatus::Running && unit.status.can_attempt(),
+            "录入已停止"
+        );
+        unit.status = InputUnitStatus::NeedsReconcile;
+        unit.observed_record_id = record;
+        unit.external_draft = true;
+        unit.error = Some(message.into());
+        Ok(())
+    })?;
+    Ok(false)
+}
+
+fn preflight_batch(
+    store: &Store,
+    job: &Job,
+    page: &mut crate::browser::Page<'_>,
+    url: &str,
+    state: &SystemInputState,
+) -> Result<bool> {
+    let mut clear = true;
+    for unit in &state.units {
+        if unit.status.can_attempt() && unit.observed_record_id.is_none() {
+            page.check_control()?;
+            if !preflight(store, job, page, url, &state.plan, &unit.unit)? {
+                clear = false;
+            }
+        }
+    }
+    Ok(clear)
 }
 
 pub(super) fn lookup(
@@ -392,15 +556,16 @@ pub(super) fn lookup(
         .plan
         .searchable_name(&unit.unit)
         .ok_or_else(|| ServiceError::invalid("缺少平台检索名称"))?;
-    readback::lookup(store, state.plan.kind, &name).map_err(|error| {
+    let names = lookup_names(&state.plan, &unit.unit, &name);
+    readback::lookup(store, state.plan.kind, &names).map_err(|error| {
         eprintln!("平台名称查询失败：{error:#}");
         ServiceError::invalid("无法取得平台查询结果，请检查登录状态后重试")
     })
 }
 
-pub fn recover_file(path: &Path) -> Result<()> {
+pub(super) fn recover_file(path: &Path) -> Result<Option<InputRunStatus>> {
     if !path.is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let mut state: SystemInputState = read_json(path)?;
     let mut changed = state.status.is_active();
@@ -428,7 +593,7 @@ pub fn recover_file(path: &Path) -> Result<()> {
         state.status = finish_status(&state.units, stopped);
         write_json(path, &state)?;
     }
-    Ok(())
+    Ok(Some(state.status))
 }
 
 fn update_unit(

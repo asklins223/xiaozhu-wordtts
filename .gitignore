@@ -1,2 +1,7 @@
 /target/
+/crates/server/assets/models/
+*.gguf
+*.safetensors
+*.onnx
+*.wordtts-model.json
 .DS_Store

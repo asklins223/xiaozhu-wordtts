@@ -3,7 +3,7 @@
 //!
 //! 页面只做导航、页签切换和翻页点击，模板行只来自平台自己发出的 GET 列表
 //! 响应；两个页签都读取成功后才替换缓存，任一页签失败保留原有缓存。浏览器
-//! 只在用户触发的 `sync` 中打开，本模块不在启动或后台自动同步。
+//! 只在手动同步或自动录入需要更新目录时打开。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,14 +34,18 @@ pub(crate) fn load(store: &Store) -> Result<Option<PaperTemplateCatalog>> {
     read_json(&path).map(Some)
 }
 
-/// 用户触发的模板目录同步：打开可见浏览器读取两个页签并替换缓存。
-pub(crate) fn sync(store: &Store) -> Result<PaperTemplateCatalog> {
+/// 打开可见浏览器读取两个页签并替换缓存。
+pub(crate) fn sync(
+    store: &Store,
+    check: Option<&dyn Fn() -> Result<()>>,
+) -> Result<PaperTemplateCatalog> {
     sync_with(
         store,
         PLATFORM_URL,
         API_ORIGIN,
         LOGIN_TIMEOUT,
         RESPONSE_TIMEOUT,
+        check,
     )
 }
 
@@ -51,6 +55,7 @@ fn sync_with(
     api_origin: &str,
     login_timeout: Duration,
     response_timeout: Duration,
+    check: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<PaperTemplateCatalog> {
     let rows = browser::collect_rows(
         &store.root.join("browser-profile"),
@@ -58,7 +63,11 @@ fn sync_with(
         api_origin,
         login_timeout,
         response_timeout,
+        check,
     )?;
+    if let Some(check) = check {
+        check()?;
+    }
     publish(
         store,
         source::normalize(&rows.question_types, &rows.papers)?,

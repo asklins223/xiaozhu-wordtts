@@ -6,6 +6,7 @@ mod error;
 mod extensions;
 mod jobs;
 mod legacy;
+mod mcp;
 mod source;
 mod speech;
 mod store;
@@ -19,14 +20,14 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore};
@@ -35,9 +36,9 @@ use uuid::Uuid;
 use wordtts_protocol::{
     API_VERSION, ApiError, AudioFormat, AutomationAssessment, CatalogSync, ENDPOINT_FILE, Endpoint,
     GenerateRequest, Health, Job, JobPage, JobProgress, MAX_UPLOAD_BYTES, PaperOptions,
-    PaperTemplateCatalog, ReconcileRequest, RecordingImport, ReviewFigureContent, Stage,
-    SystemInputRequest, SystemInputState, TextbookCatalog, VersionRequest, Voice, VoiceAssetKind,
-    VoiceSettings, data_dir, xunfei_common_id,
+    PaperTemplateCatalog, ReconcileRequest, RecordingImport, ReviewImageFormat, ReviewLayout,
+    Stage, SystemInputRequest, SystemInputState, TextbookCatalog, VersionRequest, Voice,
+    VoiceAssetKind, VoiceSettings, data_dir, xunfei_common_id,
 };
 
 use error::{ErrorKind, ServiceError};
@@ -59,6 +60,12 @@ struct StateData {
 
 fn main() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).map(String::as_str) == Some("--mcp-stdio") {
+        return mcp::serve_stdio(data_dir()?);
+    }
+    if args.get(1).map(String::as_str) == Some("--mcp-info") {
+        return mcp::print_connection_info(&data_dir()?);
+    }
     if args.get(1).map(String::as_str) == Some("--overlay-glow") {
         let pid = args.get(2).context("缺少浏览器进程号")?.parse::<u32>()?;
         return browser::run_window_glow(pid);
@@ -70,6 +77,16 @@ fn main() -> Result<()> {
             .context("用法：wordtts-server --import-legacy <旧版任务目录>")?;
         let id = legacy::import_session(&session, &data_dir()?)?;
         println!("{id}");
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--import-lexue-titles") {
+        let snapshot = args
+            .get(2)
+            .map(PathBuf::from)
+            .context("用法：wordtts-server --import-lexue-titles <乐学只读配置快照>")?;
+        let count =
+            system_input::textbook_catalog::titles::import_snapshot(&data_dir()?, &snapshot)?;
+        println!("已导入 {count} 条乐学中英文课名");
         return Ok(());
     }
     let root = data_dir()?;
@@ -146,7 +163,10 @@ async fn serve(root: PathBuf) -> Result<()> {
     write_json(&endpoint_file, &endpoint)?;
     println!("WordTTS 后端  http://{}", endpoint.address);
 
+    let mcp = mcp::http_routes(endpoint)
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let routes = Router::new()
+        .merge(automation::workflow::routes())
         .route(
             "/health",
             get(|| async {
@@ -165,6 +185,10 @@ async fn serve(root: PathBuf) -> Result<()> {
         .route("/jobs/{id}/archive", post(archive_job))
         .route("/extensions", get(extensions_status))
         .route("/extensions/asr/install", post(extensions_install_asr))
+        .route(
+            "/extensions/automation-model/import",
+            post(extensions_import_automation_model),
+        )
         .route(
             "/extensions/voice-cache/clear",
             post(extensions_clear_voice_cache),
@@ -190,6 +214,7 @@ async fn serve(root: PathBuf) -> Result<()> {
             "/jobs/{id}/system-input/textbook-draft",
             get(textbook_input_draft),
         )
+        .merge(system_input::title_routes())
         .route("/jobs/{id}/system-input/run", post(run_system_input))
         .route("/jobs/{id}/system-input/cancel", post(cancel_system_input))
         .route("/jobs/{id}/system-input/lookup", post(lookup_system_input))
@@ -213,13 +238,15 @@ async fn serve(root: PathBuf) -> Result<()> {
         .route("/jobs/{id}/audio/{segment}", get(audio))
         .route("/jobs/{id}/review-images/{figure}", get(review_image))
         .route("/jobs/{id}/review-pages/{page}", get(review_page))
+        .route("/jobs/{id}/review-layout", get(review_layout))
         .route("/jobs/{id}/export", get(export))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state.clone());
     let (shutdown_signal, shutdown_started) = tokio::sync::oneshot::channel();
+    let app = mcp.with_state(state.clone()).nest("/api/v1", routes);
     let result = tokio::select! {
-        result = axum::serve(listener, Router::new().nest("/api/v1", routes))
+        result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown(state.recordings, shutdown_signal)) =>
         {
             result.context("后端连接中断")
@@ -231,7 +258,7 @@ async fn serve(root: PathBuf) -> Result<()> {
                 SHUTDOWN_GRACE.as_secs()
             );
             let _ = fs::remove_file(&endpoint_file);
-            // 进程直接退出不会运行析构；只回收本进程启动的浏览器子进程。
+            // 进程直接退出不会运行析构；只回收本进程启动的子进程。
             browser::reclaim(BROWSER_RECLAIM_TIMEOUT);
             // 锁保持到进程真正退出，避免退出瞬间被新实例抢先启动。
             std::process::exit(0);
@@ -392,6 +419,17 @@ async fn extensions_install_asr(
     .await
 }
 
+async fn extensions_import_automation_model(
+    State(state): State<StateData>,
+    model: Bytes,
+) -> ApiResult<Json<wordtts_protocol::ExtensionsStatus>> {
+    blocking(move || {
+        automation::model::import(&state.store.root, &model)?;
+        Ok(Json(extensions::status(&state.store)))
+    })
+    .await
+}
+
 async fn extensions_clear_voice_cache(
     State(state): State<StateData>,
 ) -> ApiResult<Json<wordtts_protocol::ExtensionsStatus>> {
@@ -462,16 +500,27 @@ struct ArchiveRequest {
     archived: bool,
 }
 
+/// 旧任务也通过 `/review-layout` 单独提供段落、分页坐标和单元格。
+fn job_response(mut job: Job) -> Json<Job> {
+    if let Some(review) = job.manuscript.review.as_mut() {
+        review.paragraphs = Vec::new();
+        review.rows = Vec::new();
+        review.render = None;
+    }
+    Json(job)
+}
+
 async fn archive_job(
     State(state): State<StateData>,
     Path(id): Path<Uuid>,
     Json(request): Json<ArchiveRequest>,
 ) -> ApiResult<Json<Job>> {
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
         state
             .store
             .archive(id, request.expected_version, request.archived)
-            .map(Json)
+            .map(job_response)
     })
     .await
 }
@@ -487,6 +536,7 @@ async fn delete_job(
     Query(query): Query<VersionQuery>,
 ) -> ApiResult<StatusCode> {
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
         state.store.delete(id, query.version)?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -497,9 +547,16 @@ async fn snapshot(State(state): State<StateData>, Path(id): Path<Uuid>) -> ApiRe
     blocking(move || {
         let mut job = state.store.read(id)?;
         source::speakers::populate(&mut job.manuscript);
-        Ok(Json(job))
+        Ok(job_response(job))
     })
     .await
+}
+
+async fn review_layout(
+    State(state): State<StateData>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<ReviewLayout>> {
+    blocking(move || state.store.review_layout(id).map(Json)).await
 }
 
 async fn automation_assessment(
@@ -609,6 +666,7 @@ async fn import(
             voice_snapshot: Vec::new(),
             generation: 0,
             generation_paused: false,
+            generation_stopped: false,
             audio: Vec::new(),
             error: None,
         };
@@ -619,7 +677,7 @@ async fn import(
             Some((&upload.0, format)),
         )?;
         collection::capture(&state.store, &job);
-        Ok((StatusCode::CREATED, Json(job)))
+        Ok((StatusCode::CREATED, job_response(job)))
     })
     .await
 }
@@ -629,7 +687,15 @@ async fn save_voice_settings(
     Path(id): Path<Uuid>,
     Json(request): Json<wordtts_protocol::VoiceSettingsRequest>,
 ) -> ApiResult<Json<Job>> {
-    blocking(move || jobs::save_voice_settings(&state.store, id, request).map(Json)).await
+    blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
+        let before = state.store.read(id)?;
+        let job = jobs::save_voice_settings(&state.store, id, request)?;
+        let voices = state.voices.read().unwrap();
+        automation::workflow::record_voice(&state.store, &before, &job, &voices, None)?;
+        Ok(job_response(job))
+    })
+    .await
 }
 
 async fn generate(
@@ -643,14 +709,16 @@ async fn generate(
         .try_acquire_owned()
         .map_err(|_| ServiceError::conflict("已有任务在生成音频"))?;
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
         let voices = state.voices.read().unwrap().clone();
         let job = jobs::prepare(&state.store, id, request, &voices)?;
         let active = job.clone();
+        drop(_automation);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             jobs::generate(&state.store, &active);
         });
-        Ok((StatusCode::ACCEPTED, Json(job)))
+        Ok((StatusCode::ACCEPTED, job_response(job)))
     })
     .await
 }
@@ -773,12 +841,19 @@ async fn system_input(
     .await
 }
 
+#[derive(Deserialize)]
+struct InputPlanQuery {
+    expected_input_version: Option<u64>,
+}
+
 async fn start_system_input(
     State(state): State<StateData>,
     Path(id): Path<Uuid>,
+    Query(query): Query<InputPlanQuery>,
     Json(request): Json<SystemInputRequest>,
 ) -> ApiResult<Json<SystemInputState>> {
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
         let job = state.store.read(id)?;
         if job.version != request.expected_version {
             return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
@@ -786,7 +861,19 @@ async fn start_system_input(
         if let wordtts_protocol::SystemInputConfig::Paper(config) = &request.config {
             system_input::paper_options::validate_target(&state.store, config)?;
         }
-        system_input::start(&state.store, &job, request).map(Json)
+        let input = match query.expected_input_version {
+            Some(expected_input_version) => system_input::configure(
+                &state.store,
+                &job,
+                request,
+                system_input::PlanUpdate::Revise {
+                    expected_input_version,
+                },
+            )?,
+            None => system_input::start(&state.store, &job, request)?,
+        };
+        automation::workflow::input_configured(&state.store, &job, &input)?;
+        Ok(Json(input))
     })
     .await
 }
@@ -824,7 +911,7 @@ async fn sync_textbook_catalog(
         &state,
         state.textbook_catalog_sync.clone(),
         "教材目录",
-        |store| system_input::textbook_catalog::sync(store).map(|_| ()),
+        |store| system_input::textbook_catalog::sync(store, None),
     )
 }
 
@@ -856,7 +943,7 @@ async fn sync_paper_catalog(
         &state,
         state.paper_catalog_sync.clone(),
         "试卷模板",
-        |store| system_input::paper_catalog::sync(store).map(|_| ()),
+        |store| system_input::paper_catalog::sync(store, None).map(|_| CatalogSync::Ready),
     )
 }
 
@@ -864,7 +951,7 @@ fn sync_input_catalog(
     state: &StateData,
     status: Arc<RwLock<CatalogSync>>,
     name: &'static str,
-    sync: impl FnOnce(&Store) -> Result<()> + Send + 'static,
+    sync: impl FnOnce(&Store) -> Result<CatalogSync> + Send + 'static,
 ) -> ApiResult<(StatusCode, Json<CatalogSync>)> {
     let permit = state
         .input_slot
@@ -877,7 +964,7 @@ fn sync_input_catalog(
         let _permit = permit;
         let result = tokio::task::spawn_blocking(move || sync(&store)).await;
         *status.write().unwrap() = match result {
-            Ok(Ok(())) => CatalogSync::Ready,
+            Ok(Ok(status)) => status,
             Ok(Err(error)) => CatalogSync::Failed {
                 message: format!("{name}同步失败：{error}"),
             },
@@ -904,9 +991,11 @@ async fn run_system_input(
         .map_err(|_| ServiceError::conflict("已有平台目录同步或系统录入任务在执行"))?;
     let runtime = tokio::runtime::Handle::current();
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
         let job = state.store.read(id)?;
         let input = system_input::begin_run(&state.store, &job, request.expected_version)?;
         let kind = input.plan.kind;
+        drop(_automation);
         runtime.spawn_blocking(move || {
             let _permit = permit;
             system_input::run(&state.store, &job, kind);
@@ -924,8 +1013,11 @@ async fn cancel_system_input(
     Path(id): Path<Uuid>,
     Json(request): Json<VersionRequest>,
 ) -> ApiResult<Json<SystemInputState>> {
-    blocking(move || system_input::cancel(&state.store, id, request.expected_version).map(Json))
-        .await
+    blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
+        system_input::cancel(&state.store, id, request.expected_version).map(Json)
+    })
+    .await
 }
 
 async fn reconcile_system_input(
@@ -934,7 +1026,10 @@ async fn reconcile_system_input(
     Json(request): Json<ReconcileRequest>,
 ) -> ApiResult<Json<SystemInputState>> {
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
+        let unit_id = request.unit_id.clone();
         let input = system_input::reconcile(&state.store, id, request)?;
+        automation::workflow::input_reconciled(&state.store, id, &input, &unit_id)?;
         if let Ok(job) = state.store.read(id) {
             collection::capture(&state.store, &job);
         }
@@ -966,7 +1061,11 @@ async fn pause_generation(
     Path(id): Path<Uuid>,
     Json(request): Json<VersionRequest>,
 ) -> ApiResult<Json<Job>> {
-    blocking(move || jobs::pause(&state.store, id, request.expected_version).map(Json)).await
+    blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
+        jobs::pause(&state.store, id, request.expected_version).map(job_response)
+    })
+    .await
 }
 
 async fn resume_generation(
@@ -974,7 +1073,11 @@ async fn resume_generation(
     Path(id): Path<Uuid>,
     Json(request): Json<VersionRequest>,
 ) -> ApiResult<Json<Job>> {
-    blocking(move || jobs::resume(&state.store, id, request.expected_version).map(Json)).await
+    blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
+        jobs::resume(&state.store, id, request.expected_version).map(job_response)
+    })
+    .await
 }
 
 async fn stop_generation(
@@ -982,7 +1085,11 @@ async fn stop_generation(
     Path(id): Path<Uuid>,
     Json(request): Json<VersionRequest>,
 ) -> ApiResult<Json<Job>> {
-    blocking(move || jobs::stop(&state.store, id, request.expected_version).map(Json)).await
+    blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
+        jobs::stop(&state.store, id, request.expected_version).map(job_response)
+    })
+    .await
 }
 
 async fn accept(
@@ -991,25 +1098,46 @@ async fn accept(
     Json(request): Json<VersionRequest>,
 ) -> ApiResult<Json<Job>> {
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
         let job = jobs::accept(&state.store, id, request.expected_version)?;
         collection::capture(&state.store, &job);
-        Ok(Json(job))
+        Ok(job_response(job))
     })
     .await
 }
 
-#[derive(Deserialize)]
-struct AudioQuery {
+const ARTIFACT_BYTES_HEADER: &str = "x-wordtts-artifact-bytes";
+
+#[derive(Default, Deserialize)]
+struct ArtifactQuery {
     preview: Option<bool>,
+    generation: Option<u64>,
+    #[serde(default)]
+    offset: u64,
+    length: Option<u64>,
+}
+
+impl ArtifactQuery {
+    fn verify_generation(&self, job: &Job) -> ApiResult<()> {
+        if self
+            .generation
+            .is_some_and(|generation| generation != job.generation)
+        {
+            return Err(ServiceError::conflict("音频已更新，请重新获取当前版本"));
+        }
+        Ok(())
+    }
 }
 
 async fn audio(
     State(state): State<StateData>,
     Path((id, segment)): Path<(Uuid, u32)>,
-    Query(query): Query<AudioQuery>,
+    Query(query): Query<ArtifactQuery>,
 ) -> ApiResult<Response> {
+    let slice = (query.offset, query.length);
     let (path, mime, offset) = blocking(move || {
         let job = state.store.read(id)?;
+        query.verify_generation(&job)?;
         let clip = job
             .audio
             .iter()
@@ -1024,30 +1152,29 @@ async fn audio(
         Ok((path, clip.format.mime(), offset))
     })
     .await?;
-    send_file_from(path, mime, offset).await
+    send_file_slice(path, mime, offset, slice).await
 }
 
 async fn review_image(
     State(state): State<StateData>,
     Path((id, figure)): Path<(Uuid, u32)>,
 ) -> ApiResult<Response> {
-    let (path, mime) = blocking(move || {
-        let job = state.store.read(id)?;
-        let image = job
-            .manuscript
-            .review
-            .as_ref()
-            .and_then(|review| review.figures.iter().find(|item| item.id == figure));
-        let Some(ReviewFigureContent::Image { format }) = image.map(|item| &item.content) else {
-            return Err(ServiceError::not_found("这张配图无法读取"));
-        };
-        Ok((
-            state.store.review_image_path(id, figure, *format),
-            format.mime(),
-        ))
+    // 导入时已把 PNG/JPEG 配图落盘；按实际存在的文件应答，避免每次请求解析整份任务快照。
+    let found = blocking(move || {
+        state.store.status(id)?;
+        [ReviewImageFormat::Png, ReviewImageFormat::Jpeg]
+            .into_iter()
+            .map(|format| {
+                (
+                    state.store.review_image_path(id, figure, format),
+                    format.mime(),
+                )
+            })
+            .find(|(path, _)| path.is_file())
+            .ok_or_else(|| ServiceError::not_found("这张配图无法读取"))
     })
     .await?;
-    send_file(path, mime).await
+    send_file(found.0, found.1).await
 }
 
 async fn review_page(
@@ -1055,67 +1182,68 @@ async fn review_page(
     Path((id, page)): Path<(Uuid, u32)>,
 ) -> ApiResult<Response> {
     let path = blocking(move || {
-        let job = state.store.read(id)?;
-        let exists = job
-            .manuscript
-            .review
-            .as_ref()
-            .and_then(|review| review.render.as_ref())
-            .is_some_and(|render| page > 0 && (page as usize) <= render.pages.len());
-        if !exists {
+        state.store.status(id)?;
+        let path = state.store.review_page_path(id, page);
+        if page == 0 || !path.is_file() {
             return Err(ServiceError::not_found("原文页面不存在"));
         }
-        Ok(state.store.review_page_path(id, page))
+        Ok(path)
     })
     .await?;
     send_file(path, "image/png").await
 }
 
-async fn export(State(state): State<StateData>, Path(id): Path<Uuid>) -> ApiResult<Response> {
+async fn export(
+    State(state): State<StateData>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<ArtifactQuery>,
+) -> ApiResult<Response> {
+    let slice = (query.offset, query.length);
     let path = blocking(move || {
         let job = state.store.read(id)?;
+        query.verify_generation(&job)?;
         if !matches!(job.stage, Stage::Ready | Stage::Accepted) {
             return Err(ServiceError::conflict("音频通过核验后可以导出"));
         }
         jobs::export_archive(&state.store, &job).map_err(ServiceError::internal)
     })
     .await?;
-    send_file(path, "application/zip").await
+    send_file_slice(path, "application/zip", 0, slice).await
 }
 
 async fn send_file(path: PathBuf, mime: &'static str) -> ApiResult<Response> {
-    send_file_from(path, mime, 0).await
+    send_file_slice(path, mime, 0, (0, None)).await
 }
 
-async fn send_file_from(path: PathBuf, mime: &'static str, offset: u64) -> ApiResult<Response> {
-    send_file_with_cleanup(path, mime, offset, None).await
-}
-
-async fn send_file_with_cleanup(
+async fn send_file_slice(
     path: PathBuf,
     mime: &'static str,
-    offset: u64,
-    temporary: Option<tempfile::TempDir>,
+    preview_offset: u64,
+    (offset, length): (u64, Option<u64>),
 ) -> ApiResult<Response> {
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(ServiceError::internal)?;
-    let bytes = file.metadata().await.map_err(ServiceError::internal)?.len();
-    if offset != 0 {
-        file.seek(io::SeekFrom::Start(offset))
+    let bytes = file
+        .metadata()
+        .await
+        .map_err(ServiceError::internal)?
+        .len()
+        .saturating_sub(preview_offset);
+    let remaining = bytes
+        .checked_sub(offset)
+        .ok_or_else(|| ServiceError::invalid("音频读取位置超出文件范围"))?;
+    let requested_start = preview_offset.saturating_add(offset);
+    if requested_start != 0 {
+        file.seek(io::SeekFrom::Start(requested_start))
             .await
             .map_err(ServiceError::internal)?;
     }
-    let mut response = Body::from_stream(ReaderStream::new(file).map(move |chunk| {
-        let _keep_until_served = &temporary;
-        chunk
-    }))
-    .into_response();
+    let length = length.map_or(remaining, |length| length.min(remaining));
+    let mut response = Body::from_stream(ReaderStream::new(file.take(length))).into_response();
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from(bytes.saturating_sub(offset)),
-    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    headers.insert(ARTIFACT_BYTES_HEADER, HeaderValue::from(bytes));
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)

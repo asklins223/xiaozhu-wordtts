@@ -7,6 +7,7 @@ use wordtts_protocol::{
 };
 
 use crate::Desktop;
+use crate::app::config_clipboard::ConfigCopy;
 use crate::components::material::{Surface, alpha, surface};
 use crate::components::timeline::progress_track;
 use crate::components::{Icon, Palette, Tone, caption, icon, title};
@@ -71,7 +72,7 @@ impl Desktop {
         } else {
             self.receipt_copy(
                 "system-input-copy-config",
-                "复制配置",
+                ConfigCopy::Entry.label(),
                 InputCopy::Config,
                 palette,
                 cx,
@@ -110,7 +111,7 @@ impl Desktop {
                         progress_track(confirmed as f32 / total.max(1) as f32, palette).mt(px(5.))
                     })),
             )
-            .child(action.flex_none().min_w(px(78.)));
+            .child(action.flex_none());
         let bulk_copy = (!running && total > 1).then(|| {
             self.receipt_copy(
                 "system-input-copy-names",
@@ -262,6 +263,10 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let copied = self.system_input.copied.as_ref() == Some(&target);
+        let width = match &target {
+            InputCopy::Config | InputCopy::Names => 108.,
+            InputCopy::Unit(_) => 80.,
+        };
         self.control(
             id,
             if copied { "已复制" } else { label },
@@ -272,11 +277,7 @@ impl Desktop {
             move |this, _, cx| this.copy_system_input_result(target.clone(), cx),
         )
         .h(px(30.))
-        .w(px(if label == "复制全部名称" {
-            104.
-        } else {
-            80.
-        }))
+        .min_w(px(width))
         .rounded_full()
     }
 
@@ -388,17 +389,20 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some((name, known, kind)) = self.system_input.state.as_ref().and_then(|state| {
-            let unit = state.units.get(index)?;
-            Some((
-                state
-                    .plan
-                    .searchable_name(&unit.unit)
-                    .map_or_else(|| unit.unit.title.clone(), |name| name.into_owned()),
-                unit.observed_record_id.clone(),
-                state.plan.kind,
-            ))
-        }) else {
+        let Some((name, known, kind, external_draft)) =
+            self.system_input.state.as_ref().and_then(|state| {
+                let unit = state.units.get(index)?;
+                Some((
+                    state
+                        .plan
+                        .searchable_name(&unit.unit)
+                        .map_or_else(|| unit.unit.title.clone(), |name| name.into_owned()),
+                    unit.observed_record_id.clone(),
+                    state.plan.kind,
+                    unit.external_draft,
+                ))
+            })
+        else {
             return div().child(caption("录入记录已更新，请返回查看。", palette.muted));
         };
         let available = self.busy.is_none();
@@ -433,7 +437,7 @@ impl Desktop {
             cx,
             move |this, _, cx| this.lookup_input_record(index, cx),
         );
-        let resume = can_resume.then(|| {
+        let resume = (can_resume || (external_draft && has_id)).then(|| {
             self.control(
                 "system-input-resume-draft",
                 match kind {
@@ -441,7 +445,7 @@ impl Desktop {
                     EntryKind::Textbook => "继续录入原课文",
                 },
                 Tone::Secondary,
-                available,
+                available && has_id,
                 palette,
                 cx,
                 move |this, _, cx| this.resume_input_draft(index, cx),

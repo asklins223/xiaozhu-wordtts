@@ -23,17 +23,27 @@ impl Desktop {
     pub(crate) fn present(&mut self, layer: Overlay, window: &mut Window, cx: &mut Context<Self>) {
         self.return_to_settings =
             self.overlay == Some(Overlay::ReadingSettings) && matches!(layer, Overlay::Voices(_));
+        if layer == Overlay::ReadingSettings {
+            self.clear_voice_import_feedback();
+        }
         self.overlay = Some(layer);
+        if layer == Overlay::Automation {
+            self.load_workflow_review(cx);
+        }
         if let Overlay::Voices(target) = layer {
             self.begin_voice_picker(target, cx);
             window.focus(&self.focus_item("voice-search", cx), cx);
         } else {
             window.focus(&self.focus, cx);
         }
+        self.focus_workflow_menu();
         cx.notify();
     }
 
     pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::AutomationReview) && self.saving_workflow_review() {
+            return;
+        }
         if self.overlay == Some(Overlay::SpeechLogin) {
             self.dismiss_speech_login(cx);
             return;
@@ -53,6 +63,11 @@ impl Desktop {
             Overlay::Settings => "settings",
             Overlay::Appearance => "appearance",
             Overlay::Flow => "flow",
+            Overlay::Automation => "automation-open",
+            Overlay::AutomationReview => {
+                self.voice_ui.stop_avatar_prefetch();
+                "automation-open"
+            }
             Overlay::ReadingSettings => {
                 self.save_reading_settings(cx);
                 "reading-settings"
@@ -82,6 +97,7 @@ impl Desktop {
                 "review-mode-entry"
             }
             Overlay::SystemInput => {
+                self.workflow.show_input_draft = false;
                 self.system_input.close_editor();
                 self.system_input.expanded_catalog = None;
                 self.system_input.paper_picker = None;
@@ -101,11 +117,16 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if overlay == Overlay::Automation {
+            return self.workflow_popover(frame, palette, window, cx);
+        }
         let heading: String = match overlay {
             Overlay::History => "历史任务".into(),
             Overlay::Settings => "设置".into(),
             Overlay::Appearance => "外观".into(),
             Overlay::Flow => "当前流程".into(),
+            Overlay::Automation => unreachable!("workflow has its own popover"),
+            Overlay::AutomationReview => "挑选建议".into(),
             Overlay::ReadingSettings => "朗读设置".into(),
             Overlay::Voices(target) => format!("为{}选择音色", target.label(&self.speakers())),
             Overlay::AudioImport => "导入已有音频".into(),
@@ -123,6 +144,8 @@ impl Desktop {
             Overlay::Settings => self.settings_panel(palette, window, cx),
             Overlay::Appearance => self.appearance_panel(palette, cx),
             Overlay::Flow => self.flow_panel(palette, cx),
+            Overlay::Automation => unreachable!("workflow has its own popover"),
+            Overlay::AutomationReview => self.automation_review_panel(palette, cx),
             Overlay::ReadingSettings => self.reading_settings(palette, cx),
             Overlay::Voices(target) => self.voices_panel(target, palette, cx),
             Overlay::AudioImport => self.audio_import_panel(palette, window, cx),
@@ -187,6 +210,7 @@ impl Desktop {
         let stable_height = matches!(
             overlay,
             Overlay::Settings
+                | Overlay::AutomationReview
                 | Overlay::ReadingSettings
                 | Overlay::Voices(_)
                 | Overlay::SystemInput
@@ -203,6 +227,7 @@ impl Desktop {
                 EntryKind::Paper => !self.system_input.paper_setup.templates.has_data(),
             };
         let preferred_height = match overlay {
+            Overlay::AutomationReview => 480.,
             Overlay::Settings if self.settings_tab == crate::SettingsTab::Version => 386.,
             Overlay::Settings => 330.,
             Overlay::ReadingSettings | Overlay::Voices(_) => 428.,
@@ -326,6 +351,10 @@ impl Desktop {
                                 .child(title(heading, if wide { 21. } else { 15. }).truncate()),
                         )
                         .children(header_filter)
+                        .children(
+                            (overlay == Overlay::ReadingSettings)
+                                .then(|| self.voice_config_import_button(palette, cx)),
+                        )
                         .children((!back).then(|| self.overlay_back(false, palette, cx))),
                 )
                 .child(
@@ -335,6 +364,56 @@ impl Desktop {
                         })
                         .child(body),
                 ),
+                point(px(0.), px(frame.lift)),
+            ))
+            .into_any_element()
+    }
+
+    fn workflow_popover(
+        &mut self,
+        frame: LayerFrame,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::components::workflow_orb::{POPOVER_BOTTOM, anchor_right};
+
+        let width = window.viewport_size().width;
+        let margin = if width < px(720.) { px(12.) } else { px(25.) };
+        let right = anchor_right(width);
+        let focus = self.focus_item("automation-menu", cx);
+        let body = self.workflow_panel(palette, cx);
+        div()
+            .id("workflow-popover-layer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .size_full()
+            .flex()
+            .items_end()
+            .justify_end()
+            .pt(px(16.))
+            .pl(margin)
+            .pr(right + px(3.))
+            .pb(px(POPOVER_BOTTOM))
+            .on_click(cx.listener(|this, _, window, cx| this.close_overlay_panel(window, cx)))
+            .child(translated(
+                surface(Surface::Popover, palette)
+                    .id("automation-menu")
+                    .track_focus(&focus)
+                    .tab_group()
+                    .w_full()
+                    .max_w(px(226.))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p(px(5.))
+                    .opacity(frame.opacity)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.resume_overlay_panel(cx)),
+                    )
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(body),
                 point(px(0.), px(frame.lift)),
             ))
             .into_any_element()

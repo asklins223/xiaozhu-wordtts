@@ -69,6 +69,11 @@ pub fn status(store: &Store) -> ExtensionsStatus {
     let voice_cache = voice_cache_status(store);
     ExtensionsStatus {
         asr,
+        automation_model: ExtensionItem {
+            installed: crate::automation::model::installed(&store.root),
+            detail: "从本机文件导入，用于角色音色和录入字段建议".into(),
+            ..Default::default()
+        },
         browser,
         voice_cache,
     }

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const MAX_AUTOMATION_MODEL_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ExtensionItem {
     pub installed: bool,
@@ -19,6 +21,8 @@ pub struct ExtensionItem {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ExtensionsStatus {
     pub asr: ExtensionItem,
+    #[serde(default)]
+    pub automation_model: ExtensionItem,
     pub browser: ExtensionItem,
     pub voice_cache: ExtensionItem,
 }

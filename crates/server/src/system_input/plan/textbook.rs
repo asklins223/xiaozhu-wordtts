@@ -241,11 +241,27 @@ fn form(review: &ManuscriptReview, unit: &EntryUnit) -> Result<TextbookForm> {
 
 fn unit_article_title<'a>(review: &'a ManuscriptReview, unit: &EntryUnit) -> Option<&'a str> {
     let group = group_at_path(&review.groups, &unit.group_path)?;
+    if group.title == "句子跟读" {
+        return None;
+    }
+    let headings = group.entries.iter().filter_map(|entry| {
+        let reading = entry.reading.as_ref()?;
+        if reading.standalone_heading {
+            Some(reading.text.as_str())
+        } else {
+            reading.heading.as_deref()
+        }
+    });
+    let mut bilingual = headings.filter_map(|heading| Some((heading, bilingual_title(heading)?)));
+    if let Some((heading, names)) = bilingual.next() {
+        return bilingual
+            .all(|(_, other)| names == other)
+            .then_some(heading);
+    }
     if group
         .title
         .to_ascii_lowercase()
         .starts_with("conversation ")
-        || group.title == "句子跟读"
     {
         return None;
     }
@@ -404,12 +420,31 @@ fn has_chinese(text: &str) -> bool {
 
 fn chinese_title(title: &str) -> Option<&str> {
     let title = title.trim();
-    (has_chinese(title) && !has_english(title)).then_some(title)
+    bilingual_title(title)
+        .map(|(chinese, _)| chinese)
+        .or_else(|| (has_chinese(title) && !has_english(title)).then_some(title))
 }
 
 fn english_title(title: &str) -> Option<&str> {
     let title = title.trim();
-    (has_english(title) && !has_chinese(title)).then_some(title)
+    bilingual_title(title)
+        .map(|(_, english)| english)
+        .or_else(|| (has_english(title) && !has_chinese(title)).then_some(title))
+}
+
+fn bilingual_title(title: &str) -> Option<(&str, &str)> {
+    let (left, right) = ["｜", " | ", " / "]
+        .into_iter()
+        .find_map(|separator| title.split_once(separator))?;
+    let (left, right) = (left.trim(), right.trim());
+    match (
+        (has_chinese(left), has_english(left)),
+        (has_chinese(right), has_english(right)),
+    ) {
+        ((true, false), (false, true)) => Some((left, right)),
+        ((false, true), (true, false)) => Some((right, left)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -431,6 +466,60 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn preserves_intentionally_bilingual_titles_in_either_order() {
+        for source in [
+            "A Library at Sea｜海上的图书馆",
+            "海上的图书馆 / A Library at Sea",
+        ] {
+            assert_eq!(chinese_title(source), Some("海上的图书馆"));
+            assert_eq!(english_title(source), Some("A Library at Sea"));
+        }
+        assert_eq!(chinese_title("A Library at Sea（改编自航海故事）"), None);
+        assert_eq!(
+            english_title("Reading / Writing"),
+            Some("Reading / Writing")
+        );
+    }
+
+    #[test]
+    fn uses_a_bilingual_heading_when_the_record_has_one_title() {
+        let entry = |heading: &str| ReviewEntry {
+            reading: Some(wordtts_protocol::ReviewReading {
+                text: String::new(),
+                heading: Some(heading.into()),
+                standalone_heading: false,
+            }),
+            ..Default::default()
+        };
+        let mut review = ManuscriptReview::new(
+            ReviewKind::Textbook,
+            vec![ReviewGroup {
+                groups: vec![ReviewGroup {
+                    title: "段落跟读".into(),
+                    entries: vec![entry("入冬前 / Before Winter")],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        );
+        let unit = EntryUnit {
+            id: "0/0".into(),
+            title: "段落跟读".into(),
+            group_path: vec![0, 0],
+            question_id: None,
+            segment_ids: Vec::new(),
+        };
+        assert_eq!(
+            unit_article_title(&review, &unit),
+            Some("入冬前 / Before Winter")
+        );
+        review.groups[0].groups[0]
+            .entries
+            .push(entry("春天的第一封信 / A Letter in Spring"));
+        assert_eq!(unit_article_title(&review, &unit), None);
     }
 
     #[test]

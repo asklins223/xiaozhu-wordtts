@@ -310,6 +310,10 @@ impl Desktop {
                     Ok(progress) => {
                         let phase = progress.phase;
                         if let Some(state) = this.current_audio_import(operation) {
+                            if matches!(&state.step, AudioImportStep::Processing(current) if current == &progress) && phase.is_processing() {
+                                this.poll_recording_import(id, operation, batch, cx);
+                                return;
+                            }
                             state.step = AudioImportStep::Processing(progress);
                         }
                         if phase.is_processing() {

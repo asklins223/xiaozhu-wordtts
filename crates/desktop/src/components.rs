@@ -15,6 +15,7 @@ pub(crate) mod segmented;
 pub(crate) mod selection;
 pub(crate) mod text_editor;
 pub(crate) mod timeline;
+pub(crate) mod workflow_orb;
 
 pub use material::Palette;
 
@@ -41,6 +42,7 @@ pub enum Tone {
     Neutral,
     Selected,
     Plain,
+    Bare,
 }
 
 impl Desktop {
@@ -75,7 +77,7 @@ impl Desktop {
         if !enabled {
             return button
                 .when(
-                    !matches!(tone, Tone::Quiet | Tone::Neutral | Tone::Plain),
+                    !matches!(tone, Tone::Quiet | Tone::Neutral | Tone::Plain | Tone::Bare),
                     |button| button.bg(palette.field),
                 )
                 .text_color(palette.muted)
@@ -111,6 +113,7 @@ impl Desktop {
                 .text_color(palette.ink)
                 .hover(move |style| style.border_color(palette.border))
                 .active(move |style| style.border_color(palette.focus)),
+            Tone::Bare => button.text_color(palette.ink),
         };
         button
             .cursor_pointer()
@@ -158,22 +161,34 @@ pub fn title(text: impl Into<SharedString>, pixels: f32) -> Div {
         .child(text.into())
 }
 
-pub fn with_tip(button: Stateful<Div>, label: &'static str, palette: Palette) -> Stateful<Div> {
-    button.tooltip(move |_, cx| cx.new(|_| Tooltip { label, palette }).into())
+pub fn with_tip(
+    element: Stateful<Div>,
+    label: impl Into<SharedString>,
+    palette: Palette,
+) -> Stateful<Div> {
+    let label = label.into();
+    element.tooltip(move |_, cx| {
+        cx.new(|_| Tooltip {
+            label: label.clone(),
+            palette,
+        })
+        .into()
+    })
 }
 
 struct Tooltip {
-    label: &'static str,
+    label: SharedString,
     palette: Palette,
 }
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         material::surface(material::Surface::Popover, self.palette)
+            .max_w(px(360.))
             .px(px(8.))
             .py(px(4.))
             .rounded(px(8.))
-            .child(caption(self.label, self.palette.ink))
+            .child(caption(self.label.clone(), self.palette.ink))
     }
 }
 
@@ -191,6 +206,7 @@ pub enum Icon {
     Waveform,
     Play,
     Pause,
+    Stop,
     Close,
     Reset,
     Download,
@@ -228,7 +244,7 @@ pub fn icon_rotated(symbol: Icon, color: Rgba, size: f32, degrees: f32) -> AnyEl
                     bounds.origin.y + unit * (dx * sin + dy * cos + 8.),
                 )
             };
-            let mut path = if matches!(symbol, Icon::Play | Icon::Pause) {
+            let mut path = if matches!(symbol, Icon::Play | Icon::Pause | Icon::Stop) {
                 PathBuilder::fill()
             } else {
                 PathBuilder::stroke(unit * 1.48)
@@ -251,6 +267,7 @@ pub fn icon_rotated(symbol: Icon, color: Rgba, size: f32, degrees: f32) -> AnyEl
                 Icon::ChevronLeft => trace(&[(10., 4.), (6., 8.), (10., 12.)], false),
                 Icon::ChevronRight => trace(&[(6., 4.), (10., 8.), (6., 12.)], false),
                 Icon::Check => trace(&[(3., 8.), (6.5, 11.5), (13., 5.)], false),
+                Icon::Stop => trace(&[(4., 4.), (12., 4.), (12., 12.), (4., 12.)], true),
                 Icon::Waveform => {
                     for (x, half) in [(2., 1.5), (5., 3.5), (8., 5.5), (11., 3.5), (14., 1.5)] {
                         trace(&[(x, 8. - half), (x, 8. + half)], false);

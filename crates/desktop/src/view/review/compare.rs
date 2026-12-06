@@ -120,28 +120,16 @@ impl Desktop {
             .source_sheet
             .as_ref()
             .map(|(name, _)| name.as_str());
-        let entries: Vec<_> = model
-            .all_entries()
-            .into_iter()
-            .filter(|entry| {
-                sheet.is_none_or(|sheet| {
-                    model
-                        .row_entries(sheet, entry.sheet_row.unwrap_or(0))
-                        .contains(&entry.id)
-                })
-            })
-            .collect();
+        // 每次滚动都会重建这一栏；用建模时排好的入口索引，避免逐条全表扫描。
+        let entries = sheet.map_or_else(|| model.entry_ids(), |sheet| model.sheet_entry_ids(sheet));
         let empty_sheet = sheet.is_some() && entries.is_empty();
         let empty_page = sheet.is_none() && self.review.source.is_none();
-        let position =
-            entry.and_then(|entry| entries.iter().position(|other| other.id == entry.id));
+        let id = entry.map(|entry| entry.id).unwrap_or_default();
+        let position = entry.and_then(|_| entries.iter().position(|other| *other == id));
         let prev = position
             .and_then(|pos| pos.checked_sub(1))
-            .and_then(|pos| entries.get(pos))
-            .map(|item| item.id);
-        let next = entries
-            .get(position.map_or(0, |pos| pos + 1))
-            .map(|item| item.id);
+            .and_then(|pos| entries.get(pos).copied());
+        let next = entries.get(position.map_or(0, |pos| pos + 1)).copied();
         let label = position.map_or_else(String::new, |pos| {
             format!("{} / {}", pos + 1, entries.len())
         });
@@ -373,11 +361,8 @@ impl Desktop {
         let mut materials = Vec::new();
         let job = self.job.as_ref().unwrap();
         for material in &entry.materials {
-            let Some(segment) = job
-                .manuscript
-                .segments
-                .iter()
-                .find(|segment| segment.id == material.segment_id)
+            let Some(segment) =
+                crate::review::segment_at(job, &self.review.segment_slots, material.segment_id)
             else {
                 continue;
             };
@@ -726,13 +711,7 @@ impl Desktop {
         }) {
             let span = figure.source;
             let figure_id = figure.id;
-            let can_cite = model.document.render.as_ref().is_some_and(|render| {
-                render.pages.iter().any(|page| {
-                    page.blocks
-                        .iter()
-                        .any(|block| block.figure_id == Some(figure_id))
-                })
-            });
+            let can_cite = model.has_figure_citation(figure_id);
             let selected = can_cite && source_figure == Some(figure_id);
             let anchor = selected.then(|| citation.clone());
             let control = can_cite.then(|| {
@@ -768,7 +747,7 @@ impl Desktop {
                         )
                     }))
                     .children(control)
-                    .child(self.figure(figure, palette)),
+                    .child(self.figure(figure, palette, cx)),
             );
         }
         body

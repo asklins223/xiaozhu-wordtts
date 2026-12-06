@@ -105,9 +105,11 @@ fn segmented_paper_job(store: &Store, id: Uuid, group: ReviewGroup, count: u32) 
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio,
         error: None,
     };
+    store.create(&job, Vec::new(), None, None)?;
     fs::create_dir_all(store.generation_dir(&job))?;
     for segment_id in 1..=count {
         fs::write(store.clip_path(&job, segment_id), b"mp3")?;
@@ -398,7 +400,6 @@ city.onclick=()=>{
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
     let id = Uuid::new_v4();
-    fs::create_dir_all(store.job_dir(id))?;
     let job = Job {
         id,
         created_at: 0,
@@ -464,6 +465,7 @@ city.onclick=()=>{
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio: vec![AudioClip {
             segment_id: 1,
             duration_ms: 100,
@@ -475,6 +477,7 @@ city.onclick=()=>{
         }],
         error: None,
     };
+    store.create(&job, Vec::new(), None, None)?;
     fs::create_dir_all(store.generation_dir(&job))?;
     fs::write(store.clip_path(&job, 1), b"mp3")?;
     let config = wordtts_protocol::PaperConfig {
@@ -649,7 +652,6 @@ document.querySelector('#search').onclick=()=> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
     let id = Uuid::new_v4();
-    fs::create_dir_all(store.job_dir(id))?;
     let entry = |number: u32, segment_id: u32, prompt: &str, score: f32| ReviewEntry {
         id: number,
         number: Some(number as u16),
@@ -1151,9 +1153,11 @@ fn parsed_paper_job(store: &Store, id: Uuid, manuscript: Manuscript) -> Result<J
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio,
         error: None,
     };
+    store.create(&job, Vec::new(), None, None)?;
     fs::create_dir_all(store.generation_dir(&job))?;
     for segment in &job.manuscript.segments {
         fs::write(store.clip_path(&job, segment.id), b"mp3")?;

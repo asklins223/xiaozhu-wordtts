@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct CollectionStatus {
     pub tasks: usize,
     pub events: usize,
+    #[serde(default)]
+    pub automation_events: usize,
     pub eligible: usize,
     pub weak: usize,
     pub quarantine: usize,

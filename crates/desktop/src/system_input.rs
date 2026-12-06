@@ -19,12 +19,14 @@ mod catalog;
 mod clipboard;
 mod paper;
 mod textbook;
+mod title_suggestion;
 use crate::components::text_editor::TextEditor;
 pub(crate) use catalog::Catalog;
-pub(crate) use clipboard::InputCopy;
+pub(crate) use clipboard::{EntryClipboardConfig, InputCopy};
 use paper::paper_duration;
 pub(crate) use paper::{PaperPicker, PaperSetup, RegionStep};
 pub(crate) use textbook::{BatchField, ClassificationField};
+pub(crate) use title_suggestion::TitleLookupStatus;
 
 pub(crate) struct SetupIssue {
     pub(crate) message: String,
@@ -39,6 +41,7 @@ pub(super) struct SystemInput {
     observing: bool,
     revision: u64,
     pub(super) textbook: Option<TextbookInputDraft>,
+    title_lookup: Option<title_suggestion::TitleLookup>,
     pub(super) source_lessons: Vec<String>,
     pub(super) batch: textbook::BatchEdit,
     pub(super) book_overrides: Vec<HashSet<ClassificationField>>,
@@ -85,6 +88,36 @@ pub(super) enum SystemInputField {
 }
 
 impl SystemInput {
+    pub(super) fn choice_key(&self, field: SystemInputField) -> String {
+        use SystemInputField::*;
+        let unit_id = |index: usize| {
+            self.textbook
+                .as_ref()
+                .and_then(|draft| draft.config.units.get(index))
+                .map_or("", |record| record.unit_id.as_str())
+        };
+        match field {
+            PaperName => "paper.name".into(),
+            Province => "paper.province".into(),
+            City => "paper.city".into(),
+            Region => "paper.districts".into(),
+            PaperTemplate => "paper.template".into(),
+            PaperStage => "paper.stage".into(),
+            PaperGrade => "paper.grade".into(),
+            PaperYear => "paper.year".into(),
+            PaperDuration => "paper.duration".into(),
+            PaperType => "paper.type".into(),
+            TextbookNameZh(index) => format!("textbook.{}.name_zh", unit_id(index)),
+            TextbookNameEn(index) => format!("textbook.{}.name_en", unit_id(index)),
+            TextbookLesson(index) => format!("textbook.{}.lesson", unit_id(index)),
+            TextbookClass(index, level) => {
+                let level = format!("{level:?}").to_ascii_lowercase();
+                format!("textbook.{}.{level}", index.map_or("shared", unit_id))
+            }
+            TextbookBatch(_) => "textbook:batch".into(),
+        }
+    }
+
     pub(crate) fn setup_issue(&self) -> Option<SetupIssue> {
         if self.kind == EntryKind::Paper {
             let paper = &self.paper;
@@ -315,6 +348,7 @@ impl Default for SystemInput {
             observing: false,
             revision: 0,
             textbook: None,
+            title_lookup: None,
             source_lessons: Vec::new(),
             batch: textbook::BatchEdit::default(),
             book_overrides: Vec::new(),
@@ -382,6 +416,67 @@ impl Desktop {
         self.system_input.paper.name = job.manuscript.title.clone();
     }
 
+    pub(crate) fn open_input_configuration(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.job.as_ref() else {
+            return;
+        };
+        if job.stage != Stage::Accepted || self.workflow.active() {
+            return;
+        }
+        self.review.entry_open = false;
+        self.overlay = Some(Overlay::SystemInput);
+        self.system_input.error = None;
+        self.apply_workflow_draft();
+        self.refresh_system_input(cx);
+        if self.system_input.kind == EntryKind::Paper {
+            self.load_paper_setup(cx);
+        } else {
+            self.load_textbook_catalog(cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_workflow_draft(&mut self) {
+        let config = self.workflow.state.draft.as_ref().or_else(|| {
+            self.system_input
+                .state
+                .as_ref()
+                .map(|state| &state.plan.config)
+        });
+        match config {
+            Some(SystemInputConfig::Paper(config)) => {
+                let has_year = config.year != 0;
+                let has_reviewed_duration =
+                    self.workflow.state.input_reviewed && config.answer_time_minutes != 0;
+                self.system_input.paper.clone_from(config);
+                self.system_input.mark_key_edited("paper:name");
+                if self.workflow.state.paper_category_confirmed {
+                    self.system_input.mark_key_edited("paper:category");
+                }
+                if has_year {
+                    self.system_input.mark_key_edited("paper:year");
+                }
+                if has_reviewed_duration {
+                    self.system_input.mark_key_edited("paper:duration");
+                }
+            }
+            Some(SystemInputConfig::Textbook(config)) => {
+                if let Some(draft) = &mut self.system_input.textbook
+                    && draft
+                        .config
+                        .units
+                        .iter()
+                        .map(|unit| &unit.unit_id)
+                        .eq(config.units.iter().map(|unit| &unit.unit_id))
+                {
+                    draft.config.clone_from(config);
+                    self.system_input.sync_book_overrides();
+                }
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn show_system_input(&mut self, cx: &mut Context<Self>) {
         let Some(job) = &self.job else { return };
         if self.document_entry_kind().is_none()
@@ -390,6 +485,7 @@ impl Desktop {
             return;
         }
         let accepted = job.stage == Stage::Accepted;
+        self.workflow.show_input_draft = false;
         self.stop_audio();
         self.system_input.copied = None;
         self.system_input
@@ -403,6 +499,7 @@ impl Desktop {
             self.refresh_system_input(cx);
         } else {
             self.review.entry_open = false;
+            self.apply_workflow_draft();
             self.overlay = Some(Overlay::SystemInput);
             if !accepted {
                 self.focus_after_render = Some("system-input-confirm-audio");
@@ -466,6 +563,7 @@ impl Desktop {
         }
         let id = job.id;
         let revision = self.system_input.revision;
+        let editing_workflow = self.workflow.show_input_draft;
         let fetch_draft =
             self.system_input.kind == EntryKind::Textbook && self.system_input.textbook.is_none();
         let fetch_paper = self.system_input.kind == EntryKind::Paper
@@ -479,12 +577,12 @@ impl Desktop {
             let result = bg
                 .spawn(async move {
                     let state = client.system_input(id)?;
-                    let draft = if fetch_draft && state.is_none() {
+                    let draft = if fetch_draft && (state.is_none() || editing_workflow) {
                         Some(client.textbook_input_draft(id)?)
                     } else {
                         None
                     };
-                    let facts = if fetch_paper && state.is_none() {
+                    let facts = if fetch_paper && (state.is_none() || editing_workflow) {
                         client
                             .automation(id)
                             .ok()
@@ -500,15 +598,31 @@ impl Desktop {
                     return;
                 }
                 this.system_input.observing = false;
+                if editing_workflow != this.workflow.show_input_draft {
+                    this.refresh_system_input(cx);
+                    return;
+                }
+                if !editing_workflow
+                    && let Ok((Some(state), _, _)) = &result
+                    && this.system_input.error.is_none()
+                    && this.system_input.state.as_ref().is_some_and(|current| {
+                        current.run_id == state.run_id && current.version == state.version
+                    })
+                {
+                    if state.status.is_active() {
+                        this.observe_system_input(Duration::from_millis(600), cx);
+                    }
+                    return;
+                }
                 this.system_input.loading = false;
                 let failed = result.is_err();
                 let interval = match result {
-                    Ok((Some(state), _, _)) => {
+                    Ok((Some(state), _, _)) if !editing_workflow => {
                         this.system_input.error = None;
                         this.receive_system_input(state, cx);
                         Duration::from_millis(600)
                     }
-                    Ok((None, draft, facts)) => {
+                    Ok((_, draft, facts)) => {
                         if this.overlay == Some(Overlay::SystemInput) {
                             this.system_input.error = None;
                         }
@@ -525,6 +639,7 @@ impl Desktop {
                                 })
                                 .unwrap_or_default();
                             this.system_input.textbook = draft;
+                            this.apply_workflow_draft();
                             this.system_input.sync_book_overrides();
                             this.system_input
                                 .setup_scroll
@@ -540,8 +655,10 @@ impl Desktop {
                             }
                         }
                         if this.system_input.kind == EntryKind::Paper {
-                            if let Some(facts) = facts {
-                                this.system_input.paper_setup.fetched_facts = true;
+                            this.system_input.paper_setup.fetched_facts |= facts.is_some();
+                            if let Some(facts) =
+                                facts.filter(|_| !this.workflow.state.input_reviewed)
+                            {
                                 for fact in facts {
                                     match fact.key.as_str() {
                                         "entry.grade" => {
@@ -679,6 +796,7 @@ impl Desktop {
         }
         self.system_input.close_editor();
         self.system_input.error = None;
+        self.persist_input_choice(self.system_input.choice_key(field), cx);
         cx.notify();
     }
 
@@ -731,6 +849,9 @@ impl Desktop {
         }
         self.system_input.expanded_catalog = None;
         self.system_input.error = None;
+        if !matches!(field, SystemInputField::TextbookBatch(_)) {
+            self.persist_input_choice(self.system_input.choice_key(field), cx);
+        }
         cx.notify();
     }
 
@@ -864,6 +985,10 @@ impl Desktop {
     }
 
     pub(super) fn stop_system_input(&mut self, cx: &mut Context<Self>) {
+        if self.workflow.active() {
+            self.stop_workflow(cx);
+            return;
+        }
         let (Some(client), Some(job), Some(state)) = (
             self.client.clone(),
             self.job.as_ref(),
@@ -948,13 +1073,10 @@ impl Desktop {
     }
 
     pub(super) fn resume_input_draft(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(EntryLookup::Found {
-            record_id: Some(id),
-        }) = self.system_input.lookup.as_ref()
-        else {
-            return;
-        };
-        self.reconcile_system_input(index, Some(id.clone()), true, cx);
+        let value = self.system_input.field_text(cx).trim().to_owned();
+        if !value.is_empty() {
+            self.reconcile_system_input(index, Some(value), true, cx);
+        }
     }
 
     pub(super) fn lookup_input_record(&mut self, index: usize, cx: &mut Context<Self>) {

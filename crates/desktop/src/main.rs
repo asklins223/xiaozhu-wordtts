@@ -41,7 +41,7 @@ use wordtts_protocol::{
 pub(crate) use app::{HistoryView, Notice, NoticeKind, fraction};
 use client::Client;
 use components::motion::Transition;
-use components::timeline::Timeline;
+use components::timeline::{InlineProgress, Timeline};
 use local::{Appearance, Theme};
 use player::Player;
 use system_input::SystemInput;
@@ -63,6 +63,8 @@ enum Overlay {
     Settings,
     Appearance,
     Flow,
+    Automation,
+    AutomationReview,
     ReadingSettings,
     Voices(VoiceTarget),
     AudioImport,
@@ -85,11 +87,13 @@ struct DocumentImport {
 const SAVE_NOTICE_DURATION: Duration = Duration::from_millis(3400);
 const SAVE_NOTICE_FADE: Duration = Duration::from_millis(220);
 const READING_DOCUMENT: &str = "正在读取文稿";
+const STOPPING_GENERATION: &str = "正在停止";
 
 struct Desktop {
     client: Option<Client>,
     catalog: Vec<Voice>,
     voice_ui: VoiceState,
+    workflow: app::workflow::WorkflowUi,
     job: Option<Job>,
     adjustments: Option<ReviewChanges>,
     progress: Option<JobProgress>,
@@ -107,6 +111,8 @@ struct Desktop {
     manuscript: ListState,
     textbook_nav: ListState,
     review: review::ReviewState,
+    review_revision: u64,
+    review_assets: review::AssetRequests,
     overlay: Option<Overlay>,
     return_to_settings: bool,
     audio_import_state: Option<audio_import::AudioImport>,
@@ -131,6 +137,7 @@ struct Desktop {
     poll_error: bool,
     notice: Option<Notice>,
     player: Option<Rc<Player>>,
+    inline_progress: gpui::Entity<InlineProgress>,
     timeline: gpui::Entity<Timeline>,
     view_motion: view::ViewMotion,
     loading_audio: bool,
@@ -139,6 +146,7 @@ struct Desktop {
     progress_motion: Transition,
     pending_document: Option<PathBuf>,
     _appearance_observer: gpui::Subscription,
+    _activation_observer: gpui::Subscription,
 }
 
 impl Desktop {
@@ -148,6 +156,7 @@ impl Desktop {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let appearance_observer = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        let activation_observer = cx.observe_window_activation(window, |_, _, cx| cx.notify());
         let this = cx.weak_entity();
         window.on_next_frame(move |_, app| {
             let _ = this.update(app, |desktop, cx| desktop.start_launch(cx));
@@ -156,6 +165,7 @@ impl Desktop {
             client: None,
             catalog: Vec::new(),
             voice_ui: VoiceState::default(),
+            workflow: app::workflow::WorkflowUi::default(),
             job: None,
             adjustments: None,
             progress: None,
@@ -173,6 +183,8 @@ impl Desktop {
             manuscript: ListState::new(0, ListAlignment::Top, px(260.)),
             textbook_nav: ListState::new(0, ListAlignment::Top, px(30.)),
             review: review::ReviewState::default(),
+            review_revision: 0,
+            review_assets: review::AssetRequests::default(),
             overlay: None,
             return_to_settings: false,
             audio_import_state: None,
@@ -196,6 +208,7 @@ impl Desktop {
             poll_error: false,
             notice: None,
             player: None,
+            inline_progress: cx.new(|_| InlineProgress::default()),
             timeline: cx.new(Timeline::new),
             view_motion: view::ViewMotion::default(),
             loading_audio: false,
@@ -204,6 +217,7 @@ impl Desktop {
             progress_motion: Transition::at(0., Instant::now()),
             pending_document,
             _appearance_observer: appearance_observer,
+            _activation_observer: activation_observer,
         }
     }
 
@@ -232,11 +246,7 @@ impl Desktop {
             move || {
                 let client = Client::connect()?;
                 let catalog = client.voices()?;
-                let id = match old_job {
-                    Some(id) => Some(id),
-                    None => client.recent()?.first().map(|job| job.id),
-                };
-                let job = id.map(|id| client.job(id)).transpose()?;
+                let job = old_job.map(|id| client.job(id)).transpose()?;
                 Ok((client, catalog, job))
             },
             |this, result, cx| {
@@ -438,6 +448,10 @@ impl Desktop {
                             this.job = None;
                             this.progress = None;
                             this.selected = None;
+                            this.review_revision += 1;
+                            this.review_assets.cancel();
+                            this.review = review::ReviewState::default();
+                            this.focus_items.clear();
                         }
                         this.load_history(cx);
                     }
@@ -682,7 +696,6 @@ impl Desktop {
             .job
             .as_ref()
             .map(|job| (job.id, job.generation, job.stage));
-        let previous_version = self.job.as_ref().map(|job| job.version);
         if previous.is_none_or(|(id, generation, _)| id != job.id || generation != job.generation) {
             self.stop_audio();
             self.notice = None;
@@ -695,8 +708,10 @@ impl Desktop {
         if new_document {
             self.reset_system_input(&job);
             self.manuscript.reset(job.manuscript.segments.len());
-            self.focus_items
-                .retain(|id, _| !id.starts_with("segment-") && !id.starts_with("review-"));
+            // 控件焦点句柄按文档重建，避免跨任务累计。
+            self.focus_items.clear();
+            self.review_revision += 1;
+            self.review_assets.cancel();
             self.review = review::ReviewState::new(&job.manuscript);
             self.selected = job
                 .manuscript
@@ -704,10 +719,6 @@ impl Desktop {
                 .iter()
                 .find(|segment| segment.included)
                 .map(|segment| segment.id);
-        } else if job.stage == Stage::Draft
-            && previous_version.is_some_and(|version| version != job.version)
-        {
-            self.review.refresh(job.manuscript.review.as_ref());
         }
         if self.review.model.is_none()
             && matches!(job.stage, Stage::Ready | Stage::Accepted)
@@ -765,13 +776,26 @@ impl Desktop {
         self.voice_ui.dirty = false;
         let load_input = job.stage == Stage::Accepted
             && (new_document || previous.is_some_and(|(_, _, stage)| stage != Stage::Accepted));
+        self.review.sync_audio(&job);
         self.job = Some(job);
+        if new_document {
+            self.open_workflow(cx);
+        }
         if load_input {
             self.refresh_system_input(cx);
         }
+        self.refresh_open_workflow_review(cx);
         if new_document || previous.is_some_and(|(_, _, stage)| stage == Stage::Generating) {
             self.sync_review_material(cx);
-            self.load_review_images(cx);
+        }
+        if self.review.source_open
+            || self
+                .review
+                .model
+                .as_ref()
+                .is_some_and(|model| model.document.kind == wordtts_protocol::ReviewKind::Textbook)
+        {
+            self.ensure_review_layout(cx);
         }
         self.polling_revision += 1;
         if active {
@@ -847,9 +871,19 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok((_, Some(snapshot))) => desktop.adopt(snapshot, cx),
+                    Ok((_, Some(snapshot))) => {
+                        desktop.adopt(snapshot, cx);
+                        cx.notify();
+                    }
                     Ok((progress, None)) => {
+                        let overlay = desktop.overlay;
                         desktop.receive_speech_login(progress.speech_login.clone());
+                        if desktop.progress.as_ref() != Some(&progress)
+                            || desktop.poll_error
+                            || desktop.overlay != overlay
+                        {
+                            cx.notify();
+                        }
                         if desktop.poll_error {
                             desktop.error = None;
                             desktop.poll_error = false;
@@ -859,12 +893,15 @@ impl Desktop {
                     }
                     Err(error) => {
                         // 一次网络抖动不能让进度、登录挑战永久停更。
+                        let error = error.to_string();
+                        if !desktop.poll_error || desktop.error.as_ref() != Some(&error) {
+                            cx.notify();
+                        }
                         desktop.poll_error = true;
-                        desktop.error = Some(error.to_string());
+                        desktop.error = Some(error);
                         desktop.poll(cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -969,7 +1006,7 @@ impl Desktop {
             return;
         };
         let (id, version) = (job.id, job.version);
-        self.busy = Some("正在停止");
+        self.busy = Some(STOPPING_GENERATION);
         self.error = None;
         Self::request(
             cx,
@@ -1012,7 +1049,7 @@ impl Desktop {
         let id = job.id;
         self.busy = Some("正在导出");
         self.error = None;
-        self.begin_save_notice("正在导出音频", cx);
+        self.begin_save_notice("正在导出音频");
         Self::request(
             cx,
             move || client.export(id, &path),
@@ -1086,7 +1123,7 @@ impl Desktop {
         let id = job.id;
         self.busy = Some("正在保存音频");
         self.error = None;
-        self.begin_save_notice("正在保存音频", cx);
+        self.begin_save_notice("正在保存音频");
         Self::request(
             cx,
             move || client.save_audio(id, &clip, &path),
@@ -1112,35 +1149,12 @@ impl Desktop {
             })
     }
 
-    fn begin_save_notice(&mut self, text: &'static str, cx: &mut Context<Self>) {
-        let since = Instant::now();
+    fn begin_save_notice(&mut self, text: &'static str) {
         self.notice = Some(Notice {
             text: text.into(),
             kind: NoticeKind::Busy,
-            since,
+            since: Instant::now(),
         });
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                executor.timer(Duration::from_millis(250)).await;
-                let active = this
-                    .update(cx, |desktop, cx| {
-                        let active = desktop
-                            .notice
-                            .as_ref()
-                            .is_some_and(|notice| notice.since == since);
-                        if active && !desktop.appearance.reduced_motion {
-                            cx.notify();
-                        }
-                        active
-                    })
-                    .unwrap_or(false);
-                if !active {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     fn finish_save_notice(&mut self, action: &str, path: &std::path::Path, cx: &mut Context<Self>) {
@@ -1205,14 +1219,15 @@ impl Desktop {
             if player.playing() {
                 player.pause();
                 self.playback_revision += 1;
+                cx.notify();
+                return;
             } else if player.play() {
                 self.playback_revision += 1;
-                self.update_playback(cx);
-            } else {
-                self.error = Some("无法播放音频".into());
+                self.watch_playback(cx);
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
+            self.player = None;
         }
         let (Some(client), Some(job), Some(selected)) =
             (self.client.clone(), self.job.as_ref(), self.selected)
@@ -1241,7 +1256,7 @@ impl Desktop {
                 match result.and_then(|path| Player::open(&path)) {
                     Ok(player) if player.play() => {
                         this.player = Some(Rc::new(player));
-                        this.update_playback(cx);
+                        this.watch_playback(cx);
                     }
                     Ok(_) => this.error = Some("无法播放音频".into()),
                     Err(error) => this.error = Some(error.to_string()),
@@ -1251,20 +1266,22 @@ impl Desktop {
         cx.notify();
     }
 
-    fn update_playback(&self, cx: &mut Context<Self>) {
+    fn watch_playback(&self, cx: &mut Context<Self>) {
         let revision = self.playback_revision;
-        let delay = cx.background_executor().timer(Duration::from_millis(80));
+        let delay = cx.background_executor().timer(Duration::from_millis(100));
         cx.spawn(async move |this, cx| {
             delay.await;
             let _ = this.update(cx, |desktop, cx| {
-                if desktop.playback_revision == revision {
-                    if desktop
-                        .player
-                        .as_ref()
-                        .is_some_and(|player| player.playing())
-                    {
-                        desktop.update_playback(cx);
-                    }
+                if desktop.playback_revision != revision {
+                    return;
+                }
+                if desktop
+                    .player
+                    .as_ref()
+                    .is_some_and(|player| player.playing())
+                {
+                    desktop.watch_playback(cx);
+                } else {
                     cx.notify();
                 }
             });

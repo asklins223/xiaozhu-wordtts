@@ -15,9 +15,16 @@ use uuid::Uuid;
 use wordtts_protocol::{
     API_VERSION, ENDPOINT_FILE, Endpoint, EntryKind, GenerateRequest, Health, Job, JobPage,
     JobProgress, Language, RecordingImport, RecordingPhase, ReviewEntry, ReviewFigureContent,
-    ReviewKind, SegmentEdit, SourceFormat, Stage, SystemInputConfig, SystemInputRequest,
-    VersionRequest, Voice, VoiceRole, VoiceSettings, XUNFEI_AMANDA, XUNFEI_GEORGE, XUNFEI_XIAOYAN,
+    ReviewKind, ReviewLayout, SegmentEdit, SourceFormat, Stage, SystemInputConfig,
+    SystemInputRequest, VersionRequest, Voice, VoiceRole, VoiceSettings, XUNFEI_AMANDA,
+    XUNFEI_GEORGE, XUNFEI_XIAOYAN,
 };
+
+#[path = "local_workflow/automation.rs"]
+mod automation;
+
+#[path = "local_workflow/mcp.rs"]
+mod mcp;
 
 #[path = "local_workflow/recordings.rs"]
 mod recordings;
@@ -163,7 +170,7 @@ fn seed_voice_cache(root: &Path) -> Result<()> {
             locale: "en-US".into(),
             language: Language::English,
             gender: Some(VoiceRole::Female),
-            avatar_url: None,
+            avatar_url: Some("https://example.invalid/amanda.png".into()),
             sample_url: None,
             tags: vec!["英语".into(), "女声".into()],
         },
@@ -173,7 +180,7 @@ fn seed_voice_cache(root: &Path) -> Result<()> {
             locale: "en-US".into(),
             language: Language::English,
             gender: Some(VoiceRole::Male),
-            avatar_url: None,
+            avatar_url: Some("https://example.invalid/george.png".into()),
             sample_url: None,
             tags: vec!["英语".into(), "男声".into()],
         },
@@ -206,6 +213,17 @@ fn json<T: DeserializeOwned>(response: Response<Body>) -> Result<T> {
     Ok(response.into_body().read_json()?)
 }
 
+/// 任务快照不再携带原文版式；断言原文段落或分页前，按桌面端同样的方式补拉一次。
+fn with_layout(server: &Server, job: &mut Job) -> Result<()> {
+    let layout: ReviewLayout = json(server.get(&format!("/jobs/{}/review-layout", job.id))?)?;
+    if let Some(review) = job.manuscript.review.as_mut() {
+        review.paragraphs = layout.paragraphs;
+        review.rows = layout.rows;
+        review.render = layout.render;
+    }
+    Ok(())
+}
+
 fn until<T>(mut probe: impl FnMut() -> Result<Option<T>>) -> Result<T> {
     let deadline = Instant::now() + Duration::from_secs(18);
     loop {
@@ -223,7 +241,23 @@ fn imports_real_documents_and_restores_history() -> Result<()> {
     let unauthenticated = server.agent.get(server.url("/jobs")).call()?;
     assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
 
-    let docx = server.import(DOCX)?;
+    let mut docx = server.import(DOCX)?;
+    let summary = docx
+        .manuscript
+        .review
+        .as_ref()
+        .context("缺少课文核对结果")?;
+    assert!(summary.paragraphs.is_empty() && summary.render.is_none());
+    let directory = server
+        .directory
+        .path()
+        .join("jobs")
+        .join(docx.id.to_string());
+    let stored: Job = serde_json::from_slice(&fs::read(directory.join("job.json"))?)?;
+    let stored_review = stored.manuscript.review.context("缺少落盘核对结果")?;
+    assert!(stored_review.paragraphs.is_empty() && stored_review.render.is_none());
+    assert!(directory.join("review-layout.json").is_file());
+    with_layout(&server, &mut docx)?;
     assert_eq!(docx.manuscript.format, SourceFormat::Docx);
     assert!(
         docx.manuscript
@@ -279,7 +313,9 @@ fn imports_real_documents_and_restores_history() -> Result<()> {
         82
     );
 
-    let xlsx = server.import(XLSX)?;
+    let mut xlsx = server.import(XLSX)?;
+    assert!(xlsx.manuscript.review.as_ref().unwrap().rows.is_empty());
+    with_layout(&server, &mut xlsx)?;
     assert_eq!(xlsx.manuscript.format, SourceFormat::Xlsx);
     let words = &xlsx.manuscript.segments;
     let vocabulary = xlsx.manuscript.review.as_ref().unwrap();
@@ -371,7 +407,8 @@ fn imports_reported_unit6_document_with_reading_plus_chapter() -> Result<()> {
     let server = Server::start()?;
     let name = "课文跟读-7上-Unit6 A Day in the Life.docx";
     let bytes = fs::read(sample(&format!("reported/{name}")))?;
-    let job = server.import_bytes(name, &bytes)?;
+    let mut job = server.import_bytes(name, &bytes)?;
+    with_layout(&server, &mut job)?;
     let review = job.manuscript.review.as_ref().unwrap();
     assert_eq!(review.kind, ReviewKind::Textbook);
     assert_eq!(
@@ -655,7 +692,8 @@ fn exam_review_keeps_questions_recordings_answers_and_figures_separate() -> Resu
         ("武汉新题型-U4.docx", "ABBCBCBCAC", "BAABC", 15),
         ("武汉新题型-U5-1.docx", "ABCABCABBB", "BCBCA", 20),
     ] {
-        let job = server.import(file)?;
+        let mut job = server.import(file)?;
+        with_layout(&server, &mut job)?;
         let review = job.manuscript.review.as_ref().unwrap();
         assert_eq!(review.kind, ReviewKind::Paper);
         assert_eq!(review.groups.len(), 1);
@@ -810,7 +848,8 @@ fn exam_review_keeps_questions_recordings_answers_and_figures_separate() -> Resu
                 .starts_with(b"\x89PNG\r\n\x1a\n")
         );
     }
-    let starter = server.import("七上Starter Unit 1 听说测试题（2026新题型）.docx")?;
+    let mut starter = server.import("七上Starter Unit 1 听说测试题（2026新题型）.docx")?;
+    with_layout(&server, &mut starter)?;
     let review = starter.manuscript.review.as_ref().unwrap();
     assert_eq!(
         (review.counts().entries, review.counts().materials),
@@ -1236,9 +1275,10 @@ fn measures_document_fixture_generation_and_export() -> Result<()> {
     let server = Server::start()?;
     let startup_ms = startup_started.elapsed().as_millis();
     let import_started = Instant::now();
-    let job = server.import("课文跟读-G7-1.docx")?;
+    let mut job = server.import("课文跟读-G7-1.docx")?;
     let import_ms = import_started.elapsed().as_millis();
     let import_rss_kb = process_rss(server.child.as_ref().unwrap().id())?;
+    with_layout(&server, &mut job)?;
     let review = job.manuscript.review.as_ref().context("缺少核对结构")?;
     let pages = review
         .render

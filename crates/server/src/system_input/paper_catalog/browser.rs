@@ -94,10 +94,12 @@ pub(super) fn collect_rows(
     api_origin: &str,
     login_timeout: Duration,
     response_timeout: Duration,
+    check: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<TemplateRows> {
     let mut browser = Browser::open(profile, page_url)?;
     let collected = (|| {
         let mut page = browser.page();
+        page.set_control(check);
         reload_and_wait(&mut page, page_url, &TEMPLATE_SHELL, login_timeout)?;
         open_tab(&mut page, TemplateList::QuestionType)?;
         let question_types = collect_list(
@@ -157,6 +159,7 @@ fn open_tab(page: &mut Page<'_>, kind: TemplateList) -> Result<()> {
                 && el.innerText.replace(/\s+/g, '') === {wanted}) || ({fallback});
         }})()"#
     );
+    super::super::pacing::before_read(page)?;
     page.click_expression(&expression)
         .with_context(|| format!("无法点击{label}页签"))
 }

@@ -146,6 +146,7 @@ fn window_control(
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.view_motion.reveals.reset_frame();
+        self.begin_review_asset_frame();
         let palette = Palette::new(
             self.appearance.theme,
             window.appearance(),
@@ -154,6 +155,7 @@ impl Render for Desktop {
         if !self.advance_launch(window, cx) {
             return self.startup_view(palette, window, cx);
         }
+        self.begin_workflow_welcome(window, cx);
         let narrow = window.viewport_size().width < px(860.);
         let top = self.title_bar(palette, window, cx);
         let main = if self.job.is_some() {
@@ -161,7 +163,8 @@ impl Render for Desktop {
         } else {
             self.start_screen(palette, cx)
         };
-        let footer = self.footer(palette, cx);
+        let footer = self.footer(window.viewport_size().width, palette, cx);
+        let workflow_welcome = self.workflow_welcome_layer(window, palette, cx);
         let layer = self
             .overlay_frame(window, cx)
             .map(|(overlay, frame)| self.overlay_view(overlay, frame, palette, window, cx));
@@ -218,7 +221,7 @@ impl Render for Desktop {
                 if event.keystroke.key == "escape" && !event.is_held {
                     if this.overlay.is_some() {
                         this.dismiss_overlay(window, cx);
-                    } else if this.review.entry_open {
+                    } else if !this.dismiss_workflow_welcome(cx) && this.review.entry_open {
                         this.leave_input_view(cx);
                     }
                 }
@@ -238,6 +241,7 @@ impl Render for Desktop {
             .child(top)
             .child(main)
             .child(footer)
+            .children(workflow_welcome)
             .children(layer)
             .children(notice)
             .children(import_layer)
@@ -829,9 +833,12 @@ impl Desktop {
         value
     }
 
-    fn footer(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+    fn footer(&mut self, width: Pixels, palette: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::components::workflow_orb::{BOTTOM, anchor_right};
+
+        let compact = width < px(720.);
         let idle = self.overlay.is_none() && self.busy.is_none();
-        let mut text = self
+        let mut status = self
             .error
             .as_ref()
             .or_else(|| {
@@ -840,7 +847,7 @@ impl Desktop {
                     .filter(|job| job.stage == Stage::Failed)
                     .and_then(|job| job.error.as_ref())
             })
-            .map(|error| caption(error.clone(), palette.error));
+            .map(|error| (error.clone(), palette.error));
         let selected = self.job.as_ref().map_or(0, |job| {
             job.manuscript
                 .segments
@@ -852,7 +859,7 @@ impl Desktop {
         let mut secondary = None;
         if self.job.is_some() {
             let stage = self.visible_stage();
-            if text.is_none() {
+            if status.is_none() {
                 let note = match stage {
                     Stage::Draft | Stage::Failed => {
                         match self.job.as_ref().unwrap().manuscript.format {
@@ -864,7 +871,7 @@ impl Desktop {
                     Stage::Ready => format!("{selected} 段可试听"),
                     Stage::Accepted => format!("{selected} 段 · MP3"),
                 };
-                text = Some(caption(note, palette.muted));
+                status = Some((note, palette.muted));
             }
             if let Some(busy) = self.busy {
                 primary = Some(self.control(
@@ -880,7 +887,11 @@ impl Desktop {
                 && let Some(state) = self.system_input.state.as_ref()
             {
                 if state.can_run() {
-                    let label = if state.status == InputRunStatus::Ready {
+                    let goal = wordtts_protocol::AutomationGoal::Platform;
+                    let automatic = self.workflow_resume_goal() == Some(goal);
+                    let label = if automatic {
+                        "自动继续录入".to_owned()
+                    } else if state.status == InputRunStatus::Ready {
                         "开始录入".to_owned()
                     } else if state.status == InputRunStatus::Cancelled {
                         "继续录入".to_owned()
@@ -896,10 +907,16 @@ impl Desktop {
                         "system-input-run",
                         label,
                         Tone::Primary,
-                        idle,
+                        idle && (!automatic || self.can_resume_workflow(goal)),
                         palette,
                         cx,
-                        |this, _, cx| this.run_system_input(cx),
+                        move |this, _, cx| {
+                            if automatic {
+                                this.start_workflow(goal, cx);
+                            } else {
+                                this.run_system_input(cx);
+                            }
+                        },
                     ));
                 } else if !state.status.is_active() {
                     let complete = state.status == InputRunStatus::Succeeded;
@@ -917,7 +934,7 @@ impl Desktop {
                         |this, _, cx| this.leave_input_view(cx),
                     ));
                 } else if self.error.is_none() {
-                    text = Some(caption("可以切回文稿，录入会继续", palette.muted));
+                    status = Some(("可以切回文稿，录入会继续".into(), palette.muted));
                 }
             } else {
                 match stage {
@@ -1013,58 +1030,129 @@ impl Desktop {
                 }
             }
         }
+        let workflow = self.workflow_button(
+            idle || (self.overlay.is_none() && self.workflow.active()),
+            palette,
+            cx,
+        );
+        if let Some(message) = self.workflow_message() {
+            status = Some((message, palette.muted));
+        }
+        if let Some(goal) = self.workflow_resume_goal()
+            && matches!(self.visible_stage(), Stage::Draft | Stage::Failed)
+        {
+            secondary = Some(self.control(
+                "automation-continue",
+                "自动继续",
+                Tone::Secondary,
+                idle && self.can_resume_workflow(goal),
+                palette,
+                cx,
+                move |this, _, cx| this.start_workflow(goal, cx),
+            ));
+        }
+        if self.workflow.active() {
+            primary = None;
+            secondary = None;
+        }
         let reconnect = idle
             && self.error.is_some()
             && self
                 .job
                 .as_ref()
                 .is_some_and(|job| job.stage == Stage::Generating);
-        if text.is_none() && primary.is_none() {
-            return div();
+        let copy = self.available_task_config_copy().map(|target| {
+            self.control(
+                "copy-task-config",
+                target.label(),
+                Tone::Quiet,
+                idle,
+                palette,
+                cx,
+                move |this, _, cx| this.copy_task_config(target, cx),
+            )
+        });
+        if status.is_none() && primary.is_none() {
+            return div()
+                .absolute()
+                .right(anchor_right(width))
+                .bottom(px(BOTTOM))
+                .children(workflow);
         }
+        let text = status.map(|(message, color)| {
+            with_tip(
+                caption(message.lines().collect::<Vec<_>>().join(" "), color)
+                    .id("task-footer-status")
+                    .truncate(),
+                message,
+                palette,
+            )
+        });
+        let dock = surface(Surface::Dock, palette)
+            .min_h(px(47.))
+            .flex_1()
+            .min_w_0()
+            .max_w(px(810.))
+            .flex()
+            .items_center()
+            .gap(px(if compact { 6. } else { 10. }))
+            .px(px(9.))
+            .py(px(6.))
+            .child(div().flex_1().min_w_0().pl(px(9.)).children(text))
+            .when(reconnect, |bar| {
+                bar.child(self.control(
+                    "reconnect",
+                    "刷新任务",
+                    Tone::Secondary,
+                    true,
+                    palette,
+                    cx,
+                    |this, _, cx| this.connect(cx),
+                ))
+            })
+            .when(self.adjustments.is_some(), |bar| {
+                bar.child(self.control(
+                    "discard-reading-adjustments",
+                    "取消调整",
+                    Tone::Quiet,
+                    idle,
+                    palette,
+                    cx,
+                    |this, _, cx| this.discard_reading_adjustments(cx),
+                ))
+            })
+            .children(copy.map(|button| button.when(compact, |button| button.px(px(8.)))))
+            .children(secondary.map(|button| button.when(compact, |button| button.px(px(8.)))))
+            .children(primary.map(|button| {
+                button
+                    .rounded_full()
+                    .px(px(if compact { 10. } else { 15. }))
+            }));
+        let has_workflow = workflow.is_some();
         div()
-            .px(px(25.))
-            .pb(px(16.))
-            .pt_0()
+            .px(px(if compact { 12. } else { 25. }))
+            .pb(px(BOTTOM))
             .flex_none()
             .w_full()
             .flex()
             .justify_center()
             .child(
-                surface(Surface::Dock, palette)
-                    .min_h(px(47.))
+                div()
                     .w_full()
-                    .max_w(px(810.))
+                    .max_w(px(crate::components::workflow_orb::ROW_WIDTH))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .px(px(9.))
-                    .py(px(6.))
-                    .child(div().flex_1().min_w_0().pl(px(9.)).children(text))
-                    .when(reconnect, |bar| {
-                        bar.child(self.control(
-                            "reconnect",
-                            "刷新任务",
-                            Tone::Secondary,
-                            true,
-                            palette,
-                            cx,
-                            |this, _, cx| this.connect(cx),
-                        ))
+                    .justify_center()
+                    .gap(px(crate::components::workflow_orb::GAP))
+                    .when(has_workflow && !compact, |row| {
+                        row.child(
+                            div()
+                                .w(px(crate::components::workflow_orb::DIAMETER))
+                                .flex_none(),
+                        )
                     })
-                    .when(self.adjustments.is_some(), |bar| {
-                        bar.child(self.control(
-                            "discard-reading-adjustments",
-                            "取消调整",
-                            Tone::Quiet,
-                            idle,
-                            palette,
-                            cx,
-                            |this, _, cx| this.discard_reading_adjustments(cx),
-                        ))
-                    })
-                    .children(secondary)
-                    .children(primary.map(|button| button.rounded_full().px(px(15.)))),
+                    .child(dock)
+                    .children(workflow),
             )
     }
 
@@ -1177,13 +1265,7 @@ impl Desktop {
         if !busy && (elapsed < 0.18 || elapsed >= duration - fade) {
             window.request_animation_frame();
         }
-        let dots = if busy && !reduced {
-            ["", ".", "..", "..."][((elapsed * 4.) as usize) % 4]
-        } else if busy {
-            "…"
-        } else {
-            ""
-        };
+        let status = if busy { format!("{text}…") } else { text };
         Some(
             translated(
                 surface(Surface::Popover, palette)
@@ -1208,7 +1290,7 @@ impl Desktop {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.ink)
-                            .child(format!("{text}{dots}")),
+                            .child(status),
                     ),
                 point(px(0.), px(offset)),
             )

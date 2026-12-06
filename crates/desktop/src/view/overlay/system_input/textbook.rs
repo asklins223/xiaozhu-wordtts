@@ -5,13 +5,13 @@ use gpui::{
     Anchor, Context, Div, ListSizingBehavior, Stateful, Window, anchored, deferred, div, list,
     point, prelude::*, px,
 };
-use wordtts_protocol::TextbookForm;
+use wordtts_protocol::{TextbookForm, TextbookTitleOrigin};
 
 use super::{field_frame, form_row, tag};
 use crate::components::material::{Surface, surface};
 use crate::components::motion::revealing;
 use crate::components::{Icon, Palette, Tone, caption, disclosure_chevron, icon, title};
-use crate::system_input::{ClassificationField, SystemInputField};
+use crate::system_input::{ClassificationField, SystemInputField, TitleLookupStatus};
 use crate::{Desktop, Overlay};
 
 enum TextbookRow {
@@ -258,6 +258,7 @@ impl Desktop {
                 )
             })
             .collect();
+        let suggestion = self.textbook_title_suggestion(index, palette, cx);
         let placement = self.textbook_placement(index, single, roomy, palette, cx);
         div()
             .flex()
@@ -273,7 +274,72 @@ impl Desktop {
                     .children(form),
             )
             .child(form_row(names))
+            .children(suggestion)
             .child(placement)
+    }
+
+    fn textbook_title_suggestion(
+        &mut self,
+        index: usize,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let request = self
+            .system_input
+            .title_request(index, self.job.as_ref()?.version)?;
+        let enabled =
+            self.busy.is_none() && !self.workflow.active() && !self.system_input.catalog.busy();
+        let state = self.system_input.title_lookup_status(&request);
+        let line = div().flex().flex_wrap().items_center().gap(px(8.));
+        if let Some(TitleLookupStatus::Ready(suggestion)) = state {
+            let source = match suggestion.origin {
+                TextbookTitleOrigin::Published => "乐学已发布课名",
+                TextbookTitleOrigin::LocalTranslation => "本机译稿 · 请核对",
+            };
+            let title = suggestion.title.clone();
+            let adopt = self
+                .control(
+                    "accept-textbook-title",
+                    "采用译名",
+                    Tone::Secondary,
+                    enabled,
+                    palette,
+                    cx,
+                    move |this, _, cx| this.adopt_textbook_title(index, cx),
+                )
+                .h(px(30.))
+                .flex_none();
+            return Some(
+                line.child(caption(source, palette.muted))
+                    .child(div().min_w_0().child(title))
+                    .child(adopt),
+            );
+        }
+        let error = match state {
+            Some(TitleLookupStatus::Failed(message)) => Some(message.clone()),
+            _ => None,
+        };
+        let loading = matches!(state, Some(TitleLookupStatus::Loading));
+        let lookup = self
+            .control(
+                "lookup-textbook-title",
+                if loading {
+                    "正在查找…"
+                } else {
+                    "查找译名"
+                },
+                Tone::Secondary,
+                enabled && !self.system_input.title_lookup_in_progress(),
+                palette,
+                cx,
+                move |this, _, cx| this.request_textbook_title(index, cx),
+            )
+            .h(px(30.))
+            .flex_none();
+        Some(
+            line.child(lookup)
+                .children(error.map(|message| caption(message, palette.warning))),
+        )
     }
 
     fn textbook_placement(
@@ -599,7 +665,7 @@ impl Desktop {
             Tone::Primary => palette.on_action,
             Tone::Selected => palette.selected_text,
             Tone::Secondary => palette.ink,
-            Tone::Quiet | Tone::Neutral | Tone::Plain => palette.muted,
+            Tone::Quiet | Tone::Neutral | Tone::Plain | Tone::Bare => palette.muted,
         };
         self.control(
             id,

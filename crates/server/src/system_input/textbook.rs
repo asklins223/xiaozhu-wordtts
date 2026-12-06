@@ -1,4 +1,5 @@
 use super::pacing::{self, Beat};
+use super::readback::TextbookDraftContent;
 use super::textbook_catalog::browser::{NextControl, click_next_control, next_control_state};
 use super::{hash_bytes, now};
 use std::collections::{HashMap, HashSet};
@@ -19,8 +20,12 @@ use crate::store::Store;
 pub(super) const TEXTBOOK_LIST: &str = "https://admin.lexuejun.cn/#/resource/text";
 const TEXT_ROLE_LIST: &str = "https://admin.lexuejun.cn/#/text-role";
 const PARAGRAPHS: &str = "Array.from(document.querySelectorAll('.paragraphContent')).filter(el => el.getBoundingClientRect().width > 0)";
+const PARAGRAPH_TITLE: &str = "input[placeholder=\"请输入段落标题\"],textarea[placeholder=\"请输入段落标题\"],.paragraph-title input,.paragraph-title textarea";
 const NEXT_TO_CONTENT: &str = "下一步：录入课文内容";
 pub(super) const EDITOR_STEPS: &[&str] = &["第二步：录入课文句子内容", NEXT_TO_CONTENT];
+
+mod draft;
+pub(in crate::system_input) mod title_suggestion;
 
 pub(super) fn run(store: &Store, job: &Job) -> Result<()> {
     run_at_with_roles(store, job, TEXTBOOK_LIST, TEXT_ROLE_LIST)
@@ -59,6 +64,13 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
     let mut browser = Browser::open(&store.root.join("browser-profile"), url)?;
     let mut verified_roles: HashMap<[String; 4], HashSet<String>> = HashMap::new();
     let result = (|| -> Result<()> {
+        if control.automatic {
+            let mut page = browser.page();
+            page.set_control(Some(&check));
+            if !super::preflight_batch(store, job, &mut page, url, &state)? {
+                return Ok(());
+            }
+        }
         for (index, target) in config.units.iter().enumerate() {
             if check().is_err() {
                 break;
@@ -72,21 +84,40 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                 .classification
                 .as_ref()
                 .unwrap_or(&config.classification);
+            let existing = state.units[index].observed_record_id.clone();
+            let candidate = state.units[index].external_draft;
+            if control.automatic && existing.is_none() {
+                let mut page = browser.page();
+                page.set_control(Some(&check));
+                super::readback::navigate_list(&mut page, url, EDITOR_STEPS)?;
+                if !super::preflight(store, job, &mut page, url, &state.plan, &unit)? {
+                    break;
+                }
+            }
             super::mark_in_flight(store, job.id, &unit.id)?;
             let timeout = if cfg!(test) {
                 Duration::from_secs(5)
             } else {
                 Duration::from_secs(120)
             };
-            let existing = state.units[index].observed_record_id.clone();
             let entered = (|| -> Result<String> {
                 let paragraphs = unit_paragraphs(store, job, &unit)?;
                 let mut page = browser.page();
                 page.set_control(Some(&check));
-                let external_id = if let Some(existing) = existing {
+                let (external_id, mode) = if let Some(existing) = existing {
                     super::mark_submitted(store, job.id, &unit.id)?;
-                    super::readback::open_textbook(&mut page, url, target, &existing, timeout)?;
-                    existing
+                    let content =
+                        super::readback::open_textbook(&mut page, url, target, &existing, timeout)?;
+                    ensure!(
+                        !candidate || content != TextbookDraftContent::Unverified,
+                        "无法核对外部课文的内容状态，请在乐学核对"
+                    );
+                    let mode = if candidate {
+                        ContentWrite::FillMissing(content)
+                    } else {
+                        ContentWrite::Replace
+                    };
+                    (existing, mode)
                 } else {
                     super::readback::navigate_list(&mut page, url, EDITOR_STEPS)?;
                     super::auth::wait_for_page(
@@ -143,11 +174,11 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                     )
                     .context("无法确认新建课文的编号，请在平台核对草稿")?;
                     super::observe_record(store, job.id, &unit.id, &external_id)?;
-                    external_id
+                    (external_id, ContentWrite::Replace)
                 };
                 page.set_control(Some(&check));
                 page.wait_for_text_timeout("第二步：录入课文句子内容", timeout)?;
-                fill_unit_content(&mut page, target.form, &paragraphs)?;
+                fill_unit_content(&mut page, target.form, &paragraphs, mode)?;
                 page.clear_events();
                 page.check_control()?;
                 page.set_control(None);
@@ -466,18 +497,28 @@ fn select_classification(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ContentWrite {
+    Replace,
+    FillMissing(TextbookDraftContent),
+}
+
 fn fill_unit_content(
     page: &mut crate::browser::Page<'_>,
     form: TextbookForm,
     paragraphs: &[Paragraph],
+    mode: ContentWrite,
 ) -> Result<()> {
+    if let ContentWrite::FillMissing(content) = mode {
+        draft::verify_existing(page, form, paragraphs, content)?;
+    }
     match form {
         TextbookForm::RolePlay | TextbookForm::Synchronized => {
             let items = paragraphs
                 .iter()
                 .flat_map(|paragraph| paragraph.items.iter())
                 .collect::<Vec<_>>();
-            fill_sentences(page, "document", &items)?;
+            fill_sentences(page, "document", &items, mode)?;
         }
         TextbookForm::Paragraph => {
             ensure_card_count(
@@ -489,8 +530,13 @@ fn fill_unit_content(
             )?;
             for (paragraph_index, paragraph) in paragraphs.iter().enumerate() {
                 let scope = format!("({PARAGRAPHS})[{paragraph_index}]");
-                fill_paragraph_title(page, &scope, &paragraph.title)?;
-                fill_sentences(page, &scope, &paragraph.items.iter().collect::<Vec<_>>())?;
+                fill_paragraph_title(page, &scope, &paragraph.title, mode)?;
+                fill_sentences(
+                    page,
+                    &scope,
+                    &paragraph.items.iter().collect::<Vec<_>>(),
+                    mode,
+                )?;
             }
         }
     }
@@ -501,10 +547,9 @@ fn fill_sentences(
     page: &mut crate::browser::Page<'_>,
     scope: &str,
     items: &[&TextbookItem],
+    mode: ContentWrite,
 ) -> Result<()> {
-    let cards = format!(
-        "Array.from(({scope})?.querySelectorAll('.expandContent') || []).filter(el => el.getBoundingClientRect().width > 0)"
-    );
+    let cards = sentence_cards(scope);
     ensure_card_count(
         page,
         scope,
@@ -514,11 +559,28 @@ fn fill_sentences(
     )?;
     for (index, item) in items.iter().enumerate() {
         let card = format!("({cards})[{index}]");
-        fill_sentence_card(page, &card, index, item)?;
+        fill_sentence_card(page, &card, index, item, mode)?;
         pacing::pace(Beat::Item);
     }
     pacing::pace(Beat::Group);
     Ok(())
+}
+
+fn sentence_cards(scope: &str) -> String {
+    format!(
+        "Array.from(({scope})?.querySelectorAll('.expandContent') || []).filter(el => el.getBoundingClientRect().width > 0)"
+    )
+}
+
+fn card_editors(card: &str) -> [String; 2] {
+    [0, 1].map(|index| format!("({card})?.querySelectorAll('.editor-content[contenteditable=\"true\"]')[{index}] || null"))
+}
+
+fn paragraph_title(scope: &str) -> String {
+    format!(
+        "({scope})?.querySelector({}) || null",
+        serde_json::to_string(PARAGRAPH_TITLE).unwrap()
+    )
 }
 
 #[derive(Clone)]
@@ -605,7 +667,12 @@ fn fill_sentence_card(
     card: &str,
     index: usize,
     item: &TextbookItem,
+    mode: ContentWrite,
 ) -> Result<()> {
+    if matches!(mode, ContentWrite::FillMissing(_)) {
+        draft::verify_card(page, card, item)
+            .with_context(|| format!("无法续填课文第 {} 条", index + 1))?;
+    }
     if let Some(role) = &item.role {
         let key = serde_json::to_string(&speaker_key(role))?;
         let button = format!(
@@ -628,17 +695,15 @@ fn fill_sentence_card(
             }
         }
     }
-    let original = format!(
-        "({card})?.querySelectorAll('.editor-content[contenteditable=\"true\"]')[0] || null"
-    );
-    let translation = format!(
-        "({card})?.querySelectorAll('.editor-content[contenteditable=\"true\"]')[1] || null"
-    );
-    replace_card_editor(page, &original, &item.text)
+    let [original, translation] = card_editors(card);
+    replace_card_editor(page, &original, &item.text, mode)
         .with_context(|| format!("第 {} 条原文填写失败", index + 1))?;
-    replace_card_editor(page, &translation, &item.translation)
+    replace_card_editor(page, &translation, &item.translation, mode)
         .with_context(|| format!("第 {} 条译文填写失败", index + 1))?;
-    let audio = super::paper::ensure_audio_input(page, &card, "课文原文音频")?;
+    let audio = match mode {
+        ContentWrite::FillMissing(_) => draft::empty_audio_input(page, card)?,
+        ContentWrite::Replace => super::paper::ensure_audio_input(page, card, "课文原文音频")?,
+    };
     page.set_files_expression(&audio, std::slice::from_ref(&item.audio))?;
     let stem = item.audio.file_stem().unwrap_or_default().to_string_lossy();
     let file = serde_json::to_string(stem.as_ref())?;
@@ -679,8 +744,14 @@ fn replace_card_editor(
     page: &mut crate::browser::Page<'_>,
     field: &str,
     value: &str,
+    mode: ContentWrite,
 ) -> Result<()> {
     wait_for(page, &format!("!!({field})"))?;
+    if matches!(mode, ContentWrite::FillMissing(_))
+        && !draft::field_is_missing(page, field, "innerText", value)?
+    {
+        return Ok(());
+    }
     page.click_expression(field)?;
     page.select_all_in(field)?;
     ensure!(
@@ -714,13 +785,17 @@ fn fill_paragraph_title(
     page: &mut crate::browser::Page<'_>,
     scope: &str,
     title: &str,
+    mode: ContentWrite,
 ) -> Result<()> {
+    let expression = paragraph_title(scope);
     if title.trim().is_empty() {
         return Ok(());
     }
-    let expression = format!(
-        "({scope})?.querySelector('input[placeholder=\"请输入段落标题\"],textarea[placeholder=\"请输入段落标题\"],.paragraph-title input,.paragraph-title textarea') || null"
-    );
+    if matches!(mode, ContentWrite::FillMissing(_))
+        && !draft::field_is_missing(page, &expression, "value", title)?
+    {
+        return Ok(());
+    }
     page.fill_expression(&expression, title)?;
     ensure!(
         page.eval(&format!("({expression})?.value"))?.as_str() == Some(title),
@@ -877,6 +952,7 @@ mod tests {
             voice_snapshot: Vec::new(),
             generation: 0,
             generation_paused: false,
+            generation_stopped: false,
             audio: Vec::new(),
             error: None,
         };
@@ -1053,7 +1129,6 @@ document.querySelectorAll('.el-select__wrapper').forEach(field=>field.onclick=()
         let directory = tempfile::tempdir()?;
         let store = Store::open(directory.path().to_path_buf())?;
         let id = Uuid::new_v4();
-        fs::create_dir_all(store.job_dir(id))?;
         let job = Job {
             id,
             created_at: 0,
@@ -1102,6 +1177,7 @@ document.querySelectorAll('.el-select__wrapper').forEach(field=>field.onclick=()
             voice_snapshot: Vec::new(),
             generation: 1,
             generation_paused: false,
+            generation_stopped: false,
             audio: vec![AudioClip {
                 segment_id: 1,
                 duration_ms: 100,
@@ -1113,6 +1189,7 @@ document.querySelectorAll('.el-select__wrapper').forEach(field=>field.onclick=()
             }],
             error: None,
         };
+        store.create(&job, Vec::new(), None, None)?;
         fs::create_dir_all(store.generation_dir(&job))?;
         fs::write(store.clip_path(&job, 1), b"mp3")?;
         let mut draft = super::super::plan::textbook_draft(&job)?;
@@ -1212,7 +1289,12 @@ addParagraph();
         let url = format!("file://{}", fixture.display());
         let mut browser = Browser::open_headless(&directory.path().join("browser"), &url)?;
         let mut page = browser.page();
-        fill_unit_content(&mut page, TextbookForm::Paragraph, &paragraphs)?;
+        fill_unit_content(
+            &mut page,
+            TextbookForm::Paragraph,
+            &paragraphs,
+            ContentWrite::Replace,
+        )?;
         assert_eq!(
             page.eval(&format!(r#"({PARAGRAPHS}).map(p => [
                 p.querySelector('input').value,

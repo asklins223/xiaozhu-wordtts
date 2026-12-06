@@ -133,7 +133,11 @@ impl Level {
 pub(super) fn normalize(rows: &[Value]) -> Result<Vec<TextbookCatalogPath>> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
-    for row in rows.iter().filter_map(Value::as_object) {
+    for row in rows
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|row| !off_shelf(row))
+    {
         for directory_row in expand_directory_row(row) {
             let path = path_from_row(&directory_row);
             let Some(fingerprint) = fingerprint(&path) else {
@@ -149,6 +153,22 @@ pub(super) fn normalize(rows: &[Value]) -> Result<Vec<TextbookCatalogPath>> {
         }
     }
     Ok(paths)
+}
+
+pub(super) fn all_off_shelf(rows: &[Value]) -> bool {
+    !rows.is_empty()
+        && rows
+            .iter()
+            .all(|row| row.as_object().is_some_and(off_shelf))
+}
+
+fn off_shelf(row: &Map<String, Value>) -> bool {
+    row.get("status").is_some_and(|status| {
+        status.as_i64() == Some(0) || status.as_str().is_some_and(|value| value.trim() == "0")
+    }) || row
+        .get("statusName")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.trim() == "下架")
 }
 
 fn fingerprint(path: &TextbookCatalogPath) -> Option<Vec<(String, String)>> {
@@ -260,6 +280,9 @@ fn expand_directory_row(row: &Map<String, Value>) -> Vec<Map<String, Value>> {
         let Some(unit_row) = unit.as_object() else {
             continue;
         };
+        if off_shelf(unit_row) {
+            continue;
+        }
         let unit_name = first_text(
             unit_row,
             &[
@@ -303,6 +326,9 @@ fn expand_directory_row(row: &Map<String, Value>) -> Vec<Map<String, Value>> {
             let Some(lesson_row) = lesson.as_object() else {
                 continue;
             };
+            if off_shelf(lesson_row) {
+                continue;
+            }
             let lesson_name = first_text(
                 lesson_row,
                 &[

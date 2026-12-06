@@ -3,8 +3,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use wordtts_protocol::{
     API_VERSION, ApiError, AudioClip, AutomationAssessment, CatalogSync, ENDPOINT_FILE, Endpoint,
     EntryLookup, EntryLookupRequest, GenerateRequest, Health, Job, JobPage, JobProgress,
-    JobSummary, MAX_JSON_RESPONSE_BYTES, MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog,
+    MAX_JSON_RESPONSE_BYTES, MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog,
     ReconcileRequest, RecordingImport, ReviewImageFormat, SystemInputRequest, SystemInputState,
     TextbookCatalog, TextbookInputDraft, VersionRequest, Voice, VoiceAssetKind,
     VoiceSettingsRequest, data_dir,
@@ -247,11 +248,6 @@ impl Client {
         write_response(response, target, Some((record.bytes, Some(&record.sha256))))
     }
 
-    pub fn recent(&self) -> Result<Vec<JobSummary>> {
-        let page: JobPage = self.get("/jobs")?;
-        Ok(page.jobs)
-    }
-
     pub fn recent_archived(&self, archived: bool, before: Option<Uuid>) -> Result<JobPage> {
         match before {
             Some(cursor) => self.get(&format!("/jobs?archived={archived}&before={cursor}")),
@@ -264,6 +260,9 @@ impl Client {
             &format!("/jobs/{id}/archive"),
             &serde_json::json!({"expected_version": expected_version, "archived": archived}),
         )?;
+        if archived {
+            self.clear_audio_cache(id);
+        }
         Ok(())
     }
 
@@ -277,6 +276,7 @@ impl Client {
             .context("无法连接后端")?;
         // 服务端会拒绝 409（版本不符/任务不可删），必须把状态当失败。
         success(response)?;
+        self.clear_audio_cache(id);
         Ok(())
     }
 
@@ -423,12 +423,107 @@ impl Client {
         self.get(&format!("/jobs/{id}/system-input"))
     }
 
+    pub(crate) fn workflow(&self, id: Uuid) -> Result<wordtts_protocol::AutomationState> {
+        self.get(&format!("/jobs/{id}/workflow"))
+    }
+
+    pub(crate) fn workflow_review(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::AutomationReviewRequest,
+    ) -> Result<wordtts_protocol::AutomationReview> {
+        self.post(&format!("/jobs/{id}/workflow/review"), request)
+    }
+
+    pub(crate) fn apply_workflow_review(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::AutomationApplyReview,
+    ) -> Result<wordtts_protocol::AutomationState> {
+        self.post(&format!("/jobs/{id}/workflow/review/apply"), request)
+    }
+
+    pub(crate) fn start_workflow(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::AutomationRunRequest,
+    ) -> Result<wordtts_protocol::AutomationState> {
+        self.post(&format!("/jobs/{id}/workflow/run"), request)
+    }
+
+    pub(crate) fn stop_workflow(
+        &self,
+        id: Uuid,
+        run_id: Uuid,
+    ) -> Result<wordtts_protocol::AutomationState> {
+        self.post(
+            &format!("/jobs/{id}/workflow/stop"),
+            &wordtts_protocol::AutomationStopRequest { run_id },
+        )
+    }
+
+    pub(crate) fn save_workflow_draft(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::AutomationDraftRequest,
+    ) -> Result<wordtts_protocol::AutomationState> {
+        let (url, authorization) = self.target(&format!("/jobs/{id}/workflow/draft"));
+        let response = self
+            .agent
+            .put(url)
+            .header(header::AUTHORIZATION, authorization)
+            .send_json(request)
+            .context("无法保存录入草稿")?;
+        read_json(response)
+    }
+
+    pub(crate) fn record_voice_choice(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::AutomationVoiceChoiceRequest,
+    ) -> Result<()> {
+        self.post(&format!("/jobs/{id}/workflow/voice-choice"), request)
+    }
+
+    pub(crate) fn import_automation_model(
+        &self,
+        path: &Path,
+    ) -> Result<wordtts_protocol::ExtensionsStatus> {
+        let file = File::open(path).context("无法读取模型文件")?;
+        let limit = wordtts_protocol::MAX_AUTOMATION_MODEL_BYTES;
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .context("无法读取模型文件")?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= limit,
+            "请选择有效的离线建议模型文件"
+        );
+        let (url, authorization) = self.target("/extensions/automation-model/import");
+        let response = self
+            .agent
+            .post(url)
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::CONTENT_TYPE, "application/json")
+            .send(bytes)
+            .context("无法导入离线建议模型")?;
+        read_json(response)
+    }
+
     pub(crate) fn automation(&self, id: Uuid) -> Result<AutomationAssessment> {
         self.get(&format!("/jobs/{id}/automation"))
     }
 
     pub fn textbook_input_draft(&self, id: Uuid) -> Result<TextbookInputDraft> {
         self.get(&format!("/jobs/{id}/system-input/textbook-draft"))
+    }
+
+    pub(crate) fn suggest_textbook_title(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::TextbookTitleRequest,
+    ) -> Result<wordtts_protocol::TextbookTitleSuggestion> {
+        self.post(&format!("/jobs/{id}/system-input/textbook-title"), request)
     }
 
     pub(crate) fn textbook_catalog(
@@ -447,6 +542,14 @@ impl Client {
         start: bool,
     ) -> Result<(CatalogSync, Option<PaperTemplateCatalog>)> {
         self.catalog("/system-input/paper-templates", start)
+    }
+
+    pub(crate) fn paper_template_review(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::PaperTemplateReviewRequest,
+    ) -> Result<Option<wordtts_protocol::PaperTemplateReview>> {
+        self.post(&format!("/jobs/{id}/workflow/paper-templates"), request)
     }
 
     fn catalog<T: DeserializeOwned>(
@@ -518,13 +621,17 @@ impl Client {
         id: Uuid,
         figure: u32,
         format: ReviewImageFormat,
-    ) -> Result<image::RgbaImage> {
+        cancelled: &AtomicBool,
+    ) -> Result<Option<image::RgbaImage>> {
         let response = success(self.get_response(&format!("/jobs/{id}/review-images/{figure}"))?)?;
         let bytes = response
             .into_body()
             .into_with_config()
             .limit(12 * 1024 * 1024)
             .read_to_vec()?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let codec = match format {
             ReviewImageFormat::Png => image::ImageFormat::Png,
             ReviewImageFormat::Jpeg => image::ImageFormat::Jpeg,
@@ -536,20 +643,32 @@ impl Client {
         limits.max_alloc = Some(80 * 1024 * 1024);
         decoder.limits(limits);
         let image = decoder.decode().context("无法读取配图")?;
-        Ok(if image.width() > 1100 || image.height() > 900 {
+        Ok(Some(if image.width() > 1100 || image.height() > 900 {
             image.thumbnail(1100, 900).into_rgba8()
         } else {
             image.into_rgba8()
-        })
+        }))
     }
 
-    pub fn review_page(&self, id: Uuid, page: u32) -> Result<image::RgbaImage> {
+    pub fn review_layout(&self, id: Uuid) -> Result<wordtts_protocol::ReviewLayout> {
+        self.get(&format!("/jobs/{id}/review-layout"))
+    }
+
+    pub fn review_page(
+        &self,
+        id: Uuid,
+        page: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<image::RgbaImage>> {
         let response = success(self.get_response(&format!("/jobs/{id}/review-pages/{page}"))?)?;
         let bytes = response
             .into_body()
             .into_with_config()
             .limit(12 * 1024 * 1024)
             .read_to_vec()?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let mut decoder =
             image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
         let mut limits = image::Limits::default();
@@ -558,7 +677,7 @@ impl Client {
         limits.max_alloc = Some(80 * 1024 * 1024);
         decoder.limits(limits);
         let image = decoder.decode().context("无法读取原文页面")?;
-        Ok(image.into_rgba8())
+        Ok(Some(image.into_rgba8()))
     }
 
     pub fn audio(&self, id: Uuid, generation: u64, clip: &AudioClip) -> Result<PathBuf> {
@@ -569,18 +688,78 @@ impl Client {
             clip.segment_id,
             clip.format.extension()
         ));
-        if path
+        if !path
             .metadata()
             .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
         {
-            return Ok(path);
+            let response = self.get_response(&format!(
+                "/jobs/{id}/audio/{}?preview=true",
+                clip.segment_id
+            ))?;
+            write_response(response, &path, None)?;
         }
-        let response = self.get_response(&format!(
-            "/jobs/{id}/audio/{}?preview=true",
-            clip.segment_id
-        ))?;
-        write_response(response, &path, None)?;
+        if let Ok(file) = fs::File::open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        if prune_due() {
+            self.prune_audio_cache(&path);
+        }
         Ok(path)
+    }
+
+    fn clear_audio_cache(&self, id: Uuid) {
+        let _ = fs::remove_dir_all(self.root.join("desktop-cache").join(id.to_string()));
+    }
+
+    fn prune_audio_cache(&self, keep: &Path) {
+        const LIMIT: u64 = 512 * 1024 * 1024;
+        let Ok(entries) = fs::read_dir(self.root.join("desktop-cache")) else {
+            return;
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().parse::<Uuid>().is_err()
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for file in entries.flatten() {
+                let name = file.file_name();
+                let Some((_, extension)) =
+                    name.to_str().and_then(|name| name.rsplit_once("-preview."))
+                else {
+                    continue;
+                };
+                if !matches!(extension, "mp3" | "wav") {
+                    continue;
+                }
+                if let Ok(metadata) = file.metadata()
+                    && metadata.is_file()
+                {
+                    files.push((
+                        file.path(),
+                        metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        metadata.len(),
+                    ));
+                }
+            }
+        }
+        let mut total = files.iter().map(|(_, _, size)| size).sum::<u64>();
+        files.sort_by_key(|(_, modified, _)| *modified);
+        for (path, _, size) in files {
+            if total <= LIMIT {
+                break;
+            }
+            if path != keep && fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+                if let Some(directory) = path.parent() {
+                    let _ = fs::remove_dir(directory);
+                }
+            }
+        }
     }
 
     pub fn save_audio(&self, id: Uuid, clip: &AudioClip, target: &Path) -> Result<PathBuf> {
@@ -638,6 +817,21 @@ impl Client {
             format!("Bearer {}", endpoint.token),
         )
     }
+}
+
+/// 目录扫描不必每次下载都做：十分钟最多清一次。
+fn prune_due() -> bool {
+    static LAST: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
+    let mutex = LAST.get_or_init(|| Mutex::new(None));
+    let Ok(mut last) = mutex.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if last.is_some_and(|when| now.duration_since(when) < Duration::from_secs(600)) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 fn success(response: Response<ureq::Body>) -> Result<Response<ureq::Body>> {

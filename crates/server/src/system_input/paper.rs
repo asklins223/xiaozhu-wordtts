@@ -38,6 +38,13 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
     };
     let mut browser = Browser::open(&store.root.join("browser-profile"), url)?;
     let result = (|| -> Result<()> {
+        if control.automatic {
+            let mut page = browser.page();
+            page.set_control(Some(&check));
+            if !super::preflight_batch(store, job, &mut page, url, &state)? {
+                return Ok(());
+            }
+        }
         for index in 0..state.units.len() {
             if check().is_err() {
                 break;
@@ -53,8 +60,17 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 .searchable_name(&unit)
                 .context("找不到录入试卷的名称")?
                 .into_owned();
-            super::mark_in_flight(store, job.id, &unit.id)?;
             let existing = state.units[index].observed_record_id.clone();
+            let candidate = state.units[index].external_draft;
+            if control.automatic && existing.is_none() {
+                let mut page = browser.page();
+                page.set_control(Some(&check));
+                super::readback::navigate_list(&mut page, url, &[CONTENT_STEP, NEXT_TO_CONTENT])?;
+                if !super::preflight(store, job, &mut page, url, &state.plan, &unit)? {
+                    break;
+                }
+            }
+            super::mark_in_flight(store, job.id, &unit.id)?;
             let entered = (|| -> Result<String> {
                 let mut page = browser.page();
                 page.set_control(Some(&check));
@@ -65,7 +81,7 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 };
                 let external_id = if let Some(existing) = existing {
                     super::mark_submitted(store, job.id, &unit.id)?;
-                    super::readback::open_paper(
+                    let empty = super::readback::open_paper(
                         &mut page,
                         url,
                         &unit_config.name,
@@ -73,12 +89,15 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                         Some(unit_config.category),
                         timeout,
                     )?;
-                    let group = super::plan::group_for_unit(job, &unit)?;
-                    match verify_saved_groups(&mut page, job, &group) {
-                        Ok(()) => return Ok(existing),
-                        Err(error) => {
-                            // 回读不一致时按续录继续填写，但要留痕便于排查。
-                            eprintln!("既有试卷回读不一致，将重新填写并保存：{error:#}");
+                    if candidate {
+                        ensure!(empty, "平台试卷已有内容，请核对现有题目和音频后确认");
+                    } else {
+                        let group = super::plan::group_for_unit(job, &unit)?;
+                        match verify_saved_groups(&mut page, job, &group) {
+                            Ok(()) => return Ok(existing),
+                            Err(error) => {
+                                eprintln!("既有试卷回读不一致，将重新填写并保存：{error:#}")
+                            }
                         }
                     }
                     existing
@@ -399,8 +418,10 @@ fn fill_material(
 }
 
 fn rendered_figure(store: &Store, job: &Job, figure: &ReviewFigure) -> Result<std::path::PathBuf> {
-    let review = job.manuscript.review.as_ref().context("文稿缺少页面布局")?;
-    let render = review.render.as_ref().context("文稿缺少真实页面渲染")?;
+    let render = store
+        .review_layout(job.id)?
+        .render
+        .context("文稿缺少真实页面渲染")?;
     let (page_index, page) = render
         .pages
         .iter()

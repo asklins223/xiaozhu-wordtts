@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 use gpui::Context;
 use wordtts_protocol::{
-    CatalogSync, PaperTemplateCatalog, TextbookCatalog, TextbookCatalogPath, TextbookClassification,
+    CatalogSync, PaperTemplateCatalog, TextbookCatalog, TextbookCatalogPath,
+    TextbookClassification, textbook_lesson_key, textbook_unit_key,
 };
 
 use super::{BatchField, ClassificationField, SystemInput, SystemInputField};
@@ -38,6 +39,13 @@ impl<T> Catalog<T> {
             CatalogSync::Failed { message } => Some((message, true)),
             _ if self.busy() => None,
             _ if self.data.is_some() => Some(("已同步", false)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn warning(&self) -> Option<&str> {
+        match &self.state {
+            CatalogSync::ReadyWithWarning { message } => Some(message),
             _ => None,
         }
     }
@@ -272,13 +280,18 @@ impl SystemInput {
     }
 
     pub(crate) fn textbook_catalog_needs_choice(&self, field: SystemInputField) -> bool {
-        let current = catalog_key(&self.textbook_field_value(field));
+        let key = match field {
+            SystemInputField::TextbookClass(_, ClassificationField::Unit) => textbook_unit_key,
+            SystemInputField::TextbookLesson(_) => textbook_lesson_key,
+            _ => catalog_key,
+        };
+        let current = key(&self.textbook_field_value(field));
         current.is_empty()
             || (self.catalog.has_data()
                 && !self
                     .textbook_choices(field)
                     .iter()
-                    .any(|choice| catalog_key(choice) == current))
+                    .any(|choice| key(choice) == current))
     }
 
     fn catalog_choices_for_book(
@@ -306,7 +319,8 @@ impl SystemInput {
         }
         let prefix: Vec<_> = selected[..position]
             .iter()
-            .map(|value| catalog_key(value))
+            .enumerate()
+            .map(|(level, value)| classification_key(level, value))
             .collect();
         let mut options = BTreeMap::new();
         for path in &catalog.paths {
@@ -319,12 +333,17 @@ impl SystemInput {
                 lesson,
             } = path;
             let choices = [version, stage, grade, volume, unit, lesson];
-            if !prefix.iter().zip(&choices).all(|(value, choice)| {
-                value.is_empty()
-                    || choice
-                        .as_ref()
-                        .is_some_and(|choice| catalog_key(&choice.label) == *value)
-            }) {
+            if !prefix
+                .iter()
+                .zip(&choices)
+                .enumerate()
+                .all(|(level, (value, choice))| {
+                    value.is_empty()
+                        || choice.as_ref().is_some_and(|choice| {
+                            classification_key(level, &choice.label) == *value
+                        })
+                })
+            {
                 continue;
             }
             if let Some(choice) = choices[position] {
@@ -351,6 +370,14 @@ fn catalog_key(value: &str) -> String {
         .filter(|character| !character.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+fn classification_key(level: usize, value: &str) -> String {
+    if level == 4 {
+        textbook_unit_key(value)
+    } else {
+        catalog_key(value)
+    }
 }
 
 fn is_textbook_catalog<T: 'static>() -> bool {
@@ -408,8 +435,10 @@ impl SystemInput {
                 .into_iter()
                 .filter(|value| !value.trim().is_empty())
                 .find_map(|value| {
-                    let key = catalog_key(value);
-                    let mut matches = choices.iter().filter(|choice| catalog_key(choice) == key);
+                    let key = textbook_lesson_key(value);
+                    let mut matches = choices
+                        .iter()
+                        .filter(|choice| textbook_lesson_key(choice) == key);
                     let matched = matches.next()?;
                     matches.next().is_none().then_some(matched)
                 })
@@ -461,6 +490,7 @@ impl Desktop {
     }
 
     pub(crate) fn sync_textbook_catalog(&mut self, cx: &mut Context<Self>) {
+        self.system_input.title_lookup = None;
         self.request_catalog(
             |input| &mut input.catalog,
             Client::textbook_catalog,
@@ -517,6 +547,9 @@ impl Desktop {
                     }
                 }
                 if loaded_textbook {
+                    this.system_input.title_lookup = None;
+                }
+                if loaded_textbook && !this.workflow.state.input_reviewed {
                     this.system_input.autofill_classification(None);
                     let count = this
                         .system_input
@@ -530,7 +563,10 @@ impl Desktop {
                     }
                 }
                 if loaded_paper {
-                    this.system_input.autofill_paper_template();
+                    if !this.workflow.state.input_reviewed {
+                        this.system_input.autofill_paper_template();
+                    }
+                    this.review_open_paper_templates(cx);
                 }
                 cx.notify();
             });

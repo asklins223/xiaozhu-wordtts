@@ -111,6 +111,10 @@ impl Palette {
     pub(super) fn solid(self) -> bool {
         self.glass_alpha >= 1.
     }
+
+    pub(super) fn is_dark(self) -> bool {
+        self.dark
+    }
 }
 
 pub(crate) fn alpha(color: Rgba, opacity: f32) -> Rgba {

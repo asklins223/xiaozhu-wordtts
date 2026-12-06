@@ -6,7 +6,6 @@
 //! 只有一套实现。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,10 +13,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tungstenite::http::Uri;
 
-use crate::browser::{Browser, Page};
+use crate::browser::Page;
 use crate::system_input::auth::requires_login;
 
 const TEXTBOOK_PAGE_PATH: &str = "/admin-api/system/textbook/page";
+const TITLE_PAGE_PATH: &str = "/admin-api/system/text/page";
 const MAX_RECOVERIES: u32 = 3;
 const MAX_PAGES: usize = 1_000;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,29 +28,49 @@ const TEXTBOOK_SHELL: Shell<'static> = Shell {
     title: "教材管理列表",
 };
 
+const TITLE_SHELL: Shell<'static> = Shell {
+    route: "#/resource/text",
+    markers: &["课文管理", "新增课文", "课文列表"],
+    title: "课文管理列表",
+};
+
 pub(super) fn collect_rows(
-    profile: &Path,
+    page: &mut Page<'_>,
     page_url: &str,
     api_origin: &str,
     login_timeout: Duration,
     response_timeout: Duration,
 ) -> Result<Vec<Value>> {
-    let mut browser = Browser::open(profile, page_url)?;
-    let collected = (|| {
-        let mut page = browser.page();
-        reopen_textbook(&mut page, page_url, login_timeout)?;
-        let mut collection = ListCollection::new(
-            TextbookList,
-            api_origin,
-            page_url,
-            login_timeout,
-            Relogin::Allowed,
-        )?;
-        collection.wait_for_first_page(&mut page)?;
-        collection.collect(&mut page, response_timeout)
-    })();
-    let _ = browser.close();
-    collected
+    reopen_textbook(page, page_url, login_timeout)?;
+    let mut collection = ListCollection::new(
+        TextbookList,
+        api_origin,
+        page_url,
+        login_timeout,
+        Relogin::Allowed,
+    )?;
+    collection.wait_for_first_page(page)?;
+    collection.collect(page, response_timeout)
+}
+
+pub(super) fn collect_titles(
+    page: &mut Page<'_>,
+    page_url: &str,
+    api_origin: &str,
+    response_timeout: Duration,
+) -> Result<Vec<Value>> {
+    super::super::pacing::before_read(page)?;
+    page.navigate(page_url)?;
+    wait_for_shell(page, page_url, &TITLE_SHELL, response_timeout)?;
+    let mut collection = ListCollection::new(
+        PublishedTitleList,
+        api_origin,
+        page_url,
+        response_timeout,
+        Relogin::Allowed,
+    )?;
+    collection.wait_for_first_page(page)?;
+    collection.collect(page, response_timeout)
 }
 
 /// 可见页面的稳定特征：路由前缀加任意一个特征文案。
@@ -71,6 +91,7 @@ pub(crate) fn reload_and_wait(
     login_timeout: Duration,
 ) -> Result<()> {
     page.set_control_feedback(false);
+    super::super::pacing::before_read(page)?;
     page.call("Page.reload", json!({"ignoreCache": true}))?;
     wait_for_shell(page, page_url, shell, login_timeout)
 }
@@ -86,8 +107,10 @@ fn wait_for_shell(
     login_timeout: Duration,
 ) -> Result<()> {
     let started = Instant::now();
+    let mut last_navigation = started;
     let mut login_notice = false;
     loop {
+        page.check_control()?;
         let (route, body) = page_state(page)?;
         let login = requires_login(&route, &body);
         let on_shell = route.starts_with(shell.route);
@@ -101,8 +124,9 @@ fn wait_for_shell(
                 eprintln!("请在打开的浏览器中完成乐学平台登录，程序会继续等待。");
                 login_notice = true;
             }
-        } else if !on_shell {
+        } else if !on_shell && last_navigation.elapsed() >= Duration::from_secs(2) {
             page.navigate(page_url)?;
+            last_navigation = Instant::now();
         }
         ensure!(
             started.elapsed() < login_timeout,
@@ -140,6 +164,10 @@ pub(crate) trait ListRoute: Copy + Eq {
     fn route(url: &str, api_origin: &Uri, active: Self) -> Option<Self>;
     fn label(self) -> &'static str;
     fn reopen(page: &mut Page<'_>, page_url: &str, login_timeout: Duration) -> Result<()>;
+
+    fn requires_exact_total(self) -> bool {
+        false
+    }
 }
 
 /// 登录失效后是否允许重载页面重新登录。列表依赖页签状态时重载会丢失
@@ -168,6 +196,31 @@ impl ListRoute for TextbookList {
 
     fn reopen(page: &mut Page<'_>, page_url: &str, login_timeout: Duration) -> Result<()> {
         reopen_textbook(page, page_url, login_timeout)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PublishedTitleList;
+
+impl ListRoute for PublishedTitleList {
+    fn observes(url: &str, api_origin: &Uri) -> bool {
+        api_uri(url, api_origin).is_some_and(|uri| uri.path() == TITLE_PAGE_PATH)
+    }
+
+    fn route(url: &str, api_origin: &Uri, _active: Self) -> Option<Self> {
+        Self::observes(url, api_origin).then_some(Self)
+    }
+
+    fn label(self) -> &'static str {
+        "乐学课名列表"
+    }
+
+    fn reopen(page: &mut Page<'_>, page_url: &str, login_timeout: Duration) -> Result<()> {
+        reload_and_wait(page, page_url, &TITLE_SHELL, login_timeout)
+    }
+
+    fn requires_exact_total(self) -> bool {
+        true
     }
 }
 
@@ -229,6 +282,7 @@ impl<K: ListRoute> ListCollection<K> {
     }
 
     fn drain(&mut self, page: &mut Page<'_>) -> Result<Option<String>> {
+        page.check_control()?;
         let mut auth = None;
         let origin = &self.api_origin;
         for (url, body) in page.observed_json(&["GET"], |url| K::observes(url, origin))? {
@@ -245,6 +299,17 @@ impl<K: ListRoute> ListCollection<K> {
             let rows = page_rows(&body);
             if !rows.is_page {
                 continue;
+            }
+            if self.kind.requires_exact_total() {
+                let total = rows.total.context("乐学课名列表没有返回总条数")?;
+                ensure!(
+                    self.total.is_none_or(|accepted| accepted == total),
+                    "乐学课名列表在分页期间发生了变化"
+                );
+                ensure!(
+                    json_int(&body["code"]).is_none_or(|code| matches!(code, 0 | 200)),
+                    "乐学课名接口返回异常"
+                );
             }
             if let Some(total) = rows.total {
                 self.total.get_or_insert(total);
@@ -312,6 +377,7 @@ impl<K: ListRoute> ListCollection<K> {
             }
             let deadline = Instant::now() + CONTROL_TIMEOUT;
             loop {
+                page.check_control()?;
                 match next_control_state(page)? {
                     NextControl::Enabled => break,
                     NextControl::Disabled => {
@@ -384,9 +450,14 @@ impl<K: ListRoute> ListCollection<K> {
             }
         }
         if let Some(total) = self.total {
+            let read = rows.len() as u64;
             ensure!(
-                rows.len() as u64 >= total,
-                "{}去重后只有 {} / {total} 条，未保存不完整数据。",
+                if self.kind.requires_exact_total() {
+                    read == total
+                } else {
+                    read >= total
+                },
+                "{}去重后读取到 {} / {total} 条，未保存不完整数据。",
                 self.kind.label(),
                 rows.len()
             );
@@ -461,6 +532,7 @@ pub(in crate::system_input) fn next_control_state(page: &mut Page<'_>) -> Result
 
 pub(in crate::system_input) fn click_next_control(page: &mut Page<'_>, label: &str) -> Result<()> {
     let script = next_control_script("return target;");
+    super::super::pacing::before_read(page)?;
     page.click_expression(&script)
         .with_context(|| format!("无法点击{label}下一页"))
 }

@@ -59,6 +59,30 @@ pub struct TextbookConfig {
     pub units: Vec<TextbookUnitConfig>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TextbookTitleRequest {
+    pub expected_version: u64,
+    pub unit_id: String,
+    pub classification: TextbookClassification,
+    pub lesson: String,
+    pub name_zh: String,
+    pub name_en: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextbookTitleOrigin {
+    Published,
+    LocalTranslation,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TextbookTitleSuggestion {
+    pub title: String,
+    pub language: crate::Language,
+    pub origin: TextbookTitleOrigin,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaperCategory {
@@ -202,6 +226,19 @@ pub struct PaperTemplateCatalog {
     pub templates: Vec<PaperTemplate>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PaperTemplateReviewRequest {
+    pub expected_version: u64,
+    pub config: PaperConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PaperTemplateReview {
+    pub catalog_synced_at: u64,
+    pub matching: Vec<PaperChoice>,
+    pub recommended: Option<PaperChoice>,
+}
+
 impl PaperTemplateCatalog {
     pub fn contains_selection(&self, target: &PaperConfig) -> bool {
         self.choices_for(target)
@@ -212,20 +249,43 @@ impl PaperTemplateCatalog {
         &'a self,
         target: &PaperConfig,
     ) -> impl Iterator<Item = &'a PaperChoice> {
+        self.templates_for(target).map(|template| &template.choice)
+    }
+
+    pub fn templates_for<'a>(
+        &'a self,
+        target: &PaperConfig,
+    ) -> impl Iterator<Item = &'a PaperTemplate> {
         let mut counts = HashMap::new();
-        let matching: Vec<_> = self
-            .templates
-            .iter()
-            .filter(|template| template.matches_target(target))
-            .map(|template| &template.choice)
-            .collect();
-        for choice in &matching {
-            *counts.entry(choice.label.trim()).or_insert(0usize) += 1;
+        let matching = self.templates_in_scope(target);
+        for template in &matching {
+            *counts
+                .entry(lexue_label_key(&template.choice.label))
+                .or_insert(0usize) += 1;
         }
         matching
             .into_iter()
-            .filter(move |choice| counts[choice.label.trim()] == 1)
+            .filter(move |template| counts[&lexue_label_key(&template.choice.label)] == 1)
     }
+
+    pub fn templates_in_scope(&self, target: &PaperConfig) -> Vec<&PaperTemplate> {
+        self.templates
+            .iter()
+            .filter(|template| template.matches_target(target))
+            .collect()
+    }
+}
+
+pub fn lexue_label_key(label: &str) -> String {
+    label
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .map(|character| match character {
+            '！'..='～' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
+            _ => character,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 impl PaperTemplate {
@@ -296,6 +356,9 @@ impl PaperConfig {
     }
 
     pub fn validate_duration(&self) -> Result<(), &'static str> {
+        if self.answer_time_minutes == 0 {
+            return Err("请确认整卷答题时长");
+        }
         (1..=60)
             .contains(&self.answer_time_minutes)
             .then_some(())
@@ -369,6 +432,41 @@ pub struct TextbookCatalogChoice {
     pub label: String,
 }
 
+pub fn textbook_unit_key(label: &str) -> String {
+    let key = textbook_label_key(label);
+    for prefix in ["starterunit", "unit"] {
+        if let Some(number) = key
+            .strip_prefix(prefix)
+            .filter(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|suffix| suffix.parse::<u16>().ok())
+        {
+            return format!("{prefix}{number}");
+        }
+    }
+    key
+}
+
+pub fn textbook_lesson_key(label: &str) -> String {
+    let key = textbook_label_key(label);
+    if let Some(number) = key
+        .strip_prefix("section")
+        .filter(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|suffix| suffix.parse::<u16>().ok())
+    {
+        return format!("section{number}");
+    }
+    match key.as_str() {
+        "understandingidea" => "understandingideas".into(),
+        "developingidea" => "developingideas".into(),
+        "reading+" => "readingplus".into(),
+        _ => key,
+    }
+}
+
+fn textbook_label_key(label: &str) -> String {
+    lexue_label_key(label.trim().trim_end_matches([':', '：']))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TextbookCatalogPath {
     pub version: Option<TextbookCatalogChoice>,
@@ -392,6 +490,9 @@ pub enum CatalogSync {
     Idle,
     Running,
     Ready,
+    ReadyWithWarning {
+        message: String,
+    },
     Failed {
         message: String,
     },
@@ -404,6 +505,8 @@ pub struct SystemInputPlan {
     pub units: Vec<EntryUnit>,
     pub audio_revision: u64,
     pub payload_hash: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unit_payloads: BTreeMap<String, String>,
 }
 
 impl SystemInputPlan {
@@ -448,6 +551,8 @@ pub struct InputUnitState {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_record_id: Option<String>,
+    #[serde(default)]
+    pub external_draft: bool,
     pub receipt: Option<EntryReceipt>,
 }
 

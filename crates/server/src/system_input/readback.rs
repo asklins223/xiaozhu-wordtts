@@ -6,21 +6,49 @@ use wordtts_protocol::{EntryKind, EntryLookup, EntryUnit, Job, PaperCategory, Te
 
 use super::feedback;
 use super::paper::{CONTENT_STEP, NEXT_TO_CONTENT, field_component, verify_saved_groups};
-use crate::browser::{Browser, Page, text_control};
+use crate::browser::{Browser, Page, RateLimited, text_control};
 use crate::store::Store;
 
 // 回读阶段内容早已提交，超时不能再说“未提交新的录入内容”。
 const READY_TIMEOUT: &str = "等待页面就绪超时，录入内容可能已保存，请在平台核对";
 
-pub(super) fn lookup(store: &Store, kind: EntryKind, name: &str) -> Result<EntryLookup> {
+pub(super) fn lookup(store: &Store, kind: EntryKind, names: &[&str]) -> Result<EntryLookup> {
     let url = match kind {
         EntryKind::Paper => super::paper::PAPER_LIST,
         EntryKind::Textbook => super::textbook::TEXTBOOK_LIST,
     };
     let mut browser = Browser::open(&store.root.join("browser-profile"), url)?;
-    let result = lookup_at(&mut browser.page(), url, kind, name);
+    let result = lookup_names_at(&mut browser.page(), url, kind, names);
     let _ = browser.close();
     result
+}
+
+pub(super) fn lookup_names_at(
+    page: &mut Page<'_>,
+    url: &str,
+    kind: EntryKind,
+    names: &[&str],
+) -> Result<EntryLookup> {
+    let mut found = None;
+    for name in names {
+        match lookup_at(page, url, kind, name)? {
+            EntryLookup::NotFound => {}
+            EntryLookup::Found {
+                record_id: Some(id),
+            } => {
+                if found.as_ref().is_some_and(|known| known != &id) {
+                    return Ok(EntryLookup::MultipleMatches);
+                }
+                found = Some(id);
+            }
+            uncertain => return Ok(uncertain),
+        }
+    }
+    Ok(
+        found.map_or(EntryLookup::NotFound, |id| EntryLookup::Found {
+            record_id: Some(id),
+        }),
+    )
 }
 
 fn lookup_at(page: &mut Page<'_>, url: &str, kind: EntryKind, name: &str) -> Result<EntryLookup> {
@@ -41,6 +69,7 @@ fn lookup_at(page: &mut Page<'_>, url: &str, kind: EntryKind, name: &str) -> Res
     let query = |page: &mut Page<'_>| {
         super::auth::wait_for_page(page, url, ready, READY_TIMEOUT)?;
         fill_placeholder(page, field, name)?;
+        super::pacing::before_read(page)?;
         page.clear_events();
         match kind {
             EntryKind::Paper => page.click_text("查询")?,
@@ -70,12 +99,14 @@ fn lookup_at(page: &mut Page<'_>, url: &str, kind: EntryKind, name: &str) -> Res
     };
     match query(page) {
         Ok(result) => Ok(result),
+        Err(error) if error.is::<RateLimited>() => Err(error),
         Err(error) => {
             page.check_control()?;
             ensure!(!page.browser_closed(), "浏览器已关闭，任务已停止");
             // A failed list search can leave the platform at page zero.
             // Reopening the list is read-only and resets its pagination.
             page.set_control_feedback(false);
+            super::pacing::before_read(page)?;
             page.call("Page.reload", serde_json::json!({}))?;
             query(page).with_context(|| format!("重新查询失败，首次错误为 {error:#}"))
         }
@@ -130,21 +161,20 @@ pub(super) fn textbook(
             },
         )
     };
-    if matches!(
-        verify(page, None, timeout.min(Duration::from_millis(900))),
-        Ok(true)
-    ) {
-        return Ok(());
+    match verify(page, None, timeout.min(Duration::from_millis(900))) {
+        Ok(true) => return Ok(()),
+        Err(error) if error.is::<RateLimited>() => return Err(error),
+        _ => {}
     }
     for keyword in names.into_iter().filter(|name| !name.is_empty()) {
         fill_placeholder(page, "课文名称", keyword)?;
+        super::pacing::before_read(page)?;
         page.clear_events();
         search_textbook(page)?;
-        if matches!(
-            verify(page, Some(keyword), timeout.min(Duration::from_secs(20))),
-            Ok(true)
-        ) {
-            return Ok(());
+        match verify(page, Some(keyword), timeout.min(Duration::from_secs(20))) {
+            Ok(true) => return Ok(()),
+            Err(error) if error.is::<RateLimited>() => return Err(error),
+            _ => {}
         }
         page.check_control()?;
         ensure!(!page.browser_closed(), "浏览器已关闭，任务已停止");
@@ -161,42 +191,65 @@ fn search_textbook(page: &mut Page<'_>) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TextbookDraftContent {
+    Empty,
+    Present,
+    Unverified,
+}
+
 pub(super) fn open_textbook(
     page: &mut Page<'_>,
     url: &str,
     target: &TextbookUnitConfig,
     saved_id: &str,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<TextbookDraftContent> {
     navigate_list(page, url, super::textbook::EDITOR_STEPS)?;
     super::auth::wait_for_page(page, url, "新增课文", READY_TIMEOUT)?;
-    fill_placeholder(page, "课文名称", &target.name_zh)?;
-    page.clear_events();
-    search_textbook(page)?;
-    let unique = feedback::wait_for_response(
-        page,
-        url,
-        &["GET"],
-        feedback::is_textbook_list,
-        timeout,
-        |uri, body| {
-            if !feedback::name_query_matches(uri, &target.name_zh)? {
-                return Ok(None);
-            }
-            let titles = feedback::TEXTBOOK_TITLES;
-            let ids = feedback::TEXTBOOK_IDS;
-            ensure!(
-                feedback::list_contains(body, &target.name_zh, saved_id, titles, ids),
-                "课文列表中没有找到本次录入的课文编号 {saved_id}"
-            );
-            let unique = matches!(
-                feedback::lookup_result(body, &target.name_zh, titles, ids),
-                Some(EntryLookup::Found { record_id: Some(record) }) if record == saved_id
-            );
-            Ok(Some(unique))
-        },
-    )?;
-    let edit = record_edit_button(&[&target.name_zh, &target.name_en], saved_id, unique)?;
+    let names = [target.name_zh.trim(), target.name_en.trim()];
+    let mut found = None;
+    for (index, name) in names.iter().copied().enumerate() {
+        if name.is_empty() || names[..index].contains(&name) {
+            continue;
+        }
+        fill_placeholder(page, "课文名称", name)?;
+        super::pacing::before_read(page)?;
+        page.clear_events();
+        search_textbook(page)?;
+        found = feedback::wait_for_response(
+            page,
+            url,
+            &["GET"],
+            feedback::is_textbook_list,
+            timeout,
+            |uri, body| {
+                if !feedback::name_query_matches(uri, name)? {
+                    return Ok(None);
+                }
+                ensure!(
+                    feedback::successful_data(body).is_some(),
+                    "乐学课文查询返回异常"
+                );
+                let titles = feedback::TEXTBOOK_TITLES;
+                let ids = feedback::TEXTBOOK_IDS;
+                let matching = names
+                    .iter()
+                    .any(|title| feedback::list_contains(body, title, saved_id, titles, ids));
+                let unique = matches!(
+                    feedback::lookup_result(body, name, titles, ids),
+                    Some(EntryLookup::Found { record_id: Some(record) }) if record == saved_id
+                );
+                Ok(Some(matching.then_some(unique)))
+            },
+        )?;
+        if found.is_some() {
+            break;
+        }
+    }
+    let unique =
+        found.with_context(|| format!("课文列表中没有找到要继续录入的课文编号 {saved_id}"))?;
+    let edit = record_edit_button(&names, saved_id, unique)?;
     wait_for(
         page,
         &format!("!!({edit})"),
@@ -224,14 +277,24 @@ pub(super) fn open_textbook(
                 feedback::TEXTBOOK_IDS
                     .iter()
                     .any(|key| feedback::record_id(&data[*key]).as_deref() == Some(saved_id))
-                    && feedback::TEXTBOOK_TITLES
-                        .iter()
-                        .any(
-                            |key| data[*key].as_str().map(str::trim) == Some(target.name_zh.trim())
-                        ),
+                    && feedback::TEXTBOOK_TITLES.iter().any(|key| data[*key]
+                        .as_str()
+                        .map(str::trim)
+                        .is_some_and(|title| !title.is_empty() && names.contains(&title))),
                 "打开的课文与本次录入的名称或编号不一致"
             );
-            Ok(Some(()))
+            let collections: Vec<_> = ["sentences", "paragraphs", "items"]
+                .iter()
+                .filter_map(|key| data[*key].as_array())
+                .collect();
+            let content = if collections.is_empty() {
+                TextbookDraftContent::Unverified
+            } else if collections.iter().all(|rows| rows.is_empty()) {
+                TextbookDraftContent::Empty
+            } else {
+                TextbookDraftContent::Present
+            };
+            Ok(Some(content))
         },
     )
     .context("无法确认打开的是本次录入的原课文")
@@ -258,11 +321,12 @@ pub(super) fn open_paper(
     saved_id: &str,
     category: Option<PaperCategory>,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<bool> {
     navigate_list(page, url, &[CONTENT_STEP, NEXT_TO_CONTENT])?;
     super::auth::wait_for_page(page, url, "新增试卷", READY_TIMEOUT)?;
-    page.clear_events();
     fill_placeholder(page, "试卷名称", name)?;
+    super::pacing::before_read(page)?;
+    page.clear_events();
     page.click_text("查询")?;
     let unique = feedback::paper_list_match(page, url, name, saved_id, timeout)
         .with_context(|| format!("试卷列表未回读到平台编号 {saved_id}"))?;
@@ -276,9 +340,9 @@ pub(super) fn open_paper(
     page.clear_events();
     page.click_expression(&edit)?;
     reach_paper_content(page, category, timeout)?;
-    feedback::paper_content_id(page, url, Some(saved_id), timeout)
-        .context("无法确认打开的试卷是本次保存的记录")?;
-    Ok(())
+    feedback::paper_content(page, url, Some(saved_id), timeout)
+        .map(|(_, empty)| empty)
+        .context("无法确认打开的试卷是本次保存的记录")
 }
 
 pub(super) fn navigate_list(page: &mut Page<'_>, url: &str, editor_steps: &[&str]) -> Result<()> {
@@ -404,6 +468,10 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use wordtts_protocol::{
+        InputRunStatus, InputUnitStatus, PaperConfig, SystemInputConfig, SystemInputPlan,
+        SystemInputState,
+    };
 
     #[test]
     #[ignore = "requires an installed Chromium browser"]
@@ -432,14 +500,18 @@ mod tests {
                         writes.fetch_add(1, Ordering::Relaxed);
                     }
                     let (mime, body) = if request.starts_with("GET /admin-api/system/paper/page") {
-                        ("application/json; charset=utf-8", r#"{"code":200,"data":{"total":1,"list":[{"id":23,"title":"检查稿"}]}}"#)
+                        let request_uri: Option<tungstenite::http::Uri> = request.split_whitespace().nth(1).and_then(|uri| uri.parse().ok());
+                        let title = ["检查稿", "联查 · 草稿甲", "联查 · 草稿乙"]
+                            .into_iter().enumerate().find(|(_, title)| request_uri.as_ref().is_some_and(|uri| feedback::name_query_matches(uri, title).unwrap_or(false)));
+                        let rows: Vec<_> = title.into_iter().map(|(index, title)| serde_json::json!({"id":23+index,"title":title})).collect();
+                        ("application/json; charset=utf-8", serde_json::json!({"code":200,"data":{"total":rows.len(),"list":rows}}).to_string())
                     } else {
                         ("text/html; charset=utf-8", r#"<!doctype html>
                           <input placeholder="请输入试卷名称">
                           <button onclick="fetch('/new',{method:'POST'})">新增试卷</button>
                           <button onclick="fetch('/edit',{method:'POST'})">编辑</button>
                           <div class="tipContent" style="position:fixed;inset:0;background:#fff">页码最小值为 1 <button onclick="this.parentElement.remove()">确定</button></div>
-                          <button onclick="fetch('/admin-api/system/paper/page?title='+encodeURIComponent(document.querySelector('input').value))">查询</button>"#)
+                          <button onclick="fetch('/admin-api/system/paper/page?title='+encodeURIComponent(document.querySelector('input').value))">查询</button>"#.to_owned())
                     };
                     let _ = write!(
                         stream,
@@ -464,21 +536,110 @@ mod tests {
                     Duration::from_secs(5),
                     "原试卷编辑器未退出",
                 )?;
-                let result = lookup_at(&mut page, &url, EntryKind::Paper, "检查稿");
-                browser.close()?;
                 ensure!(
-                    result?
+                    lookup_at(&mut page, &url, EntryKind::Paper, "检查稿")?
                         == EntryLookup::Found {
                             record_id: Some("23".into())
                         },
                     "只读查询未匹配平台编号"
                 );
+                verify_whole_batch_preflight(&mut page, &url, directory.path())?;
+                browser.close()?;
                 Ok(())
             })();
             stop.store(true, Ordering::Release);
             result
         })?;
         assert_eq!(writes.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    fn verify_whole_batch_preflight(
+        page: &mut Page<'_>,
+        url: &str,
+        root: &std::path::Path,
+    ) -> Result<()> {
+        use crate::system_input::{
+            finish_run, load, plan, preflight_batch, reconcile, save, tests::parsed_job,
+        };
+        use wordtts_protocol::ReconcileRequest;
+
+        let store = Store::open(root.join("store"))?;
+        let job = parsed_job("九上Unit1模仿朗读(1).docx")?;
+        store.create(&job, Vec::new(), None, None)?;
+        let plan = SystemInputPlan {
+            kind: EntryKind::Paper,
+            config: SystemInputConfig::Paper(PaperConfig {
+                name: "联查".into(),
+                category: PaperCategory::ListeningExam,
+                province_id: String::new(),
+                province_label: String::new(),
+                city_id: String::new(),
+                city_label: String::new(),
+                district_ids: vec![],
+                district_labels: vec![],
+                stage_id: String::new(),
+                stage_label: String::new(),
+                grade_id: String::new(),
+                grade_label: String::new(),
+                year: 2026,
+                answer_time_minutes: 20,
+                template_id: String::new(),
+                template_name: String::new(),
+                paper_type_id: None,
+                paper_type_label: None,
+            }),
+            units: ["没有同名", "草稿甲", "草稿乙"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, title)| EntryUnit {
+                    id: index.to_string(),
+                    title: title.into(),
+                    group_path: vec![],
+                    question_id: None,
+                    segment_ids: vec![],
+                })
+                .collect(),
+            audio_revision: job.generation,
+            payload_hash: "fixture".into(),
+            unit_payloads: Default::default(),
+        };
+        let state = SystemInputState {
+            version: 1,
+            run_id: job.id,
+            status: InputRunStatus::Running,
+            units: plan::replan::units(&plan, None)?,
+            plan,
+        };
+        save(&store, job.id, &state)?;
+        assert!(!preflight_batch(&store, &job, page, url, &state)?);
+        let found = load(&store, job.id)?.context("缺少预检状态")?;
+        assert_eq!(found.units[0].status, InputUnitStatus::Pending);
+        assert_eq!(found.units[1].observed_record_id.as_deref(), Some("24"));
+        assert_eq!(found.units[2].observed_record_id.as_deref(), Some("25"));
+        assert!(
+            found.units[1..]
+                .iter()
+                .all(|unit| unit.status == InputUnitStatus::NeedsReconcile)
+        );
+        let waiting = finish_run(&store, job.id, Ok(()))?;
+        let resume = |unit: &str, record: &str, version| ReconcileRequest {
+            expected_version: version,
+            unit_id: unit.into(),
+            external_record_id: Some(record.into()),
+            not_submitted: false,
+            resume_existing: true,
+        };
+        assert!(reconcile(&store, job.id, resume("1", "99", waiting.version)).is_err());
+        let first = reconcile(&store, job.id, resume("1", "24", waiting.version))?;
+        assert!(!first.can_run());
+        let ready = reconcile(&store, job.id, resume("2", "25", first.version))?;
+        assert!(ready.can_run());
+        assert!(
+            ready.units[1..]
+                .iter()
+                .all(|unit| unit.external_draft && unit.status == InputUnitStatus::FailedRetryable)
+        );
         Ok(())
     }
 }

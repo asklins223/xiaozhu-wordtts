@@ -151,6 +151,22 @@ fn classify(title: &str) -> Option<(Major, &'static str, bool)> {
     })
 }
 
+pub(super) fn template_section(name: &str) -> Option<Major> {
+    let name = name.trim();
+    let name = ["-新题型", "-新", "（新题型）", "(新题型)"]
+        .into_iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name)
+        .trim();
+    match name {
+        "听选信息+回答问题" => Some(Major::InfoAcquisition),
+        "信息转述+询问信息" | "短文复述+提问" => Some(Major::InfoRetellingAsk),
+        "听后记录+信息转述" => Some(Major::RecordRetelling),
+        "完形填空" | "完型填空" | "阅读理解" | "语法填空" => Some(Major::Other),
+        _ => classify(name).and_then(|(kind, _, subsection)| (!subsection).then_some(kind)),
+    }
+}
+
 pub(super) fn split_markers(paragraphs: &[Paragraph]) -> Cow<'_, [Paragraph]> {
     let offsets = |paragraph: &Paragraph| {
         paragraph

@@ -5,7 +5,7 @@ use anyhow::Result;
 use regex::Regex;
 use wordtts_protocol::{
     GROUP_DISCOURSE_READING, GROUP_SENTENCE_READING, ManuscriptReview, ReviewEntry, ReviewGroup,
-    ReviewKind, ReviewReading, SourceSpan, speaker_key,
+    ReviewKind, ReviewReading, SourceSpan, speaker_key, textbook_lesson_key,
 };
 
 use super::Segments;
@@ -141,13 +141,13 @@ pub(super) fn parse(
         };
         let mut chapter = ReviewGroup::named(&name, Some(source));
         let chapter_name = name.rsplit(" / ").next().unwrap_or(&name);
-        let normalized = section_key(chapter_name);
+        let normalized = textbook_lesson_key(chapter_name);
         let prefix = match normalized.as_str() {
-            "understanding idea" => "U",
-            "reading for writing" => "R",
-            "section a" => "SA",
-            "section b" => "SB",
-            "reading plus" => "RP",
+            "understandingideas" => "U",
+            "readingforwriting" => "R",
+            "sectiona" => "SA",
+            "sectionb" => "SB",
+            "readingplus" => "RP",
             _ => chapter_name,
         };
         let mut sections: Vec<_> = content
@@ -327,12 +327,8 @@ pub(crate) fn mentions_unit_range(text: &str) -> bool {
 fn is_section(paragraph: &Paragraph) -> bool {
     let name = section_key(&paragraph.text);
     matches!(
-        name.as_str(),
-        "understanding idea"
-            | "reading for writing"
-            | "developing idea"
-            | "developing ideas"
-            | "reading plus"
+        textbook_lesson_key(&name).as_str(),
+        "understandingideas" | "readingforwriting" | "developingideas" | "readingplus"
     ) || (paragraph.text.chars().count() <= 60
         && SECTION.is_match(&name)
         && (paragraph.heading || !name.ends_with(['.', '?', '!'])))
@@ -340,7 +336,7 @@ fn is_section(paragraph: &Paragraph) -> bool {
 
 // 旧版 RE_CONTENT_HEADING：整段精确匹配的 Reading Plus 标题。
 fn is_reading_plus(paragraph: &Paragraph) -> bool {
-    section_key(&paragraph.text) == "reading plus"
+    textbook_lesson_key(&paragraph.text) == "readingplus"
 }
 
 fn section_key(text: &str) -> String {

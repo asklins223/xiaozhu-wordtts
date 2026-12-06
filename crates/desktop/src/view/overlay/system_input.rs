@@ -4,6 +4,7 @@ use gpui::{Context, Div, Stateful, Window, div, point, prelude::*, px};
 use wordtts_protocol::{EntryKind, Stage};
 
 use crate::Desktop;
+use crate::app::config_clipboard::ConfigCopy;
 use crate::components::material::{Surface, surface};
 use crate::components::motion::translated;
 use crate::components::{Icon, Palette, Tone, caption, disclosure_chevron, icon, title, with_tip};
@@ -176,6 +177,8 @@ impl Desktop {
             Some(caption("正在同步目录…", palette.muted))
         } else if textbook_sync {
             Some(caption("同步后核对教材和课时", palette.muted))
+        } else if is_textbook && let Some(message) = self.system_input.catalog.warning() {
+            Some(caption(message.to_owned(), palette.warning))
         } else {
             issue
                 .as_ref()
@@ -192,6 +195,8 @@ impl Desktop {
             ("同步教材目录", !catalog_busy)
         } else if locate_issue {
             ("补齐配置", !catalog_busy)
+        } else if self.workflow.show_input_draft {
+            ("自动继续录入", can_start && !catalog_busy)
         } else {
             ("开始录入", can_start && !catalog_busy)
         };
@@ -210,6 +215,8 @@ impl Desktop {
                         this.sync_textbook_catalog(cx);
                     } else if locate_issue {
                         this.locate_system_input_issue(window, cx);
+                    } else if this.workflow.show_input_draft {
+                        this.start_workflow(wordtts_protocol::AutomationGoal::Platform, cx);
                     } else {
                         this.start_system_input(cx);
                     }
@@ -219,6 +226,17 @@ impl Desktop {
             .px(px(16.));
         let batch = (has_multiple_records && !textbook_sync && !setup_blocked)
             .then(|| self.textbook_batch_button(palette, cx));
+        let copy = (can_start && !editing).then(|| {
+            self.control(
+                "system-input-copy-setup",
+                ConfigCopy::Entry.label(),
+                Tone::Quiet,
+                idle,
+                palette,
+                cx,
+                |this, _, cx| this.copy_system_input_setup(cx),
+            )
+        });
         let sync = if picker.is_some() {
             None
         } else if is_textbook && self.system_input.catalog.has_data() {
@@ -292,6 +310,7 @@ impl Desktop {
                     .gap(px(12.))
                     .child(div().flex_1().min_w_0().children(footer_message))
                     .children(batch)
+                    .children(copy)
                     .child(footer_action)
             }))
     }
@@ -611,7 +630,12 @@ impl Desktop {
         if self.system_input.loading {
             return div().child(caption("正在读取录入状态…", palette.muted));
         }
-        let Some(state) = self.system_input.state.clone() else {
+        let Some(state) = self
+            .system_input
+            .state
+            .clone()
+            .filter(|_| !self.workflow.show_input_draft)
+        else {
             return self.input_setup_panel(roomy, palette, window, cx);
         };
         self.system_input_progress(state, palette, cx)

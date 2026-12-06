@@ -4,6 +4,7 @@ pub(crate) mod render;
 mod sheet;
 pub(crate) mod speakers;
 mod textbook;
+pub(crate) use exam::paper_template_section;
 pub(crate) use textbook::mentions_unit_range;
 
 use std::fs::File;

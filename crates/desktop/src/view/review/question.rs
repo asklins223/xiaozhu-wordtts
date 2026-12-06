@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{ColorExt, Context, Div, FontWeight, div, prelude::*, px};
 use wordtts_protocol::{Manuscript, ReviewEntry, ReviewMaterial, ReviewScoringField};
@@ -36,7 +36,7 @@ impl Desktop {
         let show_prompt =
             !entry.prompt.is_empty() && entry.prompt != heading && entry.prompt != section;
         let manuscript = &self.job.as_ref().unwrap().manuscript;
-        let mut audio = QuestionAudio::from_entry(entry, manuscript);
+        let mut audio = QuestionAudio::from_entry(entry, manuscript, &self.review.segment_slots);
         let reference_in_script = entry.answers.as_slice().first().is_some_and(|answer| {
             entry.answers.len() == 1
                 && audio
@@ -109,7 +109,7 @@ impl Desktop {
                 .iter()
                 .find(|figure| figure.id == *id)
             {
-                body = body.child(self.figure(figure, palette));
+                body = body.child(self.figure(figure, palette, cx));
             }
         }
         if !audio.guidance.is_empty() {
@@ -461,7 +461,11 @@ struct QuestionAudio<'a> {
 }
 
 impl<'a> QuestionAudio<'a> {
-    fn from_entry(entry: &'a ReviewEntry, manuscript: &Manuscript) -> Self {
+    fn from_entry(
+        entry: &'a ReviewEntry,
+        manuscript: &Manuscript,
+        slots: &HashMap<u32, usize>,
+    ) -> Self {
         let mut audio = Self::default();
         let mut seen = HashSet::new();
         let prompt = entry
@@ -473,10 +477,9 @@ impl<'a> QuestionAudio<'a> {
             if !seen.insert(material.segment_id) {
                 continue;
             }
-            let Some(segment) = manuscript
-                .segments
-                .iter()
-                .find(|segment| segment.id == material.segment_id)
+            let Some(segment) = slots
+                .get(&material.segment_id)
+                .and_then(|slot| manuscript.segments.get(*slot))
             else {
                 continue;
             };

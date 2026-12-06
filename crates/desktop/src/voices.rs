@@ -15,6 +15,7 @@ use crate::components::{Icon, Palette, Tone, caption, icon, with_tip};
 use crate::{Desktop, Player};
 
 mod avatars;
+mod clipboard;
 mod settings;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -93,6 +94,7 @@ pub(crate) struct VoiceState {
     active: VoiceTarget,
     param_drag: Option<settings::Parameter>,
     param_input: Option<(settings::Parameter, String)>,
+    import_feedback: Option<clipboard::ImportFeedback>,
     pub(crate) dirty: bool,
 }
 
@@ -115,6 +117,7 @@ impl Default for VoiceState {
             active: VoiceTarget::Slot(VoiceSlot::EnglishFemale),
             param_drag: None,
             param_input: None,
+            import_feedback: None,
             dirty: false,
         }
     }
@@ -285,21 +288,33 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let speakers = self.speakers();
+        let mut selection = None;
         if let Some(job) = self.job.as_mut() {
             let previous = job.settings.clone();
             match target {
-                VoiceTarget::Slot(slot) => job.settings.set_voice(slot, id),
+                VoiceTarget::Slot(slot) => {
+                    let before = previous.voice(slot).map(str::to_owned);
+                    job.settings.set_voice(slot, id.clone());
+                    selection = Some((format!("voice.{}", slot.label()), before, id));
+                }
                 VoiceTarget::Speaker(index) => {
                     if let Some(speaker) = speakers.get(index) {
-                        if let Some(id) = id {
-                            job.settings.role_voices.insert(speaker.key.clone(), id);
+                        let before = previous.role_voices.get(&speaker.key).cloned();
+                        if let Some(id) = &id {
+                            job.settings
+                                .role_voices
+                                .insert(speaker.key.clone(), id.clone());
                         } else {
                             job.settings.role_voices.remove(&speaker.key);
                         }
+                        selection = Some((format!("role.{}", speaker.key), before, id));
                     }
                 }
             }
             self.voice_ui.dirty |= job.settings != previous;
+        }
+        if let Some((field, before, after)) = selection {
+            self.persist_voice_choice(field, before, after, cx);
         }
         self.dismiss_overlay(window, cx);
     }

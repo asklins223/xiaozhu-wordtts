@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
-use wordtts_protocol::{Job, Stage, Voice};
+use wordtts_protocol::{Stage, Voice};
 
 use crate::client::IncompatibleBackend;
 use crate::{Client, Desktop};
@@ -71,7 +71,6 @@ enum Outcome {
 struct Session {
     client: Client,
     catalog: Vec<Voice>,
-    recent: Option<Job>,
 }
 
 enum LaunchIssue {
@@ -321,6 +320,7 @@ impl Desktop {
 
     fn work_in_progress(&self) -> bool {
         self.busy.is_some()
+            || self.workflow.active()
             || self
                 .job
                 .as_ref()
@@ -334,40 +334,19 @@ impl Desktop {
 
     fn connect_at_launch(&mut self, cx: &mut Context<Self>) {
         self.launch_phase(Phase::Backend);
-        let reopen_latest = self.pending_document.is_none();
-        Self::request(
-            cx,
-            move || {
-                let client = Client::connect()?;
-                let recent = if reopen_latest {
-                    client
-                        .recent()?
-                        .first()
-                        .map(|job| client.job(job.id))
-                        .transpose()?
-                } else {
-                    None
-                };
-                Ok((client, recent))
-            },
-            |this, result, cx| match result {
-                Ok((client, recent)) => this.load_launch_voices(client, recent, cx),
-                Err(error) => this.finish_launch(Outcome::Issue(LaunchIssue::backend(error))),
-            },
-        );
+        Self::request(cx, Client::connect, |this, result, cx| match result {
+            Ok(client) => this.load_launch_voices(client, cx),
+            Err(error) => this.finish_launch(Outcome::Issue(LaunchIssue::backend(error))),
+        });
     }
 
-    fn load_launch_voices(&mut self, client: Client, recent: Option<Job>, cx: &mut Context<Self>) {
+    fn load_launch_voices(&mut self, client: Client, cx: &mut Context<Self>) {
         self.launch_phase(Phase::Voices);
         Self::request(
             cx,
             move || {
                 let catalog = client.voices()?;
-                Ok(Session {
-                    client,
-                    catalog,
-                    recent,
-                })
+                Ok(Session { client, catalog })
             },
             |this, result, _| {
                 let outcome = match result {
@@ -424,11 +403,10 @@ impl Desktop {
     fn enter_workspace(&mut self, session: Session, cx: &mut Context<Self>) {
         self.startup.0 = LaunchState::Ready;
         self.client = Some(session.client);
+        self.resume_workflow_outbox(cx);
         self.catalog = session.catalog;
         if let Some(path) = self.pending_document.take() {
             self.import(path, cx);
-        } else if let Some(job) = session.recent {
-            self.adopt(job, cx);
         }
         if self.catalog.is_empty() {
             self.refresh_voice_catalog(cx);

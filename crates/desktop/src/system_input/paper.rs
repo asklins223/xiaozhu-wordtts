@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use gpui::{Context, Window};
-use wordtts_protocol::{PaperCategory, PaperChoice, PaperOptions, PaperTemplateCatalog};
+use wordtts_protocol::{
+    PaperCategory, PaperChoice, PaperConfig, PaperOptions, PaperTemplateCatalog,
+    PaperTemplateReview, PaperTemplateReviewRequest,
+};
 
 use super::{Catalog, SystemInput, SystemInputField};
 use crate::{Desktop, client::Client};
@@ -18,6 +21,7 @@ pub(crate) struct PaperSetup {
     pub(crate) year_from_document: bool,
     pub(super) grade_hint: Option<String>,
     pub(super) fetched_facts: bool,
+    template_review: Option<(PaperConfig, PaperTemplateReview)>,
     pending_province: Option<PaperChoice>,
     pending_districts: Vec<PaperChoice>,
 }
@@ -30,6 +34,7 @@ impl PaperSetup {
         self.category_from_document = false;
         self.grade_from_document = false;
         self.year_from_document = false;
+        self.template_review = None;
     }
 }
 
@@ -320,7 +325,43 @@ impl SystemInput {
         let Some(catalog) = &self.paper_setup.templates.data else {
             return Vec::new();
         };
-        catalog.choices_for(&self.paper).cloned().collect()
+        let mut choices: Vec<_> = catalog.choices_for(&self.paper).cloned().collect();
+        if let Some(review) = self.current_template_review() {
+            choices.sort_by_key(|choice| {
+                if review.recommended.as_ref() == Some(choice) {
+                    0
+                } else if review.matching.contains(choice) {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+        choices
+    }
+
+    fn paper_without_template(&self) -> PaperConfig {
+        let mut config = self.paper.clone();
+        config.clear_template();
+        config
+    }
+
+    fn current_template_review(&self) -> Option<&PaperTemplateReview> {
+        let catalog = self.paper_setup.templates.data.as_ref()?;
+        let (target, review) = self.paper_setup.template_review.as_ref()?;
+        (review.catalog_synced_at == catalog.synced_at && *target == self.paper_without_template())
+            .then_some(review)
+    }
+
+    pub(crate) fn paper_template_fit(&self, choice: &PaperChoice) -> Option<&'static str> {
+        let review = self.current_template_review()?;
+        if review.recommended.as_ref() == Some(choice) {
+            Some("建议模板")
+        } else if review.matching.contains(choice) {
+            Some("题型匹配")
+        } else {
+            None
+        }
     }
 
     pub(crate) fn paper_choice_selected(
@@ -457,6 +498,43 @@ impl SystemInput {
 }
 
 impl Desktop {
+    pub(super) fn review_open_paper_templates(&mut self, cx: &mut Context<Self>) {
+        if self.system_input.expanded_catalog != Some(SystemInputField::PaperTemplate)
+            || self.system_input.current_template_review().is_some()
+            || !self.system_input.paper_setup.templates.has_data()
+        {
+            return;
+        }
+        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
+            return;
+        };
+        let (id, version, revision) = (job.id, job.version, self.system_input.revision);
+        let target = self.system_input.paper_without_template();
+        let request = PaperTemplateReviewRequest {
+            expected_version: version,
+            config: target.clone(),
+        };
+        Self::request(
+            cx,
+            move || client.paper_template_review(id, &request),
+            move |this, result, _| {
+                if this.system_input.revision == revision
+                    && this.system_input.paper_without_template() == target
+                    && let Ok(Some(review)) = result
+                    && this
+                        .system_input
+                        .paper_setup
+                        .templates
+                        .data
+                        .as_ref()
+                        .is_some_and(|catalog| catalog.synced_at == review.catalog_synced_at)
+                {
+                    this.system_input.paper_setup.template_review = Some((target, review));
+                }
+            },
+        );
+    }
+
     pub(super) fn load_paper_setup(&mut self, cx: &mut Context<Self>) {
         self.load_paper_options(cx);
         self.request_catalog(
@@ -487,7 +565,9 @@ impl Desktop {
                 match result {
                     Ok(options) => {
                         setup.options = Some(options);
-                        this.system_input.apply_grade_hint();
+                        if !this.workflow.state.input_reviewed {
+                            this.system_input.apply_grade_hint();
+                        }
                     }
                     Err(error) => setup.options_error = Some(error.to_string()),
                 }
@@ -513,6 +593,7 @@ impl Desktop {
         }
         self.system_input.mark_key_edited("paper:category");
         self.system_input.apply_paper_category(category);
+        self.persist_input_choice("paper:category", cx);
         self.system_input.error = None;
         cx.notify();
     }
@@ -551,6 +632,7 @@ impl Desktop {
             self.system_input.region_step = step;
         }
         self.system_input.expanded_catalog = Some(field);
+        self.review_open_paper_templates(cx);
         self.open_system_input_editor(String::new(), window, cx);
         self.focus_region_search(cx);
         cx.notify();
@@ -587,6 +669,7 @@ impl Desktop {
         match field {
             SystemInputField::Province | SystemInputField::City => {
                 self.system_input.apply_paper_choice(field, choice.clone());
+                self.persist_input_choice(self.system_input.choice_key(field), cx);
                 self.system_input.error = None;
                 self.close_paper_search(cx);
             }
@@ -603,6 +686,7 @@ impl Desktop {
     pub(crate) fn finish_inline_districts(&mut self, cx: &mut Context<Self>) {
         self.system_input.commit_districts();
         self.system_input.autofill_paper_template();
+        self.persist_input_choice("paper:districts", cx);
         self.close_paper_search(cx);
     }
 
@@ -612,19 +696,24 @@ impl Desktop {
         id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(choice) = self
-            .system_input
-            .paper_choices(field)
-            .into_iter()
-            .find(|item| item.id == id)
-        else {
+        let selecting_template = field == SystemInputField::PaperTemplate;
+        let choices = if selecting_template {
+            self.system_input
+                .filtered_paper_choices(field, self.system_input.field_text(cx))
+        } else {
+            self.system_input.paper_choices(field)
+        };
+        let Some(choice) = choices.iter().find(|item| item.id == id).cloned() else {
             return;
         };
         self.system_input.apply_paper_choice(field, choice);
         self.system_input.error = None;
-        if field == SystemInputField::PaperTemplate {
+        let field = self.system_input.choice_key(field);
+        if selecting_template {
+            self.persist_input_choice_with_templates(field, choices, cx);
             self.close_paper_search(cx);
         } else {
+            self.persist_input_choice(field, cx);
             self.system_input.expanded_catalog = None;
             cx.notify();
         }
@@ -652,12 +741,16 @@ impl Desktop {
                     && self.system_input.pending_province() == Some(city.label.as_str())
                 {
                     self.system_input.apply_region_choice(city.clone());
+                    self.persist_input_choice("paper.city", cx);
                     self.close_paper_picker(cx);
                 } else {
                     self.focus_region_search(cx);
                 }
             }
-            RegionStep::City => self.close_paper_picker(cx),
+            RegionStep::City => {
+                self.persist_input_choice("paper.city", cx);
+                self.close_paper_picker(cx);
+            }
             RegionStep::District => {}
         }
         cx.notify();
@@ -672,6 +765,7 @@ impl Desktop {
     pub(crate) fn finish_region_picker(&mut self, cx: &mut Context<Self>) {
         if self.system_input.paper_picker == Some(PaperPicker::Region(RegionStep::District)) {
             self.system_input.commit_districts();
+            self.persist_input_choice("paper:districts", cx);
             self.close_paper_picker(cx);
         }
     }

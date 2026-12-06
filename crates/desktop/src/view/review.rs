@@ -197,7 +197,9 @@ impl Desktop {
         match mode {
             ReviewMode::Entry => self.review_input_view(compact, palette, cx),
             ReviewMode::Audio => self.audio_review(palette, cx),
-            ReviewMode::Source if model.has_source_layout() => {
+            ReviewMode::Source
+                if self.review.layout_status().is_none() && model.has_source_layout() =>
+            {
                 self.comparison(model, width, compact, palette, window, cx)
             }
             _ => {
@@ -814,13 +816,12 @@ impl Desktop {
         } else {
             format!("{purpose} {number:02}")
         };
-        let clip = self
+        let duration = self
             .job
-            .as_ref()?
-            .audio
-            .iter()
-            .find(|clip| clip.segment_id == id);
-        let Some(clip) = clip else {
+            .as_ref()
+            .and_then(|job| crate::review::clip_at(job, &self.review.audio_slots, id))
+            .map(|clip| clip.duration_ms as f64 / 1000.);
+        let Some(duration) = duration else {
             return Some(
                 div()
                     .h(px(24.))
@@ -837,9 +838,26 @@ impl Desktop {
         let selected = self.selected == Some(id);
         let player = self.player.as_ref().filter(|_| selected);
         let playing = player.is_some_and(|player| player.playing());
-        let progress = player.and_then(|player| {
-            let duration = clip.duration_ms as f64 / 1000.;
-            (duration > 0.).then(|| (player.position() / duration).clamp(0., 1.) as f32)
+        let progress = player.filter(|_| duration > 0.).map(|player| {
+            self.inline_progress.update(cx, |progress, cx| {
+                progress.set_player(
+                    player,
+                    duration,
+                    palette,
+                    self.appearance.reduced_motion,
+                    cx,
+                );
+            });
+            gpui::AnyView::from(self.inline_progress.clone()).cached(
+                div()
+                    .absolute()
+                    .left(px(6.))
+                    .right(px(6.))
+                    .bottom(px(2.))
+                    .h(px(2.))
+                    .style()
+                    .clone(),
+            )
         });
         Some(
             self.control(
@@ -869,18 +887,7 @@ impl Desktop {
             .text_size(px(11.))
             .rounded(px(5.))
             .relative()
-            .children(progress.map(|fraction| {
-                div()
-                    .absolute()
-                    .left(px(6.))
-                    .right(px(6.))
-                    .bottom(px(2.))
-                    .h(px(2.))
-                    .overflow_hidden()
-                    .rounded_full()
-                    .bg(palette.track)
-                    .child(div().h_full().w(gpui::relative(fraction)).bg(palette.blue))
-            }))
+            .children(progress)
             .into_any_element(),
         )
     }
@@ -905,20 +912,28 @@ impl Desktop {
         .px(px(6.))
     }
 
-    fn figure(&self, figure: &ReviewFigure, palette: Palette) -> AnyElement {
+    fn figure(
+        &mut self,
+        figure: &ReviewFigure,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match &figure.content {
-            ReviewFigureContent::Image { .. } => match self.review.gallery.get(&figure.id) {
-                Some(FigureAsset::Ready(image)) => img(image.clone())
-                    .w_full()
-                    .max_w(px(455.))
-                    .h(px(122.))
-                    .rounded(px(9.))
-                    .into_any_element(),
-                Some(FigureAsset::Missing(_)) => {
-                    caption("配图读取失败", palette.error).into_any_element()
+            ReviewFigureContent::Image { format } => {
+                self.ensure_review_image(figure.id, *format, cx);
+                match self.review.gallery.get(figure.id) {
+                    Some(FigureAsset::Ready(image)) => img(image.clone())
+                        .w_full()
+                        .max_w(px(455.))
+                        .h(px(122.))
+                        .rounded(px(9.))
+                        .into_any_element(),
+                    Some(FigureAsset::Missing(_)) => {
+                        caption("配图读取失败", palette.error).into_any_element()
+                    }
+                    _ => caption("正在读取配图", palette.muted).into_any_element(),
                 }
-                _ => caption("正在读取配图", palette.muted).into_any_element(),
-            },
+            }
             ReviewFigureContent::Unavailable => {
                 caption("配图无法预览", palette.error).into_any_element()
             }

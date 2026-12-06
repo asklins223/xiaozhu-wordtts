@@ -1,8 +1,8 @@
-//! 本服务启动的浏览器和光效进程登记与回收。
+//! 本服务启动的浏览器、光效和离线翻译进程登记与回收。
 //!
 //! 正常关闭仍由 `BrowserProcess` 的析构负责；强制退出时进程析构不会运行，
 //! 因此把进程句柄集中登记，供退出路径在有限时间内只结束本服务自己启动的
-//! 浏览器。外部已有浏览器（通过 DevTools 端口附着的实例）从不登记。
+//! 子进程。外部已有浏览器（通过 DevTools 端口附着的实例）从不登记。
 
 use std::collections::BTreeMap;
 use std::process::{Child, ChildStdin, Command};
@@ -115,8 +115,7 @@ impl BrowserProcess {
         self.pid
     }
 
-    /// 用户手动关掉浏览器窗口等同于停止任务，页面操作前据此快速判断。
-    pub(super) fn running(&self) -> bool {
+    pub(crate) fn running(&self) -> bool {
         self.lock().exited().map(|exited| !exited).unwrap_or(true)
     }
 
@@ -165,7 +164,7 @@ impl Drop for BrowserProcess {
     }
 }
 
-/// 只结束本进程启动且仍登记的浏览器，整体不超过 `timeout`。
+/// 只结束本进程启动且仍登记的子进程，整体不超过 `timeout`。
 pub(crate) fn reclaim(timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {

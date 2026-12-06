@@ -38,6 +38,59 @@ pub(crate) fn progress_track(fraction: f32, palette: Palette) -> Div {
     div().w_full().h(px(4.)).flex_none().child(element)
 }
 
+#[derive(Default)]
+pub(crate) struct InlineProgress {
+    player: Weak<Player>,
+    duration: f64,
+    style: Option<(Palette, bool)>,
+    playing: bool,
+}
+
+impl InlineProgress {
+    pub(crate) fn set_player(
+        &mut self,
+        player: &Rc<Player>,
+        duration: f64,
+        palette: Palette,
+        reduced_motion: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let playing = player.playing();
+        let player = Rc::downgrade(player);
+        let style = Some((palette, reduced_motion));
+        if !self.player.ptr_eq(&player)
+            || self.duration != duration
+            || self.style != style
+            || self.playing != playing
+        {
+            self.player = player;
+            self.duration = duration;
+            self.style = style;
+            self.playing = playing;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for InlineProgress {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut element = div().size_full();
+        if let (Some(player), Some((palette, reduced_motion))) = (self.player.upgrade(), self.style)
+        {
+            if player.playing() && !reduced_motion {
+                window.request_animation_frame();
+            }
+            let fraction = (player.position() / self.duration).clamp(0., 1.) as f32;
+            element = element
+                .rounded_full()
+                .overflow_hidden()
+                .bg(palette.track)
+                .child(div().h_full().w(gpui::relative(fraction)).bg(palette.blue));
+        }
+        element
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TimelineStyle {
     pub palette: Palette,

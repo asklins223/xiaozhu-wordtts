@@ -19,7 +19,7 @@ pub use recordings::*;
 pub use review::*;
 pub use system_input::*;
 
-pub const API_VERSION: u16 = 5;
+pub const API_VERSION: u16 = 10;
 pub const MAX_JSON_RESPONSE_BYTES: u64 = 12 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 300 * 1024 * 1024;
 pub const MAX_SEGMENTS: usize = 2_000;
@@ -361,6 +361,15 @@ impl VoiceSettings {
             .all(|id| xunfei_common_id(id).is_some())
     }
 
+    pub fn params_are_valid(&self) -> bool {
+        (60..=150).contains(&self.speed_percent)
+            && self
+                .slot_params
+                .values()
+                .chain(self.role_params.values())
+                .all(|params| params.is_valid())
+    }
+
     pub fn voice(&self, slot: VoiceSlot) -> Option<&str> {
         match slot {
             VoiceSlot::English => self.english.as_deref(),
@@ -520,11 +529,13 @@ pub struct Job {
     pub generation: u64,
     #[serde(default)]
     pub generation_paused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generation_stopped: bool,
     pub audio: Vec<AudioClip>,
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct JobProgress {
     pub version: u64,
     pub stage: Stage,
@@ -587,7 +598,7 @@ pub struct VersionRequest {
 }
 
 /// 讯飞登录在可见浏览器内完成；桌面端只据此提示，并在登录成功后收到空值。
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SpeechLoginChallenge {
     pub id: Uuid,
 }

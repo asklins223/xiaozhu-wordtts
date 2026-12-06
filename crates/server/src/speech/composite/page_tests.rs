@@ -564,6 +564,7 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
         voice_snapshot: Vec::new(),
         generation: 1,
         generation_paused: false,
+        generation_stopped: false,
         audio: Vec::new(),
         error: None,
     };

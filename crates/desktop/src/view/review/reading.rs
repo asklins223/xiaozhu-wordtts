@@ -129,14 +129,14 @@ impl Desktop {
             .materials
             .iter()
             .filter_map(|material| {
-                let segment = self
-                    .job
-                    .as_ref()?
-                    .manuscript
-                    .segments
-                    .iter()
-                    .find(|segment| segment.id == material.segment_id && segment.included)?;
-                Some((segment.id, material.part, segment.text.clone()))
+                let segment = crate::review::segment_at(
+                    self.job.as_ref()?,
+                    &self.review.segment_slots,
+                    material.segment_id,
+                )?;
+                segment
+                    .included
+                    .then(|| (segment.id, material.part, segment.text.clone()))
             })
             .collect::<Vec<_>>();
         let show_rule = !standalone || kind == ReviewKind::Vocabulary;
@@ -272,24 +272,14 @@ impl Desktop {
         let Some(job) = &self.job else {
             return div();
         };
-        let mut tracks: Vec<_> = job
-            .audio
-            .iter()
-            .map(|clip| (clip.segment_id, clip.duration_ms))
-            .collect();
-        tracks.sort_unstable();
+        let tracks = self.review.audio_tracks.clone();
         let count = tracks.len();
         if self.review.audio_list.item_count() != count {
             self.review.audio_list.reset(count);
         }
         let selected = self.selected;
         let text = selected
-            .and_then(|id| {
-                job.manuscript
-                    .segments
-                    .iter()
-                    .find(|segment| segment.id == id)
-            })
+            .and_then(|id| crate::review::segment_at(job, &self.review.segment_slots, id))
             .map(|segment| segment.text.clone());
         let player = self.scrubber(palette, cx);
         let scroll_inset = player.as_ref().map_or(px(0.), |dock| dock.scroll_inset);
@@ -356,12 +346,7 @@ impl Desktop {
         let Some(job) = &self.job else {
             return div().into_any_element();
         };
-        let Some(segment) = job
-            .manuscript
-            .segments
-            .iter()
-            .find(|segment| segment.id == id)
-            .cloned()
+        let Some(segment) = crate::review::segment_at(job, &self.review.segment_slots, id).cloned()
         else {
             return div().into_any_element();
         };
@@ -371,7 +356,7 @@ impl Desktop {
             .unwrap_or_else(|| segment.location.clone());
         let selected = self.selected == Some(id);
         let playing = selected && self.player.as_ref().is_some_and(|player| player.playing());
-        let clip = job.audio.iter().find(|clip| clip.segment_id == id).cloned();
+        let clip = crate::review::clip_at(job, &self.review.audio_slots, id).cloned();
         let voices = clip
             .map(|clip| self.clip_voice_tags(&clip, palette, cx))
             .unwrap_or_default();
@@ -488,11 +473,7 @@ pub(super) fn textbook_paragraph(
         .first()
         .and_then(|material| material.source)
         .or(entry.source)?;
-    let paragraph = model
-        .document
-        .paragraphs
-        .iter()
-        .find(|paragraph| paragraph.number == source.first)?;
+    let paragraph = model.paragraph(source.first)?;
     let mut text = paragraph.text.trim();
     if entry.number.is_some()
         && let Some((prefix, body)) = text.split_once(['.', '．', '、', ')', '）'])

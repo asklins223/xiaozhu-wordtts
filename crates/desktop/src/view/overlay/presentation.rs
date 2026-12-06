@@ -100,7 +100,7 @@ impl OverlayMotion {
 
 impl Overlay {
     pub(super) fn modal(self) -> bool {
-        !matches!(self, Self::Appearance | Self::Flow)
+        !matches!(self, Self::Appearance | Self::Flow | Self::Automation)
     }
 }
 
@@ -133,7 +133,11 @@ impl Desktop {
                 });
             });
         }
-        let distance = if overlay.modal() { 14. } else { -7. };
+        let distance = match overlay {
+            Overlay::Automation => 6.,
+            _ if overlay.modal() => 14.,
+            _ => -7.,
+        };
         Some((
             overlay,
             LayerFrame {
@@ -152,6 +156,9 @@ impl Desktop {
         let Some(overlay) = self.overlay else {
             return;
         };
+        if overlay == Overlay::AutomationReview && self.saving_workflow_review() {
+            return;
+        }
         // These dialogs also own a live request or an editable nested step.
         let direct = matches!(
             overlay,

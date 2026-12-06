@@ -45,7 +45,8 @@ impl Desktop {
                 })
                 .map(|block| (page, block))
         };
-        let cited_block = on_page(current).or_else(|| (0..page_count).find_map(on_page));
+        let cited_block = on_page(current)
+            .or_else(|| model.first_word_citation(self.review.source, self.review.source_figure));
         let target = cited_block.map(|(page, block)| (page, block.paragraph, block.figure_id));
         let cited_block = cited_block.map(|(page, block)| (page, block.clone()));
         let enabled = self.overlay.is_none();

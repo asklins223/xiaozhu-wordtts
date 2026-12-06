@@ -1,15 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use uuid::Uuid;
 use wordtts_protocol::{
-    Job, JobPage, JobProgress, JobSummary, ReviewImageFormat, SourceFormat, Stage,
+    AudioClip, InputRunStatus, Job, JobPage, JobProgress, JobSummary, ReviewImageFormat,
+    ReviewLayout, SourceFormat, Stage,
 };
 
 use crate::error::ServiceError;
@@ -18,15 +22,112 @@ use crate::source::{ExtractedImage, render::ReviewPageAsset};
 pub struct Store {
     pub root: PathBuf,
     pub(super) input_write: Mutex<()>,
+    pub(super) automation_write: Mutex<()>,
     pub(super) input_runs: Mutex<BTreeMap<Uuid, Arc<crate::system_input::RunControl>>>,
+    pub(super) collection_events: Mutex<crate::collection::EventLog>,
     job_write: Mutex<()>,
     states: Mutex<BTreeMap<Uuid, JobStatus>>,
+    input_statuses: Mutex<BTreeMap<Uuid, InputRunStatus>>,
+    generation_changed: Condvar,
 }
 
 struct JobStatus {
     progress: JobProgress,
     generation: u64,
     generation_started: u64,
+    paused: bool,
+    summary: StoredSummary,
+    pending_audio: Vec<AudioClip>,
+}
+
+const AUDIO_CHECKPOINT_BATCH: usize = 32;
+
+/// 轻量任务摘要：启动恢复和历史列表只解析它，不再读整份任务快照。
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredSummary {
+    id: Uuid,
+    title: String,
+    filename: String,
+    stage: Stage,
+    created_at: u64,
+    version: u64,
+    archived: bool,
+    generation: u64,
+    generated: usize,
+    total: usize,
+    #[serde(default)]
+    revision: Option<FileRevision>,
+}
+
+impl StoredSummary {
+    fn from_job(job: &Job) -> Self {
+        Self {
+            id: job.id,
+            title: job.manuscript.title.clone(),
+            filename: job.manuscript.filename.clone(),
+            stage: job.stage,
+            created_at: job.created_at,
+            version: job.version,
+            archived: job.archived,
+            generation: job.generation,
+            generated: job.audio.len(),
+            total: job
+                .manuscript
+                .segments
+                .iter()
+                .filter(|segment| segment.included)
+                .count(),
+            revision: None,
+        }
+    }
+
+    fn read_snapshot(path: &Path, revision: Option<FileRevision>) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            id: Uuid,
+            manuscript: Document,
+            stage: Stage,
+            created_at: u64,
+            version: u64,
+            #[serde(default)]
+            archived: bool,
+            generation: u64,
+            audio: Vec<IgnoredAny>,
+        }
+
+        #[derive(Deserialize)]
+        struct Document {
+            title: String,
+            filename: String,
+            segments: Vec<Selection>,
+        }
+
+        #[derive(Deserialize)]
+        struct Selection {
+            included: bool,
+        }
+
+        let snapshot: Snapshot = serde_json::from_slice(&fs::read(path)?)
+            .with_context(|| format!("无法读取 {}", path.display()))?;
+        Ok(Self {
+            id: snapshot.id,
+            title: snapshot.manuscript.title,
+            filename: snapshot.manuscript.filename,
+            stage: snapshot.stage,
+            created_at: snapshot.created_at,
+            version: snapshot.version,
+            archived: snapshot.archived,
+            generation: snapshot.generation,
+            generated: snapshot.audio.len(),
+            total: snapshot
+                .manuscript
+                .segments
+                .iter()
+                .filter(|segment| segment.included)
+                .count(),
+            revision,
+        })
+    }
 }
 
 impl JobStatus {
@@ -35,6 +136,28 @@ impl JobStatus {
             progress: progress(job),
             generation: job.generation,
             generation_started,
+            paused: job.generation_paused,
+            summary: StoredSummary::from_job(job),
+            pending_audio: Vec::new(),
+        }
+    }
+
+    fn from_summary(summary: StoredSummary) -> Self {
+        Self {
+            progress: JobProgress {
+                version: summary.version,
+                stage: summary.stage,
+                generated: summary.generated,
+                processed: summary.generated as f64,
+                phase: None,
+                total: summary.total,
+                speech_login: None,
+            },
+            generation: summary.generation,
+            generation_started: summary.version,
+            paused: false,
+            summary,
+            pending_audio: Vec::new(),
         }
     }
 }
@@ -44,9 +167,13 @@ impl Store {
         let store = Self {
             root,
             input_write: Mutex::new(()),
+            automation_write: Mutex::new(()),
             input_runs: Mutex::new(BTreeMap::new()),
+            collection_events: Mutex::default(),
             job_write: Mutex::new(()),
             states: Mutex::new(BTreeMap::new()),
+            input_statuses: Mutex::new(BTreeMap::new()),
+            generation_changed: Condvar::new(),
         };
         fs::create_dir_all(store.root.join("jobs"))?;
         let mut states = store.states.lock().unwrap();
@@ -58,8 +185,18 @@ impl Store {
             if !directory.file_type()?.is_dir() {
                 continue;
             }
-            let mut job = match read_json::<Job>(&store.job_dir(id).join("job.json")) {
-                Ok(job) if job.id == id => job,
+            let job_path = store.job_path(id);
+            let revision = file_revision(&job_path);
+            let summary = read_json::<StoredSummary>(&store.summary_path(id))
+                .ok()
+                .filter(|summary| summary.id == id)
+                .filter(|summary| revision.is_some() && summary.revision == revision);
+            let rebuild = summary.is_none();
+            let summary = match summary
+                .map(Ok)
+                .unwrap_or_else(|| StoredSummary::read_snapshot(&job_path, revision))
+            {
+                Ok(summary) if summary.id == id => summary,
                 Ok(_) => {
                     eprintln!("忽略标识不一致的任务 {id}");
                     continue;
@@ -69,35 +206,76 @@ impl Store {
                     continue;
                 }
             };
-            if job.stage == Stage::Generating {
+            let status = if summary.stage == Stage::Generating {
+                let mut job = match store.read(id) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        eprintln!("无法恢复生成任务 {id}：{error}");
+                        continue;
+                    }
+                };
                 job.stage = Stage::Failed;
                 job.generation_paused = false;
                 job.error = Some("上次生成中断，可以继续生成".into());
                 job.version += 1;
-                store.save(&job)?;
+                store.save(&mut job)?;
+                JobStatus::new(&job, job.version)
+            } else {
+                if rebuild {
+                    store.cache_summary(&summary);
+                }
+                JobStatus::from_summary(summary)
+            };
+            match crate::system_input::recover_file(&crate::system_input::state_path(&store, id)) {
+                Ok(Some(status)) => store.note_input_status(id, status),
+                Ok(None) => {}
+                Err(error) => eprintln!("无法恢复系统录入状态 {id}：{error:#}"),
             }
-            if let Err(error) =
-                crate::system_input::recover_file(&store.job_dir(id).join("system-input.json"))
-            {
-                eprintln!("无法恢复系统录入状态 {id}：{error:#}");
-            }
-            states.insert(id, JobStatus::new(&job, job.version));
+            states.insert(id, status);
         }
         drop(states);
+        crate::automation::workflow::recover(&store)?;
         Ok(store)
     }
 
     pub fn read(&self, id: Uuid) -> Result<Job, ServiceError> {
-        read_json(&self.job_dir(id).join("job.json")).map_err(|error| {
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
-            {
+        read_json(&self.job_path(id)).map_err(|error| {
+            if file_not_found(&error) {
                 ServiceError::not_found("任务不存在")
             } else {
                 ServiceError::internal(error)
             }
         })
+    }
+
+    pub(super) fn review_layout(&self, id: Uuid) -> Result<ReviewLayout, ServiceError> {
+        self.status(id)?;
+        match read_json(&self.review_layout_path(id)) {
+            Ok(layout) => Ok(layout),
+            Err(error) if file_not_found(&error) => {
+                let mut job = self.read(id)?;
+                let review = job
+                    .manuscript
+                    .review
+                    .as_mut()
+                    .ok_or_else(|| ServiceError::not_found("这份任务没有解析结果"))?;
+                // 快照和版式分别原子写入。旧任务可能在两次读取之间完成拆分。
+                if review.paragraphs.is_empty() && review.rows.is_empty() && review.render.is_none()
+                {
+                    match read_json(&self.review_layout_path(id)) {
+                        Ok(layout) => return Ok(layout),
+                        Err(error) if file_not_found(&error) => {}
+                        Err(error) => return Err(ServiceError::internal(error)),
+                    }
+                }
+                Ok(ReviewLayout {
+                    paragraphs: std::mem::take(&mut review.paragraphs),
+                    rows: std::mem::take(&mut review.rows),
+                    render: review.render.take(),
+                })
+            }
+            Err(error) => Err(ServiceError::internal(error)),
+        }
     }
 
     pub fn status(&self, id: Uuid) -> Result<(JobProgress, u64), ServiceError> {
@@ -107,6 +285,79 @@ impl Store {
             .get(&id)
             .map(|status| (status.progress.clone(), status.generation))
             .ok_or_else(|| ServiceError::not_found("任务不存在"))
+    }
+
+    pub(super) fn wait_for_generation(&self, job: &Job) -> bool {
+        let mut states = self.states.lock().unwrap();
+        while let Some(status) = states
+            .get(&job.id)
+            .filter(|status| status.is_generating(job))
+        {
+            if !status.paused {
+                return true;
+            }
+            states = self.generation_changed.wait(states).unwrap();
+        }
+        false
+    }
+
+    pub(super) fn publish_generated_clip(
+        &self,
+        job: &Job,
+        clip: AudioClip,
+        staged: &Path,
+    ) -> Result<bool, ServiceError> {
+        let _write = self.job_write.lock().unwrap();
+        let flush = {
+            let mut states = self.states.lock().unwrap();
+            let Some(status) = states
+                .get_mut(&job.id)
+                .filter(|status| status.is_generating(job))
+            else {
+                return Ok(false);
+            };
+            fs::rename(staged, self.mp3_path(job, clip.segment_id))
+                .map_err(ServiceError::internal)?;
+            status.pending_audio.push(clip);
+            status.progress.generated =
+                (status.summary.generated + status.pending_audio.len()).min(status.summary.total);
+            status.paused || status.pending_audio.len() >= AUDIO_CHECKPOINT_BATCH
+        };
+        if flush {
+            self.save_change(self.read(job.id)?, |_| Ok(()))?;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn checkpoint_generated_audio(&self, job: &Job) -> Result<bool, ServiceError> {
+        let _write = self.job_write.lock().unwrap();
+        let flush = {
+            let states = self.states.lock().unwrap();
+            let Some(status) = states
+                .get(&job.id)
+                .filter(|status| status.is_generating(job))
+            else {
+                return Ok(false);
+            };
+            !status.pending_audio.is_empty()
+        };
+        if flush {
+            self.save_change(self.read(job.id)?, |_| Ok(()))?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn job_versions(&self) -> Vec<(Uuid, u64)> {
+        self.states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, status)| (*id, status.progress.version))
+            .collect()
+    }
+
+    pub(super) fn note_input_status(&self, id: Uuid, status: InputRunStatus) {
+        self.input_statuses.lock().unwrap().insert(id, status);
     }
 
     pub fn create(
@@ -121,11 +372,11 @@ impl Store {
         let result = (|| -> Result<()> {
             if !images.is_empty() || pages.is_some() {
                 fs::create_dir(directory.join("review"))?;
+                // 页图和配图都可从原文件重建，不为每一页单独 fsync。
                 for image in images {
                     let mut file =
                         private_file(&self.review_image_path(job.id, image.id, image.format))?;
                     file.write_all(&image.bytes)?;
-                    file.sync_all()?;
                 }
             }
             if let Some(pages) = pages {
@@ -133,7 +384,6 @@ impl Store {
                 for (index, bytes) in pages.pages.into_iter().enumerate() {
                     let mut file = private_file(&self.review_page_path(job.id, index as u32 + 1))?;
                     file.write_all(&bytes)?;
-                    file.sync_all()?;
                 }
             }
             if let Some((path, format)) = source {
@@ -143,7 +393,7 @@ impl Store {
                 output.sync_all()?;
             }
             let _write = self.job_write.lock().unwrap();
-            self.save(job)?;
+            self.save(&mut job.clone())?;
             self.states
                 .lock()
                 .unwrap()
@@ -204,15 +454,31 @@ impl Store {
         change: impl FnOnce(&mut Job) -> Result<(), ServiceError>,
     ) -> Result<Job, ServiceError> {
         let was_generating = job.stage == Stage::Generating;
+        if was_generating {
+            let states = self.states.lock().unwrap();
+            if let Some(status) = states
+                .get(&job.id)
+                .filter(|status| !status.pending_audio.is_empty())
+            {
+                let updated: HashSet<_> = status
+                    .pending_audio
+                    .iter()
+                    .map(|clip| clip.segment_id)
+                    .collect();
+                job.audio.retain(|clip| !updated.contains(&clip.segment_id));
+                job.audio.extend(status.pending_audio.iter().cloned());
+            }
+        }
         change(&mut job)?;
         job.version += 1;
-        self.save(&job).map_err(ServiceError::internal)?;
+        self.save(&mut job).map_err(ServiceError::internal)?;
         let mut states = self.states.lock().unwrap();
         let generation_started = states
             .get(&job.id)
             .filter(|_| was_generating && job.stage == Stage::Generating)
             .map_or(job.version, |status| status.generation_started);
         states.insert(job.id, JobStatus::new(&job, generation_started));
+        self.generation_changed.notify_all();
         Ok(job)
     }
 
@@ -228,44 +494,41 @@ impl Store {
         // 扫不完时把游标交回客户端，下一页从这里继续。
         const PAGE_SIZE: usize = 30;
         const SCAN_LIMIT: usize = 200;
-        let states = self.states.lock().unwrap();
-        // UUID v7 按创建时间排序，倒序即最新在前。
-        let ids: Vec<Uuid> = match before {
-            Some(cursor) => states.range(..cursor).rev().map(|(id, _)| *id).collect(),
-            None => states.keys().rev().copied().collect(),
-        };
-        drop(states);
-        let mut jobs = Vec::new();
+        // 摘要在内存里维护，扫描过程不再读盘。
+        let mut page = Vec::new();
         let mut last_scanned = None;
-        let mut exhausted = true;
-        for (index, id) in ids.iter().enumerate() {
-            if index == SCAN_LIMIT {
-                exhausted = false;
-                break;
+        let exhausted = {
+            let states = self.states.lock().unwrap();
+            use std::ops::Bound::{Excluded, Unbounded};
+            let mut history = states
+                .range((Unbounded, before.map_or(Unbounded, Excluded)))
+                .rev();
+            for (id, status) in history.by_ref().take(SCAN_LIMIT) {
+                last_scanned = Some(*id);
+                if status.summary.archived != archived {
+                    continue;
+                }
+                page.push(status.summary.clone());
+                if page.len() == PAGE_SIZE {
+                    break;
+                }
             }
-            last_scanned = Some(*id);
-            let job = self.read(*id)?;
-            if job.archived != archived {
-                continue;
-            }
-            jobs.push(JobSummary {
-                id: *id,
-                title: job.manuscript.title,
-                filename: job.manuscript.filename,
-                stage: job.stage,
-                created_at: job.created_at,
-                version: job.version,
-                archived: job.archived,
-                entry_status: crate::system_input::load(self, *id)
-                    .ok()
-                    .flatten()
-                    .map(|state| state.status),
-            });
-            if jobs.len() == PAGE_SIZE {
-                exhausted = index + 1 == ids.len();
-                break;
-            }
-        }
+            history.next().is_none()
+        };
+        let input_statuses = self.input_statuses.lock().unwrap();
+        let jobs = page
+            .into_iter()
+            .map(|summary| JobSummary {
+                id: summary.id,
+                title: summary.title,
+                filename: summary.filename,
+                stage: summary.stage,
+                created_at: summary.created_at,
+                version: summary.version,
+                archived: summary.archived,
+                entry_status: input_statuses.get(&summary.id).copied(),
+            })
+            .collect();
         Ok(JobPage {
             jobs,
             next_cursor: if exhausted { None } else { last_scanned },
@@ -302,6 +565,7 @@ impl Store {
         let removed = self.job_dir(id).with_file_name(format!(".deleted-{id}"));
         fs::rename(self.job_dir(id), &removed).map_err(ServiceError::internal)?;
         self.states.lock().unwrap().remove(&id);
+        self.input_statuses.lock().unwrap().remove(&id);
         drop(write);
         if let Err(error) = fs::remove_dir_all(removed) {
             eprintln!("清理已删除任务 {id} 失败：{error}");
@@ -311,6 +575,18 @@ impl Store {
 
     pub fn job_dir(&self, id: Uuid) -> PathBuf {
         self.root.join("jobs").join(id.to_string())
+    }
+
+    pub(super) fn job_path(&self, id: Uuid) -> PathBuf {
+        self.job_dir(id).join("job.json")
+    }
+
+    fn summary_path(&self, id: Uuid) -> PathBuf {
+        self.job_dir(id).join("summary.json")
+    }
+
+    pub(super) fn review_layout_path(&self, id: Uuid) -> PathBuf {
+        self.job_dir(id).join("review-layout.json")
     }
 
     pub fn generation_dir(&self, job: &Job) -> PathBuf {
@@ -343,9 +619,65 @@ impl Store {
             .join(format!("{page}.png"))
     }
 
-    fn save(&self, job: &Job) -> Result<()> {
-        write_json(&self.job_dir(job.id).join("job.json"), job)
+    fn save(&self, job: &mut Job) -> Result<()> {
+        if let Some(review) = &mut job.manuscript.review
+            && (!review.paragraphs.is_empty() || !review.rows.is_empty() || review.render.is_some())
+        {
+            let layout = ReviewLayout {
+                paragraphs: std::mem::take(&mut review.paragraphs),
+                rows: std::mem::take(&mut review.rows),
+                render: review.render.take(),
+            };
+            // 原文版式在整份任务存在期间保持不变，先落盘再提交轻量快照。
+            write_json(&self.review_layout_path(job.id), &layout)?;
+        }
+        write_json(&self.job_path(job.id), job)?;
+        let mut summary = StoredSummary::from_job(job);
+        summary.revision = file_revision(&self.job_path(job.id));
+        self.cache_summary(&summary);
+        Ok(())
     }
+
+    fn cache_summary(&self, summary: &StoredSummary) {
+        if let Err(error) = write_cache_json(&self.summary_path(summary.id), summary) {
+            eprintln!("无法保存任务摘要 {}：{error:#}", summary.id);
+        }
+    }
+}
+
+impl JobStatus {
+    fn is_generating(&self, job: &Job) -> bool {
+        self.progress.stage == Stage::Generating
+            && self.generation == job.generation
+            && self.generation_started == job.version
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct FileRevision {
+    bytes: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+pub(super) fn file_revision(path: &Path) -> Option<FileRevision> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata(path).ok()?;
+    metadata.is_file().then_some(FileRevision {
+        bytes: metadata.len(),
+        modified: metadata.modified().ok()?,
+        #[cfg(unix)]
+        inode: metadata.ino(),
+    })
+}
+
+fn file_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn progress(job: &Job) -> JobProgress {
@@ -390,13 +722,23 @@ pub fn private_file(path: &Path) -> io::Result<File> {
 }
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    replace_json(path, value, true)
+}
+
+pub(super) fn write_cache_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    replace_json(path, value, false)
+}
+
+fn replace_json(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
     let parent = path.parent().context("文件缺少父目录")?;
     let staged = parent.join(format!(".{}.part", Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut writer = BufWriter::new(private_file(&staged)?);
         serde_json::to_writer(&mut writer, value)?;
         writer.flush()?;
-        writer.get_ref().sync_all()?;
+        if durable {
+            writer.get_ref().sync_all()?;
+        }
         fs::rename(&staged, path)?;
         Ok(())
     })();
@@ -429,9 +771,83 @@ mod archive_tests {
             voice_snapshot: Vec::new(),
             generation: 0,
             generation_paused: false,
+            generation_stopped: false,
             audio: Vec::new(),
             error: None,
         }
+    }
+
+    #[test]
+    fn stop_checkpoints_finished_audio_and_rejects_late_publication() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        let mut job = make_job(Stage::Generating);
+        job.manuscript.segments.push(wordtts_protocol::Segment {
+            id: 1,
+            location: "p1".into(),
+            text: "Hello".into(),
+            language: wordtts_protocol::Language::English,
+            kind: wordtts_protocol::SegmentKind::Text,
+            included: true,
+            filename_stem: None,
+            voice_role: None,
+            script: Vec::new(),
+        });
+        store.create(&job, Vec::new(), None, None)?;
+        let audio = store.generation_dir(&job);
+        fs::create_dir(&audio)?;
+        let staged = audio.join("clip.part");
+        let clip = AudioClip {
+            segment_id: 1,
+            duration_ms: 1,
+            bytes: 3,
+            peaks: Vec::new(),
+            format: wordtts_protocol::AudioFormat::Mp3,
+            sha256: None,
+            voices: Vec::new(),
+        };
+        fs::write(&staged, b"mp3")?;
+        assert!(store.publish_generated_clip(&job, clip.clone(), &staged)?);
+        assert_eq!(store.status(job.id)?.0.generated, 1);
+        assert!(store.read(job.id)?.audio.is_empty());
+
+        let paused = crate::jobs::pause(&store, job.id, job.version)?;
+        assert_eq!(paused.audio.len(), 1);
+        assert!(paused.generation_paused);
+        let stopped = crate::jobs::stop(&store, job.id, paused.version)?;
+        assert_eq!(stopped.audio.len(), 1);
+        assert!(store.read(job.id)?.generation_stopped);
+        assert!(!store.wait_for_generation(&job));
+
+        fs::write(&staged, b"old")?;
+        assert!(!store.publish_generated_clip(&job, clip.clone(), &staged)?);
+        let restarted = store.modify(job.id, Some(stopped.version), |job| {
+            job.stage = Stage::Generating;
+            Ok(())
+        })?;
+        assert!(store.wait_for_generation(&restarted));
+        assert!(!store.publish_generated_clip(&job, clip, &staged)?);
+        assert_eq!(fs::read(store.mp3_path(&job, 1))?, b"mp3");
+        Ok(())
+    }
+
+    #[test]
+    fn restores_history_from_the_snapshot_when_its_summary_is_stale() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        let mut job = make_job(Stage::Draft);
+        store.create(&job, Vec::new(), None, None)?;
+        // 同一次写入只能先提交任务，再刷新摘要。模拟两步之间的意外退出。
+        job.stage = Stage::Generating;
+        job.version += 1;
+        write_json(&store.job_path(job.id), &job)?;
+        drop(store);
+
+        let restored = Store::open(directory.path().to_path_buf())?;
+        let history = restored.recent(false, None)?;
+        assert_eq!(history.jobs[0].stage, Stage::Failed);
+        assert_eq!(history.jobs[0].version, job.version + 1);
+        Ok(())
     }
 
     #[test]

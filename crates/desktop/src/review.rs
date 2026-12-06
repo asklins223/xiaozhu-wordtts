@@ -1,26 +1,64 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{Context, ListAlignment, ListState, ScrollHandle, point, px};
 use wordtts_protocol::{
-    Manuscript, ManuscriptReview, ReviewDocumentBlock, ReviewEntry, ReviewFigure,
-    ReviewFigureContent, ReviewGroup, ReviewKind, ReviewMaterial, ReviewParagraph, ReviewTableRow,
-    SourceSpan,
+    AudioClip, Job, Manuscript, ManuscriptReview, ReviewDocumentBlock, ReviewDocumentRender,
+    ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewKind, ReviewLayout,
+    ReviewMaterial, ReviewParagraph, ReviewSheet, ReviewTableRow, Segment, SourceSpan,
 };
 
 use crate::Desktop;
 
+mod assets;
+pub(super) use assets::{AssetRequests, FigureAsset};
+
+#[derive(Clone)]
 pub struct ReviewModel {
     pub document: ManuscriptReview,
     pub material_questions: HashMap<u32, Vec<u16>>,
+    // 每次滚动都会重建文稿视图，入口、所属分组和工作表索引在建模时一次算好。
+    entry_positions: HashMap<u32, u32>,
+    entry_ids: Vec<u32>,
+    sheet_entry_ids: HashMap<String, Vec<u32>>,
     material_entries: HashMap<u32, Vec<u32>>,
     materials: HashMap<u32, ReviewMaterial>,
     paragraph_entries: HashMap<u32, Vec<u32>>,
     paragraph_materials: HashMap<u32, Vec<u32>>,
     paragraph_groups: HashMap<u32, Vec<Vec<usize>>>,
+    paragraph_slots: HashMap<u32, usize>,
+    word_pages: WordPages,
     figure_entries: HashMap<u32, Vec<u32>>,
     row_entries: HashMap<(String, u32), Vec<u32>>,
     entry_paths: HashMap<u32, Vec<usize>>,
+}
+
+#[derive(Clone, Default)]
+struct WordPages {
+    paragraphs: BTreeMap<u32, (usize, usize)>,
+    figures: HashMap<u32, (usize, usize)>,
+}
+
+impl WordPages {
+    fn new(render: Option<&ReviewDocumentRender>) -> Self {
+        let mut index = Self::default();
+        if let Some(render) = render {
+            for (page, layout) in render.pages.iter().enumerate() {
+                for (slot, block) in layout.blocks.iter().enumerate() {
+                    if let Some(figure) = block.figure_id {
+                        index.figures.entry(figure).or_insert((page, slot));
+                    } else {
+                        index
+                            .paragraphs
+                            .entry(block.paragraph)
+                            .or_insert((page, slot));
+                    }
+                }
+            }
+        }
+        index
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,25 +115,21 @@ impl ReviewModel {
         group
     }
 
-    fn group_at_path(&self, path: &[usize]) -> Option<&ReviewGroup> {
-        self.group(path)
-    }
-
     pub fn entry(&self, id: u32) -> Option<&ReviewEntry> {
-        self.group_at_path(self.entry_paths.get(&id)?)?
-            .entries
-            .iter()
-            .find(|entry| entry.id == id)
+        let path = self.entry_paths.get(&id)?;
+        let position = *self.entry_positions.get(&id)? as usize;
+        self.group(path)?.entries.get(position)
     }
 
-    pub fn all_entries(&self) -> Vec<&ReviewEntry> {
-        let mut entries: Vec<_> = self
-            .entry_paths
-            .keys()
-            .filter_map(|id| self.entry(*id))
-            .collect();
-        entries.sort_unstable_by_key(|entry| entry.id);
-        entries
+    pub fn entry_ids(&self) -> &[u32] {
+        &self.entry_ids
+    }
+
+    pub fn sheet_entry_ids(&self, sheet: &str) -> &[u32] {
+        self.sheet_entry_ids
+            .get(sheet)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn related_entries(&self, paragraph: u32) -> Vec<u32> {
@@ -119,6 +153,11 @@ impl ReviewModel {
             .get(&number)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    pub fn paragraph(&self, number: u32) -> Option<&ReviewParagraph> {
+        let slot = *self.paragraph_slots.get(&number)?;
+        self.document.paragraphs.get(slot)
     }
 
     pub fn paragraph_materials(&self, number: u32) -> &[u32] {
@@ -147,6 +186,36 @@ impl ReviewModel {
             || self.related_entries(block.paragraph),
             |id| self.figure_entries(id).to_vec(),
         )
+    }
+
+    pub(super) fn has_figure_citation(&self, figure: u32) -> bool {
+        self.word_pages.figures.contains_key(&figure)
+    }
+
+    pub(super) fn first_word_citation(
+        &self,
+        span: Option<SourceSpan>,
+        figure: Option<u32>,
+    ) -> Option<(usize, &ReviewDocumentBlock)> {
+        let &(page, slot) = if let Some(figure) = figure {
+            self.word_pages.figures.get(&figure)?
+        } else {
+            let span = span.filter(|span| span.first <= span.last)?;
+            self.word_pages
+                .paragraphs
+                .range(span.first..=span.last)
+                .map(|(_, location)| location)
+                .min()?
+        };
+        let block = self
+            .document
+            .render
+            .as_ref()?
+            .pages
+            .get(page)?
+            .blocks
+            .get(slot)?;
+        Some((page, block))
     }
 
     pub fn material_entries(&self, material: u32) -> &[u32] {
@@ -283,6 +352,7 @@ pub struct ReviewState {
     pub reading_list: ListState,
     pub reading_list_path: Option<Vec<usize>>,
     pub audio_list: ListState,
+    pub(super) audio_tracks: Rc<Vec<(u32, u64)>>,
     pub page_list: ListState,
     page_count: usize,
     pub page_images: HashMap<u32, FigureAsset>,
@@ -294,11 +364,36 @@ pub struct ReviewState {
     pub sheet_horizontal: ScrollHandle,
     pub sheet_list: ListState,
     pub(crate) sheet_list_key: Option<(String, usize)>,
+    pub(crate) sheet_cache: Option<Rc<SheetCache>>,
     pub(crate) reveal_sheet_row: bool,
-    pub gallery: HashMap<u32, FigureAsset>,
+    pub source_list: ListState,
+    pub(crate) source_list_key: Option<(Vec<usize>, usize)>,
+    pub(crate) source_summary: Option<(Vec<usize>, usize, (usize, usize, usize))>,
+    source_blocks: Option<(Vec<usize>, Rc<Vec<SourceBlockId>>)>,
+    pub(crate) pending_source_reveal: Option<usize>,
+    pub(super) gallery: assets::Gallery,
+    pub(crate) segment_slots: HashMap<u32, usize>,
+    pub(crate) audio_slots: HashMap<u32, usize>,
+    layout: LayoutLoad,
 }
 
-use std::time::{Duration, Instant};
+#[derive(Clone, Copy, Default)]
+enum LayoutLoad {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+/// 工作表视图每帧都要用的布局派生数据；只在切换工作表或重新导入时重建。
+pub struct SheetCache {
+    pub name: String,
+    pub layout: ReviewSheet,
+    pub rows: HashMap<u32, usize>,
+    pub visible_rows: Rc<Vec<u32>>,
+    pub total_width: f32,
+}
 
 pub(super) enum ReviewPageScroll {
     Top(usize),
@@ -306,13 +401,6 @@ pub(super) enum ReviewPageScroll {
         page: usize,
         block: ReviewDocumentBlock,
     },
-}
-
-pub enum FigureAsset {
-    Loading,
-    Ready(Arc<gpui::RenderImage>),
-    /// 加载失败的时间；2 秒后允许重试，与头像策略一致。
-    Missing(Instant),
 }
 
 impl Default for ReviewState {
@@ -337,6 +425,7 @@ impl Default for ReviewState {
             reading_list: ListState::new(0, ListAlignment::Top, px(160.)),
             reading_list_path: None,
             audio_list: ListState::new(0, ListAlignment::Top, px(160.)),
+            audio_tracks: Rc::default(),
             page_list: ListState::new(0, ListAlignment::Top, px(600.)),
             page_count: 0,
             page_images: HashMap::new(),
@@ -348,8 +437,17 @@ impl Default for ReviewState {
             sheet_horizontal: ScrollHandle::default(),
             sheet_list: ListState::new(0, ListAlignment::Top, px(130.)),
             sheet_list_key: None,
+            sheet_cache: None,
             reveal_sheet_row: false,
-            gallery: HashMap::new(),
+            source_list: ListState::new(0, ListAlignment::Top, px(200.)),
+            source_list_key: None,
+            source_summary: None,
+            source_blocks: None,
+            pending_source_reveal: None,
+            gallery: assets::Gallery::default(),
+            segment_slots: HashMap::new(),
+            audio_slots: HashMap::new(),
+            layout: LayoutLoad::Idle,
         }
     }
 }
@@ -362,12 +460,11 @@ impl ReviewState {
                 .as_ref()
                 .map(ReviewModel::new)
                 .map(Arc::new),
-            audio_numbers: manuscript
+            segment_slots: manuscript
                 .segments
                 .iter()
-                .filter(|segment| segment.included)
                 .enumerate()
-                .map(|(index, segment)| (segment.id, index + 1))
+                .map(|(index, segment)| (segment.id, index))
                 .collect(),
             ..Self::default()
         };
@@ -384,16 +481,72 @@ impl ReviewState {
         self.visible_page = page;
     }
 
-    pub fn refresh(&mut self, review: Option<&ManuscriptReview>) {
-        let Some(review) = review else {
+    fn set_layout(&mut self, layout: ReviewLayout) {
+        let Some(model) = self.model.as_mut() else {
             return;
         };
-        let path = self.path.clone();
-        let entry = self.entry;
-        self.model = Some(Arc::new(ReviewModel::new(review)));
-        self.path = path;
-        self.entry = entry;
-        self.collapsed.clear();
+        let model = Arc::make_mut(model);
+        model.paragraph_slots = paragraph_slots(&layout.paragraphs);
+        model.word_pages = WordPages::new(layout.render.as_ref());
+        model.document.paragraphs = layout.paragraphs;
+        model.document.rows = layout.rows;
+        model.document.render = layout.render;
+        self.layout = LayoutLoad::Ready;
+        self.sheet_cache = None;
+        self.sheet_list_key = None;
+        self.source_list_key = None;
+        self.source_summary = None;
+        self.source_blocks = None;
+        self.pending_source_reveal = None;
+        self.reading_list_path = None;
+    }
+
+    pub(super) fn layout_status(&self) -> Option<&'static str> {
+        match self.layout {
+            LayoutLoad::Loading => Some("正在读取原文"),
+            LayoutLoad::Failed => Some("原文读取失败"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn layout_failed(&self) -> bool {
+        matches!(self.layout, LayoutLoad::Failed)
+    }
+
+    pub fn sync_audio(&mut self, job: &Job) {
+        self.audio_numbers = job
+            .manuscript
+            .segments
+            .iter()
+            .filter(|segment| segment.included)
+            .enumerate()
+            .map(|(index, segment)| (segment.id, index + 1))
+            .collect();
+        let audio = &job.audio;
+        self.audio_slots = audio
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| (clip.segment_id, index))
+            .collect();
+        let tracks = Rc::make_mut(&mut self.audio_tracks);
+        tracks.clear();
+        tracks.extend(audio.iter().map(|clip| (clip.segment_id, clip.duration_ms)));
+        tracks.sort_unstable();
+    }
+
+    pub(super) fn source_blocks(
+        &mut self,
+        model: &ReviewModel,
+        path: &[usize],
+    ) -> Rc<Vec<SourceBlockId>> {
+        if let Some((cached, blocks)) = &self.source_blocks
+            && cached.as_slice() == path
+        {
+            return blocks.clone();
+        }
+        let blocks = Rc::new(model.source_block_ids(path));
+        self.source_blocks = Some((path.to_vec(), blocks.clone()));
+        blocks
     }
 
     pub fn reset_detail(&mut self) {
@@ -403,8 +556,10 @@ impl ReviewState {
         self.source_sheet = None;
         self.sheet_column = None;
         self.pending_page = None;
+        self.pending_source_reveal = None;
         self.answers_open = false;
         self.materials_open = true;
+        self.source_list_key = None;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         self.result_scroll.set_offset(point(px(0.), px(0.)));
         self.reveal_result = false;
@@ -450,6 +605,7 @@ impl ReviewModel {
         let mut figure_entries = HashMap::new();
         let mut row_entries = HashMap::new();
         let mut entry_paths = HashMap::new();
+        let mut entry_positions = HashMap::new();
         index_groups(
             &review.groups,
             &[],
@@ -465,21 +621,49 @@ impl ReviewModel {
                 figure_entries: &mut figure_entries,
                 row_entries: &mut row_entries,
                 entry_paths: &mut entry_paths,
+                entry_positions: &mut entry_positions,
             },
         );
+        let mut entry_ids = entry_paths.keys().copied().collect::<Vec<_>>();
+        entry_ids.sort_unstable();
+        let mut sheet_entry_ids: HashMap<String, Vec<u32>> = HashMap::new();
+        for ((sheet, _), ids) in &row_entries {
+            sheet_entry_ids
+                .entry(sheet.clone())
+                .or_default()
+                .extend(ids.iter().copied());
+        }
+        for ids in sheet_entry_ids.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let paragraph_slots = paragraph_slots(&review.paragraphs);
         Self {
             document: review.clone(),
             material_questions,
+            entry_positions,
+            entry_ids,
+            sheet_entry_ids,
             material_entries,
             materials,
             paragraph_entries,
             paragraph_materials,
             paragraph_groups,
+            paragraph_slots,
+            word_pages: WordPages::new(review.render.as_ref()),
             figure_entries,
             row_entries,
             entry_paths,
         }
     }
+}
+
+fn paragraph_slots(paragraphs: &[ReviewParagraph]) -> HashMap<u32, usize> {
+    paragraphs
+        .iter()
+        .enumerate()
+        .map(|(index, paragraph)| (paragraph.number, index))
+        .collect()
 }
 
 struct Index<'a> {
@@ -492,6 +676,7 @@ struct Index<'a> {
     figure_entries: &'a mut HashMap<u32, Vec<u32>>,
     row_entries: &'a mut HashMap<(String, u32), Vec<u32>>,
     entry_paths: &'a mut HashMap<u32, Vec<usize>>,
+    entry_positions: &'a mut HashMap<u32, u32>,
 }
 
 fn index_groups<'a>(
@@ -521,8 +706,9 @@ fn index_groups<'a>(
         } else {
             None
         };
-        for entry in &group.entries {
+        for (position, entry) in group.entries.iter().enumerate() {
             index.entry_paths.insert(entry.id, group_path.clone());
+            index.entry_positions.insert(entry.id, position as u32);
             if let Some(number) = entry.number {
                 for material in &entry.materials {
                     push_unique(
@@ -595,6 +781,23 @@ fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
     }
 }
 
+/// 朗读段落按标识索引，避免每行都线性扫描整份文稿。
+pub(crate) fn segment_at<'a>(
+    job: &'a Job,
+    slots: &HashMap<u32, usize>,
+    id: u32,
+) -> Option<&'a Segment> {
+    job.manuscript.segments.get(*slots.get(&id)?)
+}
+
+pub(crate) fn clip_at<'a>(
+    job: &'a Job,
+    slots: &HashMap<u32, usize>,
+    id: u32,
+) -> Option<&'a AudioClip> {
+    job.audio.get(*slots.get(&id)?)
+}
+
 fn first_entry<'a>(group: &'a ReviewGroup, path: &mut Vec<usize>) -> Option<&'a ReviewEntry> {
     if let Some(entry) = group.entries.first() {
         return Some(entry);
@@ -607,17 +810,6 @@ fn first_entry<'a>(group: &'a ReviewGroup, path: &mut Vec<usize>) -> Option<&'a 
         path.pop();
     }
     None
-}
-
-fn path_to(groups: &[ReviewGroup], id: u32, path: &mut Vec<usize>) -> bool {
-    for (index, group) in groups.iter().enumerate() {
-        path.push(index);
-        if group.entries.iter().any(|entry| entry.id == id) || path_to(&group.groups, id, path) {
-            return true;
-        }
-        path.pop();
-    }
-    false
 }
 
 #[cfg(test)]
@@ -710,19 +902,55 @@ mod tests {
         assert_eq!(model.figure_entries(3), [1]);
         assert_eq!(model.entry(2).unwrap().number, Some(2));
     }
+
+    #[test]
+    fn entry_lookup_uses_the_indexed_group_and_position() {
+        let entry = |id| ReviewEntry {
+            id,
+            sheet_row: Some(id),
+            ..Default::default()
+        };
+        let review = ManuscriptReview::new(
+            ReviewKind::Vocabulary,
+            vec![
+                ReviewGroup {
+                    title: "Words".into(),
+                    entries: vec![entry(3), entry(1), entry(2)],
+                    groups: vec![ReviewGroup {
+                        title: "More".into(),
+                        entries: vec![entry(9)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ReviewGroup {
+                    title: "Other".into(),
+                    entries: vec![entry(7)],
+                    ..Default::default()
+                },
+            ],
+        );
+        let model = ReviewModel::new(&review);
+        for id in [1, 2, 3, 7, 9] {
+            assert_eq!(model.entry(id).map(|entry| entry.id), Some(id));
+        }
+        assert!(model.entry(4).is_none());
+        assert_eq!(model.entry_ids(), [1, 2, 3, 7, 9]);
+        assert_eq!(model.sheet_entry_ids("Words"), [1, 2, 3, 9]);
+        assert_eq!(model.sheet_entry_ids("Other"), [7]);
+        assert!(model.sheet_entry_ids("Missing").is_empty());
+    }
 }
 
 impl Desktop {
     pub fn review_group(&mut self, path: Vec<usize>, cx: &mut Context<Self>) {
         self.review.select_group(path);
         self.sync_review_material(cx);
-        self.load_review_images(cx);
     }
 
     pub fn review_entry(&mut self, id: u32, cx: &mut Context<Self>) {
         self.review.reset_detail();
         self.select_review_entry(id, cx);
-        self.load_review_images(cx);
     }
 
     pub fn review_entry_from_source(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -741,7 +969,6 @@ impl Desktop {
                 self.show_review_source(None, cx);
             }
         }
-        self.load_review_images(cx);
     }
 
     pub fn choose_cited_paragraph(
@@ -781,7 +1008,6 @@ impl Desktop {
         }
         self.review.result_scroll.set_offset(point(px(0.), px(0.)));
         self.review.reveal_result = true;
-        self.load_review_images(cx);
         cx.notify();
     }
 
@@ -832,9 +1058,8 @@ impl Desktop {
     }
 
     fn select_review_entry(&mut self, id: u32, cx: &mut Context<Self>) {
-        let mut path = Vec::new();
         if let Some(model) = self.review.model.as_ref()
-            && path_to(&model.document.groups, id, &mut path)
+            && let Some(path) = model.entry_paths.get(&id).cloned()
         {
             self.review.path = path;
             self.review.entry = Some(id);
@@ -859,11 +1084,10 @@ impl Desktop {
                 .find(|item| Some(item.segment_id) == self.selected);
             material
                 .or_else(|| {
-                    let audio = self.job.as_ref()?.audio.as_slice();
                     entry
                         .materials
                         .iter()
-                        .find(|item| audio.iter().any(|clip| clip.segment_id == item.segment_id))
+                        .find(|item| self.review.audio_slots.contains_key(&item.segment_id))
                 })
                 .or_else(|| entry.materials.first())
                 .map(|item| item.segment_id)
@@ -899,8 +1123,8 @@ impl Desktop {
         self.review.pending_page = None;
         self.review.result_scroll.set_offset(point(px(0.), px(0.)));
         self.review.reveal_result = true;
+        self.ensure_review_layout(cx);
         self.scroll_review_source(cx);
-        self.load_review_images(cx);
         cx.notify();
     }
 
@@ -915,8 +1139,8 @@ impl Desktop {
         self.review.reveal_sheet_row = true;
         self.review.result_scroll.set_offset(point(px(0.), px(0.)));
         self.review.reveal_result = true;
+        self.ensure_review_layout(cx);
         self.scroll_review_source(cx);
-        self.load_review_images(cx);
         cx.notify();
     }
 
@@ -973,7 +1197,7 @@ impl Desktop {
         };
         let next = self
             .selected
-            .filter(|id| job.audio.iter().any(|clip| clip.segment_id == *id))
+            .filter(|id| self.review.audio_slots.contains_key(id))
             .or_else(|| job.audio.first().map(|clip| clip.segment_id));
         self.review.reset_detail();
         self.review.audio_open = true;
@@ -991,18 +1215,10 @@ impl Desktop {
         if let Some(render) = &model.document.render
             && !render.pages.is_empty()
         {
-            let target = render.pages.iter().enumerate().find_map(|(page, layout)| {
-                layout
-                    .blocks
-                    .iter()
-                    .find(|block| {
-                        self.review
-                            .cites_word_block(block.paragraph, block.figure_id)
-                    })
-                    .map(|block| (page, block.clone()))
-            });
-            if let Some((page, block)) = target {
-                self.review.reveal_word_block(page, block);
+            if let Some((page, block)) =
+                model.first_word_citation(self.review.source, self.review.source_figure)
+            {
+                self.review.reveal_word_block(page, block.clone());
             }
             return;
         }
@@ -1025,10 +1241,14 @@ impl Desktop {
                     _ => self.review.source.is_some_and(|span| block.overlaps(span)),
                 })
             });
+        // 列表可能还没按新路径重建；等下一帧渲染时再定位。
         if let Some(index) = index {
-            self.review.detail_scroll.scroll_to_item(index + 1);
+            self.review.pending_source_reveal = Some(index);
         } else {
-            self.review.detail_scroll.set_offset(point(px(0.), px(0.)));
+            self.review.source_list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
         }
         cx.notify();
     }
@@ -1045,41 +1265,7 @@ impl Desktop {
         }
     }
 
-    pub(super) fn ensure_review_page(&mut self, index: usize, cx: &mut Context<Self>) {
-        let page = index as u32 + 1;
-        if let Some(asset) = self.review.page_images.get(&page)
-            && !matches!(
-                asset,
-                FigureAsset::Missing(failed) if failed.elapsed() >= Duration::from_secs(2)
-            )
-        {
-            return;
-        }
-        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
-            return;
-        };
-        let job_id = job.id;
-        self.review.page_images.insert(page, FigureAsset::Loading);
-        Self::request(
-            cx,
-            move || client.review_page(job_id, page),
-            move |this, result, cx| {
-                if this.job.as_ref().is_some_and(|job| job.id == job_id) {
-                    let image = match result {
-                        Ok(image) => FigureAsset::Ready(crate::components::image_frame(image)),
-                        Err(error) => {
-                            eprintln!("加载原文页图失败：{error:#}");
-                            FigureAsset::Missing(Instant::now())
-                        }
-                    };
-                    this.review.page_images.insert(page, image);
-                    cx.notify();
-                }
-            },
-        );
-    }
-
-    pub fn load_review_images(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_review_layout(&mut self, cx: &mut Context<Self>) {
         let (Some(client), Some(job), Some(model)) = (
             self.client.clone(),
             self.job.as_ref(),
@@ -1087,59 +1273,37 @@ impl Desktop {
         ) else {
             return;
         };
-        let job_id = job.id;
-        let visible_span = self
-            .review
-            .source
-            .or_else(|| model.source_scope(&self.review.path));
-        let entry = model.group(&self.review.path).and_then(|group| {
-            group
-                .entries
-                .iter()
-                .find(|entry| Some(entry.id) == self.review.entry)
-        });
-        for figure in &model.document.figures {
-            let ReviewFigureContent::Image { format } = figure.content else {
-                continue;
-            };
-            let in_current_view = visible_span.is_some_and(|span| {
-                span.first <= figure.source.last && figure.source.first <= span.last
-            }) || (visible_span.is_none()
-                && self.review.source.is_none()
-                && self.review.source_sheet.is_none()
-                && entry.is_some_and(|entry| entry.figure_ids.contains(&figure.id)));
-            if !in_current_view {
-                continue;
-            }
-            if let Some(asset) = self.review.gallery.get(&figure.id)
-                && !matches!(
-                    asset,
-                    FigureAsset::Missing(failed) if failed.elapsed() >= Duration::from_secs(2)
-                )
-            {
-                continue;
-            }
-            let figure_id = figure.id;
-            self.review.gallery.insert(figure_id, FigureAsset::Loading);
-            let client = client.clone();
-            Self::request(
-                cx,
-                move || client.review_image(job_id, figure_id, format),
-                move |this, result, cx| {
-                    if this.job.as_ref().is_some_and(|job| job.id == job_id) {
-                        let image = match result {
-                            Ok(image) => FigureAsset::Ready(crate::components::image_frame(image)),
-                            Err(error) => {
-                                eprintln!("加载配图失败：{error:#}");
-                                FigureAsset::Missing(Instant::now())
-                            }
-                        };
-                        this.review.gallery.insert(figure_id, image);
-                        cx.notify();
-                    }
-                },
-            );
+        if matches!(self.review.layout, LayoutLoad::Loading | LayoutLoad::Ready)
+            || model.document.render.is_some()
+            || !model.document.paragraphs.is_empty()
+            || !model.document.rows.is_empty()
+        {
+            return;
         }
+        let id = job.id;
+        let revision = self.review_revision;
+        self.review.layout = LayoutLoad::Loading;
+        Self::request(
+            cx,
+            move || client.review_layout(id),
+            move |this, result, cx| {
+                if this.review_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(layout) => {
+                        this.review.set_layout(layout);
+                        if this.review.source_open {
+                            this.scroll_review_source(cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.review.layout = LayoutLoad::Failed;
+                        eprintln!("读取原文版式失败：{error:#}");
+                    }
+                }
+            },
+        );
     }
 }
 

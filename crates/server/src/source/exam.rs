@@ -67,6 +67,10 @@ pub(super) fn is_paper_title(text: &str) -> bool {
             .any(|title| text.contains(title))
 }
 
+pub(crate) fn paper_template_section(name: &str) -> Option<Major> {
+    headings::template_section(name)
+}
+
 pub(super) fn parse(
     docx: &Docx,
     title: &str,

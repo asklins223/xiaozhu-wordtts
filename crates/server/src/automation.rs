@@ -1,8 +1,14 @@
+pub(super) mod model;
+mod suggestions;
+pub(super) mod workflow;
+
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use regex::Regex;
-use wordtts_protocol::{AutomationAssessment, AutomationFact, EntryKind, Job, ReviewKind};
+use wordtts_protocol::{
+    AutomationAssessment, AutomationFact, EntryKind, Job, PaperSection, ReviewKind,
+};
 
 pub fn assess(job: &Job) -> AutomationAssessment {
     let entry_kind = job
@@ -110,7 +116,24 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
         ["听说测试", "听说考试", "听说试卷"]
             .iter()
             .any(|marker| title.contains(marker))
-    });
+    }) || (headings.clone().any(|title| title.contains("综合套卷"))
+        && review.groups.iter().all(|suite| {
+            suite
+                .groups
+                .iter()
+                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
+                .map(|group| {
+                    group
+                        .paper_section
+                        .filter(|section| *section != PaperSection::Other)
+                })
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|sections| {
+                    sections
+                        .first()
+                        .is_some_and(|first| sections.iter().any(|section| section != first))
+                })
+        }));
     let named_practice = headings.clone().any(|title| title.contains("专项"));
     let mixed_suite = suite_types.iter().any(|types| types.len() > 1);
     let category = if mixed_suite {
@@ -149,44 +172,65 @@ fn roles_len(job: &Job) -> usize {
 }
 
 fn add_metadata_facts(text: &str, facts: &mut Vec<AutomationFact>) {
-    if let Some(value) = extract_grade(text) {
+    let text = text
+        .chars()
+        .map(|character| match character {
+            '！'..='～' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
+            '_' | '\u{3000}' => ' ',
+            _ => character,
+        })
+        .collect::<String>();
+    if let Some(value) = extract_grade(&text) {
         facts.push(fact("entry.grade", value, 90, "filename_or_title"));
     }
-    if let Some(value) = extract_volume(text) {
+    if let Some(value) = extract_volume(&text) {
         facts.push(fact("entry.volume", value, 90, "filename_or_title"));
     }
-    if let Some(value) = extract_unit(text) {
+    if let Some(value) = extract_unit(&text) {
         facts.push(fact("entry.unit", value, 90, "filename_or_title"));
     }
-    if let Some(value) = extract_year(text) {
+    if let Some(value) = extract_year(&text) {
         facts.push(fact("entry.year", value, 95, "filename_or_title"));
     }
 }
 
-fn extract_grade(text: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    for (marker, grade) in [
-        ("G7", "七年级"),
-        ("G8", "八年级"),
-        ("G9", "九年级"),
-        ("七年级", "七年级"),
-        ("八年级", "八年级"),
-        ("九年级", "九年级"),
-        ("初一", "七年级"),
-        ("初二", "八年级"),
-        ("初三", "九年级"),
-        ("七上", "七年级"),
-        ("七下", "七年级"),
-        ("八上", "八年级"),
-        ("八下", "八年级"),
-        ("九上", "九年级"),
-        ("九下", "九年级"),
-    ] {
-        if upper.contains(marker) {
-            return Some(grade.to_owned());
+fn extract_grade(text: &str) -> Option<&str> {
+    const GRADES: [&str; 12] = [
+        "一年级",
+        "二年级",
+        "三年级",
+        "四年级",
+        "五年级",
+        "六年级",
+        "七年级",
+        "八年级",
+        "九年级",
+        "高一",
+        "高二",
+        "高三",
+    ];
+    static GRADE: OnceLock<Regex> = OnceLock::new();
+    let regex = GRADE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?-u:\b)g(?:rade\s+)?(?P<code>[0-9]{1,2})(?-u:\b)",
+            r"|(?-u:\b)(?P<number>[0-9]{1,2})\s*年级",
+            r"|[一二三四五六七八九]年级|[初高][一二三]|[七八九][上下]",
+        ))
+        .unwrap()
+    });
+    unique_value(regex.captures_iter(text).filter_map(|capture| {
+        if let Some(number) = capture.name("code").or_else(|| capture.name("number")) {
+            let index = number.as_str().parse::<usize>().ok()?.checked_sub(1)?;
+            return GRADES.get(index).copied();
         }
-    }
-    None
+        let label = capture.get(0)?.as_str();
+        Some(match label {
+            "初一" | "七上" | "七下" => "七年级",
+            "初二" | "八上" | "八下" => "八年级",
+            "初三" | "九上" | "九下" => "九年级",
+            _ => label,
+        })
+    }))
 }
 
 fn extract_volume(text: &str) -> Option<String> {
@@ -218,13 +262,15 @@ fn extract_unit(text: &str) -> Option<String> {
         .map(|value| value.as_str().to_owned())
 }
 
-fn extract_year(text: &str) -> Option<String> {
+fn extract_year(text: &str) -> Option<&str> {
     static YEAR: OnceLock<Regex> = OnceLock::new();
-    let regex = YEAR.get_or_init(|| Regex::new(r"(20\d{2})年?").unwrap());
-    regex
-        .captures(text)
-        .and_then(|captures| captures.get(1))
-        .map(|value| value.as_str().to_owned())
+    let regex = YEAR.get_or_init(|| Regex::new(r"(?-u:\b)20[0-9]{2}(?-u:\b)").unwrap());
+    unique_value(regex.find_iter(text).map(|value| value.as_str()))
+}
+
+fn unique_value<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
 }
 
 fn fact(key: &str, value: impl Into<String>, confidence: u8, source: &str) -> AutomationFact {
@@ -273,6 +319,7 @@ mod tests {
             voice_snapshot: Vec::new(),
             generation: 0,
             generation_paused: false,
+            generation_stopped: false,
             audio: Vec::new(),
             error: None,
         }
@@ -346,6 +393,68 @@ mod tests {
             fact_value(&assessment, "entry.paper_category"),
             Some(("listening_exam", 95))
         );
+    }
+
+    #[test]
+    fn recognizes_composite_papers_only_when_the_parsed_question_types_agree() {
+        let mut review = ManuscriptReview::new(
+            ReviewKind::Paper,
+            vec![ReviewGroup {
+                title: "第1套".into(),
+                groups: [
+                    ("模仿朗读", PaperSection::Imitation),
+                    ("信息获取", PaperSection::InfoAcquisition),
+                ]
+                .into_iter()
+                .map(|(title, section)| ReviewGroup {
+                    title: title.into(),
+                    paper_section: Some(section),
+                    entries: vec![ReviewEntry::default()],
+                    ..Default::default()
+                })
+                .collect(),
+                ..Default::default()
+            }],
+        );
+        let check = |review| {
+            assess(&job(
+                "2028年八年级英语",
+                "2028年八年级英语综合套卷.docx",
+                Some(review),
+            ))
+        };
+        assert_eq!(
+            fact_value(&check(review.clone()), "entry.paper_category"),
+            Some(("listening_exam", 95))
+        );
+        review.groups[0].groups[1].paper_section = Some(PaperSection::Other);
+        assert_eq!(
+            fact_value(&check(review), "entry.paper_category"),
+            Some(("listening_exam", 60))
+        );
+    }
+
+    #[test]
+    fn accepts_standard_grade_formats_and_leaves_conflicting_metadata_unset() {
+        let assessment = assess(&job(
+            "２０２８年英语 ６ 年级质检",
+            "练习_2028_Grade 6.docx",
+            None,
+        ));
+        assert_eq!(fact_value(&assessment, "entry.grade"), Some(("六年级", 90)));
+        assert_eq!(fact_value(&assessment, "entry.year"), Some(("2028", 95)));
+
+        let assessment = assess(&job("2028年九年级", "2029年初二.docx", None));
+        assert!(fact_value(&assessment, "entry.grade").is_none());
+        assert!(fact_value(&assessment, "entry.year").is_none());
+
+        let assessment = assess(&job("G70 教室活动", "转存号20280516.docx", None));
+        assert!(fact_value(&assessment, "entry.grade").is_none());
+        assert!(fact_value(&assessment, "entry.year").is_none());
+
+        let assessment = assess(&job("英语课堂小测", "课堂小测_2028_Grade 6.docx", None));
+        assert_eq!(fact_value(&assessment, "entry.grade"), Some(("六年级", 90)));
+        assert_eq!(fact_value(&assessment, "entry.year"), Some(("2028", 95)));
     }
 
     #[test]

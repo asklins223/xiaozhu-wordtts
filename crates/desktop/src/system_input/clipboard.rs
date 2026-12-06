@@ -10,6 +10,7 @@ use wordtts_protocol::{
 
 use super::{ClassificationField, SystemInput};
 use crate::Desktop;
+use crate::app::config_clipboard::{ConfigCopy, TaskClipboard};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum InputCopy {
@@ -20,7 +21,7 @@ pub(crate) enum InputCopy {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "wordtts_entry_config", rename_all = "snake_case")]
-enum ClipboardConfig {
+pub(crate) enum EntryClipboardConfig {
     Paper {
         config: PaperConfig,
     },
@@ -30,16 +31,38 @@ enum ClipboardConfig {
     },
 }
 
-impl ClipboardConfig {
-    fn from_plan(plan: &SystemInputPlan) -> Self {
+impl EntryClipboardConfig {
+    pub(crate) fn from_plan(plan: &SystemInputPlan) -> Self {
         match &plan.config {
             SystemInputConfig::Paper(config) => Self::Paper {
                 config: config.clone(),
             },
-            SystemInputConfig::Textbook(config) => Self::Textbook {
-                config: config.clone(),
-                source_records: record_titles(&plan.units),
-            },
+            SystemInputConfig::Textbook(config) => Self::textbook(config, &plan.units),
+        }
+    }
+
+    fn textbook(config: &TextbookConfig, units: &[EntryUnit]) -> Self {
+        Self::Textbook {
+            config: config.clone(),
+            source_records: record_titles(units),
+        }
+    }
+
+    fn from_clipboard(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Clipboard {
+            Entry(EntryClipboardConfig),
+            Task(TaskClipboard),
+        }
+
+        match serde_json::from_str(text).context("剪贴板里没有有效的 WordTTS 录入配置")?
+        {
+            Clipboard::Entry(config)
+            | Clipboard::Task(TaskClipboard::Task { entry: config, .. }) => Ok(config),
+            Clipboard::Task(TaskClipboard::Voice { .. }) => {
+                bail!("剪贴板里只有音色配置，请先复制录入配置或全部配置")
+            }
         }
     }
 }
@@ -52,14 +75,34 @@ fn record_titles(units: &[EntryUnit]) -> BTreeMap<String, String> {
 }
 
 impl Desktop {
+    pub(crate) fn copy_system_input_setup(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.system_input.setup_issue().is_some() {
+            return;
+        }
+        let config = match self.system_input.kind {
+            EntryKind::Paper => EntryClipboardConfig::Paper {
+                config: self.system_input.paper.clone(),
+            },
+            EntryKind::Textbook => {
+                let Some(draft) = &self.system_input.textbook else {
+                    return;
+                };
+                EntryClipboardConfig::textbook(&draft.config, &draft.units)
+            }
+        };
+        self.copy_entry_config(config, cx);
+    }
+
     pub(crate) fn copy_system_input_result(&mut self, target: InputCopy, cx: &mut Context<Self>) {
         let Some(state) = &self.system_input.state else {
             return;
         };
         let plan = &state.plan;
         let result = match &target {
-            InputCopy::Config => serde_json::to_string_pretty(&ClipboardConfig::from_plan(plan))
-                .context("无法复制本次录入配置"),
+            InputCopy::Config => {
+                self.copy_entry_config(EntryClipboardConfig::from_plan(plan), cx);
+                return;
+            }
             InputCopy::Names => Ok(plan
                 .units
                 .iter()
@@ -86,6 +129,14 @@ impl Desktop {
         cx.notify();
     }
 
+    fn copy_entry_config(&mut self, config: EntryClipboardConfig, cx: &mut Context<Self>) {
+        match serde_json::to_string_pretty(&config) {
+            Ok(value) => self.write_config_to_clipboard(ConfigCopy::Entry, value, cx),
+            Err(_) => self.system_input.error = Some("无法复制本次录入配置，请重试".into()),
+        }
+        cx.notify();
+    }
+
     pub(crate) fn import_system_input_from_clipboard(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() || !self.finish_active_field(cx) {
             return;
@@ -94,16 +145,20 @@ impl Desktop {
             .read_from_clipboard()
             .and_then(|item| item.text())
             .filter(|value| !value.trim().is_empty())
-            .context("剪贴板为空。请先在录入结果中复制配置")
-            .and_then(|value| {
-                serde_json::from_str(&value).context("剪贴板里没有有效的 WordTTS 录入配置")
-            })
+            .context("剪贴板为空，请先复制录入配置或全部配置")
+            .and_then(|value| EntryClipboardConfig::from_clipboard(&value))
             .and_then(|config| self.system_input.import_config(config));
         match result {
             Ok(()) => {
                 self.system_input.error = None;
                 self.system_input.expanded_catalog = None;
                 self.system_input.config_imported = true;
+                let field = if self.system_input.kind == EntryKind::Paper {
+                    "paper:category"
+                } else {
+                    "textbook:clipboard"
+                };
+                self.persist_input_choice(field, cx);
                 self.system_input.paper_setup.details_open = false;
                 self.system_input
                     .setup_scroll
@@ -119,9 +174,9 @@ impl Desktop {
 }
 
 impl SystemInput {
-    fn import_config(&mut self, clipboard: ClipboardConfig) -> Result<()> {
+    fn import_config(&mut self, clipboard: EntryClipboardConfig) -> Result<()> {
         match (self.kind, clipboard) {
-            (EntryKind::Paper, ClipboardConfig::Paper { config }) => {
+            (EntryKind::Paper, EntryClipboardConfig::Paper { config }) => {
                 ensure!(
                     !self.paper_setup.category_from_document
                         || self.paper.category == config.category,
@@ -157,7 +212,7 @@ impl SystemInput {
             }
             (
                 EntryKind::Textbook,
-                ClipboardConfig::Textbook {
+                EntryClipboardConfig::Textbook {
                     config,
                     source_records,
                 },
@@ -326,6 +381,7 @@ mod tests {
             units: vec![unit("0", "原文第一套"), unit("1", "原文第二套")],
             audio_revision: 0,
             payload_hash: String::new(),
+            unit_payloads: Default::default(),
         };
         assert_eq!(
             plan.searchable_name(&plan.units[1]).as_deref(),
@@ -336,9 +392,9 @@ mod tests {
             plan.searchable_name(&plan.units[0]).as_deref(),
             Some("平台检索用名称")
         );
-        let copied = serde_json::to_string(&ClipboardConfig::from_plan(&plan))?;
+        let copied = serde_json::to_string(&EntryClipboardConfig::from_plan(&plan))?;
         assert!(input.paper_category_needs_confirmation());
-        input.import_config(serde_json::from_str(&copied)?)?;
+        input.import_config(EntryClipboardConfig::from_clipboard(&copied)?)?;
         assert_eq!(input.paper, config);
         assert!(!input.paper_category_needs_confirmation());
 
@@ -351,7 +407,7 @@ mod tests {
         };
         assert!(
             input
-                .import_config(ClipboardConfig::Paper {
+                .import_config(EntryClipboardConfig::Paper {
                     config: wrong_category
                 })
                 .is_err()
@@ -364,7 +420,7 @@ mod tests {
         };
         assert!(
             input
-                .import_config(ClipboardConfig::Paper { config: invalid })
+                .import_config(EntryClipboardConfig::Paper { config: invalid })
                 .is_err()
         );
         assert_eq!(input.paper, config);
@@ -420,17 +476,21 @@ mod tests {
             units: draft.units.clone(),
             audio_revision: 0,
             payload_hash: String::new(),
+            unit_payloads: Default::default(),
         };
         assert_eq!(
             plan.searchable_name(&plan.units[0]).as_deref(),
             Some("复习句子")
         );
-        let mut imported = ClipboardConfig::from_plan(&plan);
-        if let ClipboardConfig::Textbook { config, .. } = &mut imported {
+        let mut imported = EntryClipboardConfig::from_plan(&plan);
+        if let EntryClipboardConfig::Textbook { config, .. } = &mut imported {
             config.units.reverse();
         }
-        let copied = serde_json::to_string(&imported)?;
-        input.import_config(serde_json::from_str(&copied)?)?;
+        let copied = serde_json::to_string(&TaskClipboard::Task {
+            voice: Default::default(),
+            entry: imported,
+        })?;
+        input.import_config(EntryClipboardConfig::from_clipboard(&copied)?)?;
         config.units[0].form = TextbookForm::RolePlay;
         assert_eq!(input.textbook.as_ref().unwrap().config, config);
         assert!(input.book_overrides[1].contains(&ClassificationField::Unit));
@@ -439,7 +499,7 @@ mod tests {
         other.insert("0/1".into(), "另一篇原文".into());
         assert!(
             input
-                .import_config(ClipboardConfig::Textbook {
+                .import_config(EntryClipboardConfig::Textbook {
                     config: TextbookConfig::default(),
                     source_records: other,
                 })

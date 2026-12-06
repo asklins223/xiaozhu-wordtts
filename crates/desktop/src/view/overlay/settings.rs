@@ -138,6 +138,7 @@ impl Desktop {
     fn settings_resources(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
         let status = self.extensions.clone();
         let asr = status.as_ref().map(|status| &status.asr);
+        let model = status.as_ref().map(|status| &status.automation_model);
         let browser = status.as_ref().map(|status| &status.browser);
         let cache = status.as_ref().map(|status| &status.voice_cache);
 
@@ -170,6 +171,21 @@ impl Desktop {
                     },
                 )
             });
+        let model_action = model.map(|entry| {
+            self.control(
+                "settings-automation-model",
+                if entry.installed {
+                    "重新导入"
+                } else {
+                    "导入模型"
+                },
+                Tone::Secondary,
+                !self.settings_resource_request,
+                palette,
+                cx,
+                |this, _, cx| this.choose_automation_model(cx),
+            )
+        });
         let browser_action = self.control(
             "settings-browser-refresh",
             "重新检测",
@@ -236,6 +252,13 @@ impl Desktop {
             .children(asr_error.map(|error| caption(error, palette.error).px(px(12.)).pb(px(8.))))
             .children(progress)
             .child(resource(
+                "离线建议模型",
+                availability(model, "已导入", "未导入", self.settings_resource_request),
+                "导入本机模型文件后可识别角色音色和录入字段".into(),
+                model_action,
+                palette,
+            ))
+            .child(resource(
                 "录入浏览器",
                 availability(browser, "可用", "未找到", self.settings_resource_request),
                 browser_name.unwrap_or_else(|| "Chrome、Edge 或 Chromium".to_owned()),
@@ -298,7 +321,11 @@ impl Desktop {
                 )
                 .child(
                     caption(
-                        format!("本机占用 {:.1} MB", data.bytes as f64 / 1_048_576.0),
+                        format!(
+                            "{} 条自动执行与人工选择记录 · 本机采集 {:.1} MB",
+                            data.automation_events,
+                            data.bytes as f64 / 1_048_576.0
+                        ),
                         palette.muted,
                     )
                     .px(px(12.))

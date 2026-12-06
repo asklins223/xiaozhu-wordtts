@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use wordtts_protocol::{
@@ -9,6 +9,7 @@ use wordtts_protocol::{
 
 use super::hash_bytes;
 
+pub(super) mod replan;
 mod textbook;
 
 // 佛山「模仿朗读」专项模板固定为一张录音题卡。
@@ -34,13 +35,48 @@ pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInpu
         _ => anyhow::bail!("录入类型与配置不一致"),
     };
     let audio_revision = job.generation;
-    let payload = serde_json::to_vec(&(request.kind, &config, &units, audio_revision))?;
+    // The originating document of a job is immutable. A unit changes if its
+    // target values, source segment selection, or accepted audio files change.
+    let audio: HashMap<_, _> = job
+        .audio
+        .iter()
+        .map(|clip| (clip.segment_id, (clip.sha256.as_deref(), clip.bytes)))
+        .collect();
+    let mut unit_payloads = BTreeMap::new();
+    for unit in &units {
+        let target = match &config {
+            SystemInputConfig::Paper(paper) => {
+                let mut paper = paper.clone();
+                if units.len() > 1 {
+                    paper.name = format!("{} · {}", paper.name, unit.title);
+                }
+                serde_json::to_value(paper)?
+            }
+            SystemInputConfig::Textbook(textbook) => {
+                let record = textbook
+                    .units
+                    .iter()
+                    .find(|record| record.unit_id == unit.id)
+                    .context("课文录入计划缺少单元")?;
+                let mut record = record.clone();
+                if record.classification.is_none() {
+                    record.classification = Some(textbook.classification.clone());
+                }
+                serde_json::to_value(record)?
+            }
+        };
+        let clips: Vec<_> = unit.segment_ids.iter().map(|id| audio.get(id)).collect();
+        let payload = serde_json::to_vec(&(request.kind, unit, target, clips))?;
+        unit_payloads.insert(unit.id.clone(), hash_bytes(&payload));
+    }
+    let payload = serde_json::to_vec(&(request.kind, &unit_payloads, audio_revision))?;
     Ok(SystemInputPlan {
         kind: request.kind,
         config,
         units,
         audio_revision,
         payload_hash: hash_bytes(&payload),
+        unit_payloads,
     })
 }
 

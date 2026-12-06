@@ -47,6 +47,10 @@ fn imports_existing_audio_and_saves_mp3_without_review() -> Result<()> {
     damaged[0] ^= 0xff;
     fs::write(&clip_path, &damaged)?;
     assert_eq!(
+        server.get(&format!("/jobs/{}/export", job.id))?.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
         server
             .post(
                 &format!("/jobs/{}/accept", job.id),
@@ -57,7 +61,7 @@ fn imports_existing_audio_and_saves_mp3_without_review() -> Result<()> {
             .status(),
         StatusCode::CONFLICT
     );
-    fs::write(&clip_path, original)?;
+    fs::write(&clip_path, &original)?;
 
     let accepted: Job = json(server.post(
         &format!("/jobs/{}/accept", job.id),
@@ -82,7 +86,7 @@ fn imports_existing_audio_and_saves_mp3_without_review() -> Result<()> {
     draft.config.units[0].name_zh = "测试课文".into();
     draft.config.units[0].name_en = "Test text".into();
     draft.config.units[0].lesson = "第一课时".into();
-    let input: wordtts_protocol::SystemInputState = json(server.post(
+    let mut input: wordtts_protocol::SystemInputState = json(server.post(
         &format!("/jobs/{}/system-input", job.id),
         &SystemInputRequest {
             expected_version: accepted.version,
@@ -97,6 +101,33 @@ fn imports_existing_audio_and_saves_mp3_without_review() -> Result<()> {
         wordtts_protocol::InputUnitStatus::Pending
     );
     assert!(!input.plan.payload_hash.is_empty());
+
+    let status = || -> Result<wordtts_protocol::CollectionStatus> {
+        json(server.get("/collection/status")?)
+    };
+    assert_eq!(status()?.eligible, 0);
+    input.status = wordtts_protocol::InputRunStatus::Succeeded;
+    input.units[0].status = wordtts_protocol::InputUnitStatus::Confirmed;
+    input.units[0].receipt = Some(wordtts_protocol::EntryReceipt {
+        external_record_id: "fixture-id".into(),
+        canonical_key: "fixture-key".into(),
+        evidence_hash: "fixture-hash".into(),
+        verified_at: 1,
+        manual: false,
+    });
+    let input_path = clip_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("system-input.json");
+    fs::write(input_path, serde_json::to_vec(&input)?)?;
+    assert_eq!(status()?.eligible, 1);
+    assert_eq!(status()?.eligible, 1);
+    fs::write(&clip_path, damaged)?;
+    assert_eq!(status()?.eligible, 0);
+    fs::write(&clip_path, original)?;
+    assert_eq!(status()?.eligible, 1);
     Ok(())
 }
 
@@ -168,7 +199,7 @@ fn reports_unmatched_segments_without_installing_a_model() -> Result<()> {
     Ok(())
 }
 
-fn finished_import(
+pub(super) fn finished_import(
     server: &Server,
     job: &Job,
     pending: &RecordingImport,
@@ -180,22 +211,50 @@ fn finished_import(
     })
 }
 
-fn start_import(server: &Server, job: &Job, name: &str) -> Result<RecordingImport> {
+pub(super) fn start_import(server: &Server, job: &Job, name: &str) -> Result<RecordingImport> {
+    send_archive(server, job, &test_archive(name)?)
+}
+
+pub(super) fn test_archive(name: &str) -> Result<Vec<u8>> {
+    test_archive_for([name])
+}
+
+fn test_archive_for<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
     let wav = test_wav()?;
     let mut archive = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut archive));
-        zip.start_file(
-            name,
-            zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated),
-        )?;
-        std::io::Write::write_all(&mut zip, &wav)?;
+        for name in names {
+            zip.start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )?;
+            std::io::Write::write_all(&mut zip, &wav)?;
+        }
         zip.start_file("__MACOSX/._1.wav", zip::write::SimpleFileOptions::default())?;
         std::io::Write::write_all(&mut zip, b"AppleDouble metadata")?;
         zip.finish()?;
     }
-    send_archive(server, job, &archive)
+    Ok(archive)
+}
+
+pub(super) fn import_all_recordings(server: &Server, job: &Job) -> Result<RecordingImport> {
+    let names: Vec<_> = job
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+        .map(|segment| {
+            segment.filename_stem.as_ref().map_or_else(
+                || format!("{}.wav", segment.id),
+                |stem| format!("{stem}.wav"),
+            )
+        })
+        .collect();
+    let archive = test_archive_for(names.iter().map(String::as_str))?;
+    let pending = send_archive(server, job, &archive)?;
+    finished_import(server, job, &pending)
 }
 
 fn send_archive(server: &Server, job: &Job, archive: &[u8]) -> Result<RecordingImport> {

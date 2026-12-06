@@ -1,4 +1,6 @@
+pub(crate) mod config_clipboard;
 mod history;
+pub(crate) mod workflow;
 
 use std::path::PathBuf;
 use std::time::Instant;

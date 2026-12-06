@@ -153,6 +153,17 @@ pub struct ReviewDocumentRender {
     pub pages: Vec<ReviewDocumentPage>,
 }
 
+/// 原文段落、分页坐标和工作表单元格按需读取。
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ReviewLayout {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paragraphs: Vec<ReviewParagraph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<ReviewTableRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<ReviewDocumentRender>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ManuscriptReview {
     pub kind: ReviewKind,
@@ -243,10 +254,6 @@ pub struct ReviewEntry {
     pub number: Option<u16>,
     #[serde(default)]
     pub inferred_number: bool,
-    #[serde(default)]
-    pub number_confirmed: bool,
-    #[serde(default)]
-    pub content_confirmed: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

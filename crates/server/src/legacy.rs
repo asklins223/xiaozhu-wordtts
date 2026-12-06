@@ -110,6 +110,7 @@ pub fn import_session(session: &Path, root: &Path) -> Result<Uuid> {
         voice_snapshot: Vec::new(),
         generation: 0,
         generation_paused: false,
+        generation_stopped: false,
         audio: Vec::new(),
         error: None,
     };

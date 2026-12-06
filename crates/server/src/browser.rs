@@ -18,8 +18,20 @@ mod lifecycle;
 mod macos_launcher;
 
 use control::ControlFeedback;
+
+#[derive(Debug)]
+pub(crate) struct RateLimited;
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("平台请求已限流（429），请稍后继续")
+    }
+}
+
+impl std::error::Error for RateLimited {}
 pub(crate) use glow::run as run_window_glow;
 use lifecycle::BrowserProcess;
+pub(crate) use lifecycle::BrowserProcess as ManagedProcess;
 pub(crate) use lifecycle::reclaim;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
@@ -797,10 +809,14 @@ impl<'a> Page<'a> {
                 }
                 Some("Network.responseReceived") => {
                     let response = &params["response"];
-                    if let Some(request) = self.cdp.requests.get_mut(request_id)
-                        && (200..300).contains(&response["status"].as_u64().unwrap_or_default())
-                    {
-                        request.response_url = response["url"].as_str().map(str::to_owned);
+                    if let Some(request) = self.cdp.requests.get_mut(request_id) {
+                        let status = response["status"].as_u64().unwrap_or_default();
+                        if status == 429 && response["url"].as_str().is_some_and(&url_matches) {
+                            return Err(RateLimited.into());
+                        }
+                        if (200..300).contains(&status) {
+                            request.response_url = response["url"].as_str().map(str::to_owned);
+                        }
                     }
                 }
                 Some("Network.loadingFinished") => {
@@ -811,6 +827,11 @@ impl<'a> Page<'a> {
                             self.call("Network.getResponseBody", json!({"requestId": request_id}))
                         && let Some(body) = decode_json_body(&result)
                     {
+                        if body["code"].as_u64() == Some(429)
+                            || body["code"].as_str() == Some("429")
+                        {
+                            return Err(RateLimited.into());
+                        }
                         bodies.push((url, body, request.request));
                     }
                 }

@@ -1,8 +1,8 @@
 //! 本机训练数据采集：任务快照、生命周期事件、可用性分级与数据包导出。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
@@ -15,7 +15,10 @@ use wordtts_protocol::{
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::store::{Store, now, read_json, write_json};
+use crate::error::ErrorKind;
+use crate::store::{
+    FileRevision, Store, file_revision, now, read_json, write_cache_json, write_json,
+};
 
 fn root(data: &Path) -> PathBuf {
     data.join("collection")
@@ -29,12 +32,24 @@ fn exports_dir(data: &Path) -> PathBuf {
     root(data).join("exports")
 }
 
-fn events_path(data: &Path) -> PathBuf {
-    root(data).join("events.jsonl")
+const EVENT_FILES: [&str; 2] = ["events.jsonl", "events.1.jsonl"];
+const EVENTS_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct EventLog {
+    count: Option<([Option<FileRevision>; 2], usize)>,
 }
 
-pub fn record_event(data: &Path, kind: &str, payload: Value) -> Result<()> {
+fn record_event(store: &Store, kind: &str, payload: Value) -> Result<()> {
+    let mut log = store.collection_events.lock().unwrap();
+    let data = &store.root;
     fs::create_dir_all(root(data))?;
+    let [path, rotated] = EVENT_FILES.map(|name| root(data).join(name));
+    let before = [file_revision(&path), file_revision(&rotated)];
+    let rotate = fs::metadata(&path).is_ok_and(|meta| meta.len() >= EVENTS_ROTATE_BYTES);
+    if rotate {
+        fs::rename(&path, &rotated)?;
+    }
     let line = json!({
         "at": now(),
         "kind": kind,
@@ -43,9 +58,37 @@ pub fn record_event(data: &Path, kind: &str, payload: Value) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(events_path(data))?;
+        .open(&path)?;
     writeln!(file, "{line}")?;
+    log.count = log
+        .count
+        .filter(|(revisions, _)| !rotate && *revisions == before)
+        .map(|(_, count)| ([file_revision(&path), before[1]], count + 1));
     Ok(())
+}
+
+fn count_events(store: &Store) -> usize {
+    let mut log = store.collection_events.lock().unwrap();
+    let paths = EVENT_FILES.map(|name| root(&store.root).join(name));
+    let revisions = paths.each_ref().map(|path| file_revision(path));
+    if let Some((cached, count)) = log.count
+        && cached == revisions
+    {
+        return count;
+    }
+    let count = paths
+        .iter()
+        .filter_map(|path| fs::File::open(path).ok())
+        .map(|file| {
+            BufReader::new(file)
+                .split(b'\n')
+                .map_while(Result::ok)
+                .filter(|line| line.iter().any(|byte| !byte.is_ascii_whitespace()))
+                .count()
+        })
+        .sum();
+    log.count = Some((revisions, count));
+    count
 }
 
 /// 采集任务快照。重复采集同一任务会覆盖，不累积。
@@ -119,22 +162,31 @@ fn capture_inner(store: &Store, job: &Job) -> Result<()> {
     });
     write_json(&jobs_dir(data).join(format!("{}.json", job.id)), &snapshot)?;
     record_event(
-        data,
+        store,
         "job_snapshot",
         json!({"job": job.id, "stage": job.stage, "segments": job.manuscript.segments.len(), "audio": job.audio.len()}),
     )?;
     Ok(())
 }
 
-/// 可用性分级：eligible（音频齐全且系统录入全部回读确认）、weak（已有解析但未完成）、
-/// quarantine（有错误或没有任何可训练数据）。
-pub fn grade(store: &Store, job: &Job) -> &'static str {
-    let included = job
-        .manuscript
-        .segments
-        .iter()
-        .filter(|segment| segment.included)
-        .count();
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Grade {
+    Eligible,
+    Weak,
+    Quarantine,
+}
+
+fn grade(store: &Store, job: &Job) -> (Grade, Option<CheckedAudio>) {
+    if job.error.is_some()
+        || !job
+            .manuscript
+            .segments
+            .iter()
+            .any(|segment| segment.included)
+    {
+        return (Grade::Quarantine, None);
+    }
     let input_verified = crate::system_input::load(store, job.id)
         .ok()
         .flatten()
@@ -146,19 +198,29 @@ pub fn grade(store: &Store, job: &Job) -> &'static str {
                         && unit.receipt.as_ref().is_some_and(|receipt| !receipt.manual)
                 })
         });
-    if job.error.is_some() || included == 0 {
-        return "quarantine";
-    }
-    if input_verified
-        && audio_complete(store, job)
-        && matches!(job.stage, Stage::Ready | Stage::Accepted)
-    {
-        return "eligible";
+    let mut audio = None;
+    if input_verified && matches!(job.stage, Stage::Ready | Stage::Accepted) {
+        audio = Some(CheckedAudio {
+            generation: job.generation,
+            clips: job
+                .audio
+                .iter()
+                .map(|clip| {
+                    (
+                        clip.segment_id,
+                        file_revision(&store.clip_path(job, clip.segment_id)),
+                    )
+                })
+                .collect(),
+        });
+        if audio_complete(store, job) {
+            return (Grade::Eligible, audio);
+        }
     }
     if job.manuscript.review.is_some() || !job.audio.is_empty() {
-        "weak"
+        (Grade::Weak, audio)
     } else {
-        "quarantine"
+        (Grade::Quarantine, audio)
     }
 }
 
@@ -173,39 +235,115 @@ fn audio_complete(store: &Store, job: &Job) -> bool {
     if included.is_empty() || job.audio.len() != included.len() {
         return false;
     }
-    let mut seen = HashSet::new();
-    job.audio.iter().all(|clip| {
-        if !included.contains(&clip.segment_id) || !seen.insert(clip.segment_id) {
-            return false;
-        }
-        let Some(expected) = clip.sha256.as_deref() else {
-            return false;
-        };
-        fs::read(store.clip_path(job, clip.segment_id))
-            .is_ok_and(|bytes| bytes.len() as u64 == clip.bytes && sha256(&bytes) == expected)
-    })
+    let mut remaining = included;
+    job.audio
+        .iter()
+        .all(|clip| remaining.remove(&clip.segment_id) && crate::jobs::clip_valid(store, job, clip))
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct GradeCache {
+    entries: BTreeMap<Uuid, GradeEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GradeEntry {
+    job_version: u64,
+    job_revision: FileRevision,
+    input_revision: Option<FileRevision>,
+    audio: Option<CheckedAudio>,
+    grade: Grade,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckedAudio {
+    generation: u64,
+    clips: Vec<(u32, Option<FileRevision>)>,
+}
+
+impl CheckedAudio {
+    fn is_current(&self, store: &Store, id: Uuid) -> bool {
+        let directory = store.job_dir(id).join(format!("audio-{}", self.generation));
+        self.clips.iter().all(|(id, revision)| {
+            *revision == file_revision(&directory.join(format!("{id:04}.mp3")))
+        })
+    }
+}
+
+fn grade_cache_path(data: &Path) -> PathBuf {
+    root(data).join("grades.json")
 }
 
 pub fn status(store: &Store) -> Result<CollectionStatus> {
     let data = &store.root;
     let mut status = CollectionStatus::default();
-    for job in store.all_jobs()? {
+    let mut cache = read_json::<GradeCache>(&grade_cache_path(data)).unwrap_or_default();
+    let mut changed = false;
+    let mut present = HashSet::new();
+    for (id, version) in store.job_versions() {
+        let job_revision = file_revision(&store.job_path(id));
+        let input_revision = file_revision(&crate::system_input::state_path(store, id));
+        let cached = cache
+            .entries
+            .get(&id)
+            .filter(|entry| {
+                entry.job_version == version
+                    && job_revision == Some(entry.job_revision)
+                    && entry.input_revision == input_revision
+                    && entry
+                        .audio
+                        .as_ref()
+                        .is_none_or(|audio| audio.is_current(store, id))
+            })
+            .map(|entry| entry.grade);
+        let grade = match cached {
+            Some(grade) => grade,
+            None => {
+                let job = match store.read(id) {
+                    Ok(job) => job,
+                    Err(error) if matches!(error.kind, ErrorKind::NotFound) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let (grade, audio) = grade(store, &job);
+                if let Some(job_revision) = job_revision {
+                    cache.entries.insert(
+                        id,
+                        GradeEntry {
+                            job_version: job.version,
+                            job_revision,
+                            input_revision,
+                            audio,
+                            grade,
+                        },
+                    );
+                    changed = true;
+                }
+                grade
+            }
+        };
+        present.insert(id);
         status.tasks += 1;
-        match grade(store, &job) {
-            "eligible" => status.eligible += 1,
-            "weak" => status.weak += 1,
-            _ => status.quarantine += 1,
+        status.automation_events += crate::automation::workflow::event_count(store, id);
+        match grade {
+            Grade::Eligible => status.eligible += 1,
+            Grade::Weak => status.weak += 1,
+            Grade::Quarantine => status.quarantine += 1,
         }
     }
-    if let Ok(events) = fs::read_to_string(events_path(data)) {
-        status.events = events
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
+    let before = cache.entries.len();
+    cache.entries.retain(|id, _| present.contains(id));
+    if (changed || cache.entries.len() != before)
+        && let Err(error) = fs::create_dir_all(root(data))
+            .map_err(anyhow::Error::from)
+            .and_then(|_| write_cache_json(&grade_cache_path(data), &cache))
+    {
+        eprintln!("无法保存采集分级缓存：{error:#}");
     }
+    status.events = count_events(store);
     status.bytes = directory_size(&root(data));
-    status.exports = export_index(data).len();
-    status.exports_recent = export_index(data).into_iter().rev().take(5).collect();
+    let index = export_index(data);
+    status.exports = index.len();
+    status.exports_recent = index.into_iter().rev().take(5).collect();
     Ok(status)
 }
 
@@ -239,7 +377,7 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
     let id = format!("{}-{}", now(), Uuid::new_v4().simple());
     let zip_path = exports_dir(data).join(format!("{id}.zip"));
     let staged = exports_dir(data).join(format!(".{id}.part"));
-    let file = fs::File::create(&staged)?;
+    let file = crate::store::private_file(&staged)?;
     let result = (|| -> Result<()> {
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -254,15 +392,26 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
                 options,
             )?;
         }
+        let mut training = Vec::new();
         for job in &jobs {
             let prefix = format!("jobs/{}", job.id);
             add_file(
                 &mut zip,
                 &mut manifest,
                 format!("{prefix}/job.json"),
-                &store.job_dir(job.id).join("job.json"),
+                &store.job_path(job.id),
                 options,
             )?;
+            let layout = store.review_layout_path(job.id);
+            if layout.is_file() {
+                add_file(
+                    &mut zip,
+                    &mut manifest,
+                    format!("{prefix}/review-layout.json"),
+                    &layout,
+                    options,
+                )?;
+            }
             let source = store.source_path(job.id, job.manuscript.format);
             add_file(
                 &mut zip,
@@ -271,7 +420,12 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
                 &source,
                 options,
             )?;
-            let input = store.job_dir(job.id).join("system-input.json");
+            let source_sha256 = manifest
+                .last()
+                .and_then(|file| file["sha256"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            let input = crate::system_input::state_path(store, job.id);
             if input.is_file() {
                 add_file(
                     &mut zip,
@@ -280,6 +434,40 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
                     &input,
                     options,
                 )?;
+            }
+            {
+                let _automation = store.automation_write.lock().unwrap();
+                let coverage = crate::automation::workflow::training_coverage(store, job.id)?;
+                let normalized: Vec<String> = job
+                    .manuscript
+                    .segments
+                    .iter()
+                    .map(|segment| {
+                        segment
+                            .text
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect();
+                let source_text_sha256 = sha256(&serde_json::to_vec(&normalized)?);
+                training.push(json!({
+                    "job": job.id,
+                    "source_sha256": source_sha256,
+                    "source_text_sha256": source_text_sha256,
+                    "review_kind": job.manuscript.review.as_ref().map(|review| review.kind),
+                    "grade": grade(store, job).0,
+                    "coverage": coverage,
+                }));
+                for (name, path) in crate::automation::workflow::export_paths(store, job.id)? {
+                    add_file(
+                        &mut zip,
+                        &mut manifest,
+                        format!("{prefix}/{name}"),
+                        &path,
+                        options,
+                    )?;
+                }
             }
             for clip in &job.audio {
                 let path = store.clip_path(job, clip.segment_id);
@@ -295,17 +483,25 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
                 )?;
             }
         }
-        if events_path(data).exists() {
-            add_file(
-                &mut zip,
-                &mut manifest,
-                "events.jsonl".into(),
-                &events_path(data),
-                options,
-            )?;
+        {
+            let _events = store.collection_events.lock().unwrap();
+            for name in EVENT_FILES {
+                let path = root(data).join(name);
+                if path.is_file() {
+                    add_file(&mut zip, &mut manifest, name.into(), &path, options)?;
+                }
+            }
         }
+        let coverage = serde_json::to_vec(&json!({
+            "version": 1,
+            "tasks": training,
+        }))?;
+        let name = "training/coverage.json";
+        zip.start_file(name, options)?;
+        zip.write_all(&coverage)?;
+        manifest.push(json!({"name": name, "bytes": coverage.len(), "sha256": sha256(&coverage)}));
         let manifest_bytes = serde_json::to_vec_pretty(&json!({
-            "version": 2,
+            "version": 3,
             "tasks": jobs.len(),
             "files": manifest,
         }))?;
@@ -330,7 +526,7 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
     index.push(record.clone());
     write_json(&exports_dir(data).join("index.json"), &index)?;
     record_event(
-        data,
+        store,
         "export",
         json!({"tasks": record.tasks, "bytes": record.bytes}),
     )?;
@@ -414,6 +610,7 @@ mod tests {
             voice_snapshot: Vec::new(),
             generation: 0,
             generation_paused: false,
+            generation_stopped: false,
             audio: vec![wordtts_protocol::AudioClip {
                 segment_id: 1,
                 duration_ms: 100,
@@ -435,11 +632,28 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().to_path_buf()).unwrap();
         assert_eq!(
-            grade(&store, &job(Stage::Failed, 1, Some("失败"))),
-            "quarantine"
+            grade(&store, &job(Stage::Failed, 1, Some("失败"))).0,
+            Grade::Quarantine
         );
-        assert_eq!(grade(&store, &job(Stage::Draft, 0, None)), "quarantine");
-        assert_eq!(grade(&store, &job(Stage::Ready, 1, None)), "weak");
+        assert_eq!(
+            grade(&store, &job(Stage::Draft, 0, None)).0,
+            Grade::Quarantine
+        );
+        assert_eq!(grade(&store, &job(Stage::Ready, 1, None)).0, Grade::Weak);
+    }
+
+    #[test]
+    fn status_caches_older_jobs_without_a_collection_directory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        let job = job(Stage::Ready, 1, None);
+        store.create(&job, Vec::new(), None, None)?;
+        assert!(!root(&store.root).exists());
+
+        assert_eq!(status(&store)?.weak, 1);
+        let cache: GradeCache = read_json(&grade_cache_path(&store.root))?;
+        assert_eq!(cache.entries[&job.id].grade, Grade::Weak);
+        Ok(())
     }
 
     #[test]

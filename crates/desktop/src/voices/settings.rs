@@ -2,12 +2,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, canvas, div, prelude::*,
-    px, relative,
+    Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, Stateful, canvas, div,
+    prelude::*, px, relative,
 };
 use wordtts_protocol::{Stage, VoiceParams, VoiceSettings, VoiceSettingsRequest, VoiceSlot};
 
+use super::clipboard::ImportFeedback;
 use super::{Speaker, VoiceTarget};
+use crate::app::config_clipboard::ConfigCopy;
 use crate::components::{Icon, Palette, Tone, caption, icon, title, with_tip};
 use crate::{Desktop, Overlay};
 
@@ -55,6 +57,24 @@ impl Parameter {
 }
 
 impl Desktop {
+    pub(crate) fn voice_config_import_button(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.control(
+            "voice-import-config",
+            "导入音色配置",
+            Tone::Secondary,
+            self.busy.is_none(),
+            palette,
+            cx,
+            |this, _, cx| this.import_voice_config(cx),
+        )
+        .h(px(32.))
+        .rounded_full()
+    }
+
     pub(crate) fn reading_settings(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
         let Some(job) = self.job.as_ref() else {
             return div();
@@ -77,6 +97,20 @@ impl Desktop {
         let failed = job.stage == Stage::Failed;
         let error = job.error.clone();
         let idle = self.busy.is_none();
+        let import_feedback =
+            self.voice_ui
+                .import_feedback
+                .as_ref()
+                .map(|feedback| match feedback {
+                    ImportFeedback::Applied { unmatched_roles: 0 } => {
+                        caption("已导入音色配置", palette.success)
+                    }
+                    ImportFeedback::Applied { unmatched_roles } => caption(
+                        format!("已导入音色配置，已跳过当前文稿中没有的 {unmatched_roles} 个角色"),
+                        palette.warning,
+                    ),
+                    ImportFeedback::Failed(error) => caption(error.clone(), palette.error),
+                });
         let speakers = self.speakers();
         let targets = [VoiceSlot::EnglishFemale, VoiceSlot::EnglishMale]
             .into_iter()
@@ -173,6 +207,15 @@ impl Desktop {
             .h(px(40.))
             .px(px(19.))
             .rounded_full();
+        let copy = self.control(
+            "voice-copy-config",
+            ConfigCopy::Voice.label(),
+            Tone::Quiet,
+            idle,
+            palette,
+            cx,
+            |this, _, cx| this.copy_task_config(ConfigCopy::Voice, cx),
+        );
 
         div()
             .flex()
@@ -212,6 +255,7 @@ impl Desktop {
                     .as_deref()
                     .map(|error| caption(error.to_owned(), palette.error)),
             )
+            .children(import_feedback)
             .child(
                 div()
                     .flex()
@@ -221,6 +265,7 @@ impl Desktop {
                     .gap(px(8.))
                     .pt(px(3.))
                     .child(caption(format!("将生成 {selected} 段音频"), palette.muted).flex_1())
+                    .child(copy)
                     .child(generate),
             )
     }
@@ -619,11 +664,15 @@ impl Desktop {
                         if let Some(job) = this.job.as_mut().filter(|job| job.id == id) {
                             job.settings = saved.settings;
                             job.version = saved.version;
+                            job.stage = saved.stage;
+                            job.error = saved.error;
                             job.voice_snapshot = saved.voice_snapshot;
                             job.audio = saved.audio;
+                            this.review.sync_audio(job);
                             this.voice_ui.dirty = false;
                             if let Some(progress) = this.progress.as_mut() {
                                 progress.version = job.version;
+                                progress.stage = job.stage;
                                 progress.generated = job.audio.len();
                             }
                         }

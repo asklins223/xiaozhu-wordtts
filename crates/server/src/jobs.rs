@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use sha2::Digest;
 use uuid::Uuid;
 use wordtts_protocol::{
     ClipVoice, GenerateRequest, Job, Stage, Voice, VoiceSettings, VoiceSettingsRequest, VoiceSlot,
@@ -13,6 +14,8 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 use crate::speech::composite;
 use crate::store::{Store, private_file};
 use crate::{error::ServiceError, speech};
+
+mod reuse;
 
 static LIVE_PROGRESS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(Uuid, u64), (f64, String)>>,
@@ -48,7 +51,10 @@ pub fn prepare(
     if job.version != request.expected_version {
         return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
     }
-    if !matches!(job.stage, Stage::Draft | Stage::Failed | Stage::Ready) {
+    if !matches!(
+        job.stage,
+        Stage::Draft | Stage::Failed | Stage::Ready | Stage::Accepted
+    ) {
         return Err(ServiceError::conflict("当前任务无法重新生成"));
     }
     validate_voice_settings(&request.settings)?;
@@ -117,31 +123,36 @@ pub fn prepare(
         .iter()
         .zip(&job.manuscript.segments)
         .all(|(edit, segment)| edit.included == segment.included);
+    let same_settings = job.settings == settings;
     let resume_generation = job.stage == Stage::Failed
         && same_selection
-        && job.settings == settings
+        && same_settings
         && !job.voice_snapshot.is_empty();
+    let regenerate =
+        matches!(job.stage, Stage::Ready | Stage::Accepted) && same_selection && same_settings;
+    job.audio = if regenerate {
+        Vec::new()
+    } else {
+        reuse::unchanged_clips(store, &job, &request.segments, &settings)
+    };
     for (edit, segment) in request.segments.iter().zip(&mut job.manuscript.segments) {
         segment.included = edit.included;
     }
     job.settings = settings;
-    if resume_generation {
-        let verified = job
-            .audio
-            .iter()
-            .filter(|clip| clip_valid(store, &job, clip))
-            .map(|clip| clip.segment_id)
-            .collect::<HashSet<_>>();
-        job.audio.retain(|clip| verified.contains(&clip.segment_id));
-    } else {
-        job.voice_snapshot = snapshot;
+    job.voice_snapshot = snapshot;
+    if !resume_generation {
         job.generation += 1;
-        job.audio.clear();
     }
     job.stage = Stage::Generating;
     job.generation_paused = false;
+    job.generation_stopped = false;
     job.error = None;
+    let _input = store.input_write.lock().unwrap();
+    ensure_input_idle(store, id)?;
     let job = store.modify(id, Some(request.expected_version), |latest| {
+        if !resume_generation {
+            reuse::seed(store, latest, &job).map_err(ServiceError::internal)?;
+        }
         *latest = job;
         Ok(())
     })?;
@@ -153,13 +164,7 @@ fn validate_voice_settings(settings: &VoiceSettings) -> Result<(), ServiceError>
     if !settings.uses_xunfei_only() {
         return Err(ServiceError::invalid("请选择讯飞音色"));
     }
-    if !(60..=150).contains(&settings.speed_percent)
-        || !settings
-            .slot_params
-            .values()
-            .chain(settings.role_params.values())
-            .all(|params| params.is_valid())
-    {
+    if !settings.params_are_valid() {
         return Err(ServiceError::invalid("语速、语调和音量应在 0–100 之间"));
     }
     Ok(())
@@ -177,23 +182,36 @@ fn keep_document_roles(job: &Job, settings: &mut VoiceSettings) {
     settings.role_params.retain(|key, _| roles.contains(key));
 }
 
+fn ensure_input_idle(store: &Store, id: Uuid) -> Result<(), ServiceError> {
+    if crate::system_input::load(store, id)
+        .map_err(ServiceError::internal)?
+        .is_some_and(|state| state.status.is_active())
+    {
+        return Err(ServiceError::conflict("请先停止正在执行的录入"));
+    }
+    Ok(())
+}
+
 pub fn save_voice_settings(
     store: &Store,
     id: Uuid,
     request: VoiceSettingsRequest,
 ) -> Result<Job, ServiceError> {
     validate_voice_settings(&request.settings)?;
+    let _input = store.input_write.lock().unwrap();
+    ensure_input_idle(store, id)?;
     store.modify(id, Some(request.expected_version), |job| {
-        if !matches!(job.stage, Stage::Draft | Stage::Failed) {
-            return Err(ServiceError::conflict("当前音频的朗读设置已冻结"));
+        if job.stage == Stage::Generating {
+            return Err(ServiceError::conflict("请先停止生成再修改朗读设置"));
         }
         let mut settings = request.settings;
         crate::source::speakers::populate(&mut job.manuscript);
         keep_document_roles(job, &mut settings);
         if job.settings != settings {
             job.settings = settings;
-            job.audio.clear();
-            job.voice_snapshot.clear();
+            job.stage = Stage::Draft;
+            job.error = None;
+            job.generation_stopped = false;
         }
         Ok(())
     })
@@ -215,6 +233,7 @@ pub fn stop(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError> 
     let job = store.control_generation(id, version, |job| {
         job.stage = Stage::Failed;
         job.generation_paused = false;
+        job.generation_stopped = true;
         job.error = Some("已停止生成，可以继续生成".into());
     })?;
     clear_live_progress(id);
@@ -260,13 +279,11 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
         .map(|clip| clip.segment_id)
         .collect::<HashSet<_>>();
     let already = completed.len();
+    let seeded = reuse::seeded(&directory)?;
     let mut items = Vec::new();
-    for segment in job
-        .manuscript
-        .segments
-        .iter()
-        .filter(|segment| segment.included)
-    {
+    for segment in job.manuscript.segments.iter().filter(|segment| {
+        segment.included && (!seeded.contains(&segment.id) || !completed.contains(&segment.id))
+    }) {
         let mut rows = Vec::new();
         for utterance in segment.utterances() {
             let voice = job
@@ -297,7 +314,7 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
         }
         let total = overall_total - already;
         let merged_dir = directory.join("composite");
-        let gate = || wait_for_generation(store, job);
+        let gate = || Ok(store.wait_for_generation(job));
         let results = composite::submit::synthesize(
             store,
             job.id,
@@ -357,7 +374,7 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
             anyhow::bail!("{}", failures.join("；"));
         }
     }
-    if !wait_for_generation(store, job)? {
+    if !store.wait_for_generation(job) {
         return Ok(());
     }
     store.modify(job.id, None, |latest| {
@@ -401,28 +418,23 @@ pub(crate) fn cut_work(
     let (pieces, diagnostics) =
         composite::cut::cut(&samples, rate, work.items.len(), Some(&lengths))?;
     for (item, (start, end)) in work.items.iter().zip(pieces) {
-        if !wait_for_generation(store, job)? {
+        if !store.wait_for_generation(job) {
             return Ok(false);
         }
         if completed.contains(&item.segment_id) {
             continue;
         }
         let piece_path = directory.join(format!(".{}.cut.wav", item.segment_id));
-        speech::write_mono_wav(&piece_path, rate, &samples[start..end])?;
+        let mp3_staged = directory.join(format!(".{}.mp3.part", item.segment_id));
         let intentional_silence = item.rows.iter().all(|row| row.params.volume == 0);
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<bool> {
+            speech::write_mono_wav(&piece_path, rate, &samples[start..end])?;
             let mut audio =
                 speech::verify_generated_audio(&piece_path, item.segment_id, intentional_silence)?;
-            let mp3_staged = directory.join(format!(".{}.mp3.part", item.segment_id));
             speech::encode_mp3(&piece_path, &mp3_staged)?;
-            let mp3_path = store.mp3_path(job, item.segment_id);
-            if mp3_path.exists() {
-                fs::remove_file(&mp3_path)?;
-            }
-            fs::rename(&mp3_staged, &mp3_path)?;
             audio.format = wordtts_protocol::AudioFormat::Mp3;
-            audio.bytes = mp3_path.metadata()?.len();
-            audio.sha256 = Some(speech::sha256_file(&mp3_path)?);
+            audio.bytes = mp3_staged.metadata()?.len();
+            audio.sha256 = Some(speech::sha256_file(&mp3_staged)?);
             for row in &item.rows {
                 let attribution = ClipVoice {
                     label: row.label.clone(),
@@ -433,26 +445,16 @@ pub(crate) fn cut_work(
                     audio.voices.push(attribution);
                 }
             }
-            store.modify(job.id, None, |latest| {
-                check_generation(latest, job.generation)?;
-                if let Some(clip) = latest
-                    .audio
-                    .iter_mut()
-                    .find(|clip| clip.segment_id == item.segment_id)
-                {
-                    *clip = audio;
-                } else {
-                    latest.audio.push(audio);
-                }
-                Ok(())
-            })?;
-            Ok(())
+            Ok(store.publish_generated_clip(job, audio, &mp3_staged)?)
         })();
         let _ = fs::remove_file(&piece_path);
-        if result.is_err() {
-            let _ = fs::remove_file(directory.join(format!(".{}.mp3.part", item.segment_id)));
-            result?;
+        if !matches!(result, Ok(true)) {
+            let _ = fs::remove_file(mp3_staged);
+            return result;
         }
+    }
+    if !store.checkpoint_generated_audio(job)? {
+        return Ok(false);
     }
     let summary = diagnostics.summary();
     if !summary.is_empty() {
@@ -461,20 +463,7 @@ pub(crate) fn cut_work(
     Ok(true)
 }
 
-fn wait_for_generation(store: &Store, job: &Job) -> Result<bool> {
-    loop {
-        let latest = store.read(job.id).context("无法读取当前生成任务")?;
-        if latest.stage != Stage::Generating || latest.generation != job.generation {
-            return Ok(false);
-        }
-        if !latest.generation_paused {
-            return Ok(true);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-}
-
-fn clip_valid(store: &Store, job: &Job, clip: &wordtts_protocol::AudioClip) -> bool {
+pub(super) fn clip_valid(store: &Store, job: &Job, clip: &wordtts_protocol::AudioClip) -> bool {
     let Some(expected) = clip.sha256.as_deref() else {
         return false;
     };
@@ -502,37 +491,7 @@ pub fn accept(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError
     if snapshot.stage != Stage::Ready {
         return Err(ServiceError::conflict("音频生成完毕后才能确认"));
     }
-    let mut verified = Vec::new();
-    for segment in snapshot
-        .manuscript
-        .segments
-        .iter()
-        .filter(|segment| segment.included)
-    {
-        let Some(clip) = snapshot
-            .audio
-            .iter()
-            .find(|clip| clip.segment_id == segment.id)
-        else {
-            return Err(ServiceError::conflict("部分音频已丢失，请重新生成"));
-        };
-        let path = store.clip_path(&snapshot, segment.id);
-        if !path
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == clip.bytes)
-        {
-            return Err(ServiceError::conflict("部分音频已丢失，请重新生成"));
-        }
-        let hash = speech::sha256_file(&path).map_err(ServiceError::internal)?;
-        if clip
-            .sha256
-            .as_deref()
-            .is_some_and(|expected| expected != hash)
-        {
-            return Err(ServiceError::conflict("部分音频已改变，请重新生成"));
-        }
-        verified.push((segment.id, hash, clip.bytes));
-    }
+    let verified = verify_delivery(store, &snapshot)?;
     store.modify(id, Some(version), |job| {
         if job.stage != Stage::Ready {
             return Err(ServiceError::conflict("音频生成完毕后才能确认"));
@@ -559,6 +518,48 @@ pub fn accept(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError
     })
 }
 
+pub(super) fn verify_delivery(
+    store: &Store,
+    snapshot: &Job,
+) -> Result<Vec<(u32, String, u64)>, ServiceError> {
+    let clips = snapshot
+        .audio
+        .iter()
+        .map(|clip| (clip.segment_id, clip))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut verified = Vec::new();
+    for segment in snapshot
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+    {
+        let Some(clip) = clips.get(&segment.id) else {
+            return Err(ServiceError::conflict("部分音频已丢失，请重新生成"));
+        };
+        let path = store.clip_path(snapshot, segment.id);
+        if !path
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == clip.bytes)
+        {
+            return Err(ServiceError::conflict("部分音频已丢失，请重新生成"));
+        }
+        let hash = speech::sha256_file(&path).map_err(ServiceError::internal)?;
+        if clip
+            .sha256
+            .as_deref()
+            .is_some_and(|expected| expected != hash)
+        {
+            return Err(ServiceError::conflict("部分音频已改变，请重新生成"));
+        }
+        verified.push((segment.id, hash, clip.bytes));
+    }
+    if verified.is_empty() {
+        return Err(ServiceError::conflict("当前任务没有可交付的音频"));
+    }
+    Ok(verified)
+}
+
 pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
     ensure!(
         matches!(job.stage, Stage::Ready | Stage::Accepted),
@@ -566,23 +567,24 @@ pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
     );
     let directory = store.generation_dir(job);
     let destination = directory.join("交付音频.zip");
-    for segment in job
+    let clips = job
+        .audio
+        .iter()
+        .map(|clip| (clip.segment_id, clip))
+        .collect::<std::collections::HashMap<_, _>>();
+    let included = job
         .manuscript
         .segments
         .iter()
-        .filter(|segment| segment.included)
-    {
-        let clip = job
-            .audio
-            .iter()
-            .find(|clip| clip.segment_id == segment.id)
-            .ok_or_else(|| anyhow::anyhow!("导出缺少已验收片段"))?;
-        ensure!(
-            clip_valid(store, job, clip),
-            "导出音频缺失或已改变，请重新验收"
-        );
-    }
+        .filter(|segment| segment.included);
     if destination.is_file() {
+        for segment in included {
+            let clip = clips.get(&segment.id).context("导出缺少已验收片段")?;
+            ensure!(
+                clip_valid(store, job, clip),
+                "导出音频缺失或已改变，请重新验收"
+            );
+        }
         return Ok(destination);
     }
     let staged = directory.join(format!(".{}.zip.part", Uuid::new_v4()));
@@ -594,12 +596,8 @@ pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
         let mut excluded = String::new();
         let mut excluded_count = 0usize;
         let mut names = HashSet::new();
-        for segment in job
-            .manuscript
-            .segments
-            .iter()
-            .filter(|segment| segment.included)
-        {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        for segment in included {
             let stem: String = segment
                 .filename_stem
                 .as_deref()
@@ -630,24 +628,32 @@ pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
             }
             let export_name = format!("音频/{name}.mp3");
             zip.start_file(&export_name, raw)?;
+            let clip = clips.get(&segment.id).context("导出缺少已验收片段")?;
+            // 复制、计长和校验一次读完，避免每个 MP3 读两遍。
             let mut source = BufReader::new(File::open(store.clip_path(job, segment.id))?);
-            let clip = job
-                .audio
+            let mut digest = sha2::Sha256::new();
+            let mut copied = 0_u64;
+            loop {
+                let count = source.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                copied += count as u64;
+                ensure!(copied <= clip.bytes, "导出音频不完整");
+                digest.update(&buffer[..count]);
+                zip.write_all(&buffer[..count])?;
+            }
+            ensure!(copied == clip.bytes, "导出音频不完整");
+            let actual = digest
+                .finalize()
                 .iter()
-                .find(|clip| clip.segment_id == segment.id)
-                .ok_or_else(|| anyhow::anyhow!("导出缺少已验收片段"))?;
-            ensure!(
-                std::io::copy(&mut source, &mut zip)? == clip.bytes,
-                "导出音频不完整"
-            );
-            let actual = speech::sha256_file(&store.clip_path(job, segment.id))?;
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
             ensure!(
                 clip.sha256.as_deref() == Some(actual.as_str()),
                 "导出音频校验失败"
             );
-            if let Some(sha256) = &clip.sha256 {
-                checksums.push_str(&format!("{sha256}  {export_name}\n"));
-            }
+            checksums.push_str(&format!("{actual}  {export_name}\n"));
             lines.push_str(&format!(
                 "{export_name} · {}\n{}\n\n",
                 segment.location, segment.text

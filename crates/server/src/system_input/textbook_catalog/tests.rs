@@ -1,8 +1,8 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Result, anyhow};
@@ -122,6 +122,37 @@ fn skips_rows_without_any_display_choice() {
 }
 
 #[test]
+fn excludes_off_shelf_books_units_and_lessons() -> Result<()> {
+    let hidden =
+        json!({"name":"外研版", "status":0, "unitName":"Unit 1", "lessonName":"Reading plus"});
+    let active = json!({
+        "name":"人教版", "status":1, "units":[
+            {"id":11, "unit":"Unit 1", "statusName":"下架", "classHours":[{"id":111,"name":"Section A"}]},
+            {"id":12, "unit":"Unit 2", "classHours":[
+                {"id":121,"name":"Section A","status":"0"},
+                {"id":122,"name":"Section B"}
+            ]}
+        ]
+    });
+    let paths = source::normalize(&[hidden.clone(), active])?;
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].unit, Some(choice("12", "Unit 2")));
+    assert_eq!(paths[0].lesson, Some(choice("122", "Section B")));
+    let rows = [hidden];
+    assert!(source::all_off_shelf(&rows));
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_path_buf())?;
+    publish(&store, fixture_paths(), false)?;
+    publish(
+        &store,
+        source::normalize(&rows)?,
+        source::all_off_shelf(&rows),
+    )?;
+    assert!(load(&store)?.unwrap().paths.is_empty());
+    Ok(())
+}
+
+#[test]
 fn reads_common_page_envelopes() {
     let page = page_rows(&json!({"code": 200, "data": {"records": [{"id": 1}], "total": "12"}}));
     assert!(page.is_page);
@@ -216,7 +247,7 @@ fn load_returns_none_until_the_catalog_is_synced() -> Result<()> {
 fn published_catalog_round_trips_with_stable_ids_and_names() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
-    let catalog = publish(&store, fixture_paths())?;
+    let catalog = publish(&store, fixture_paths(), false)?;
     assert!(catalog.synced_at > 0);
     assert_eq!(load(&store)?, Some(catalog.clone()));
     let stored = load(&store)?.expect("已写入目录");
@@ -229,9 +260,9 @@ fn published_catalog_round_trips_with_stable_ids_and_names() -> Result<()> {
 fn failed_publish_keeps_the_previous_cache() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
-    let old = publish(&store, fixture_paths())?;
+    let old = publish(&store, fixture_paths(), false)?;
 
-    let error = publish(&store, Vec::new()).unwrap_err();
+    let error = publish(&store, Vec::new(), false).unwrap_err();
     assert!(
         error.to_string().contains("没有返回可用列表数据"),
         "{error:#}"
@@ -246,9 +277,17 @@ struct MockCatalog {
     handle: thread::JoinHandle<Result<()>>,
     non_get: Arc<AtomicBool>,
     auth_failures: Arc<AtomicUsize>,
+    title_requests: Arc<Mutex<Vec<u64>>>,
 }
 
 const API_PATH: &str = "/admin-api/system/textbook/page";
+const TITLE_API_PATH: &str = "/admin-api/system/text/page";
+
+struct MockTitles {
+    pages: Vec<(u64, &'static str)>,
+    total: u64,
+    limited_page: Option<u64>,
+}
 
 impl MockCatalog {
     fn start(pages: Vec<(u64, &'static str)>, total: u64) -> Result<Self> {
@@ -261,12 +300,23 @@ impl MockCatalog {
         total: u64,
         auth_failures: usize,
     ) -> Result<Self> {
+        Self::start_with_lists(pages, total, auth_failures, None)
+    }
+
+    fn start_with_lists(
+        pages: Vec<(u64, &'static str)>,
+        total: u64,
+        auth_failures: usize,
+        titles: Option<MockTitles>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let (stop, stopped) = channel::<()>();
         let non_get = Arc::new(AtomicBool::new(false));
         let failures = Arc::new(AtomicUsize::new(auth_failures));
+        let title_requests = Arc::new(Mutex::new(Vec::new()));
+        let title_log = title_requests.clone();
         let flag = non_get.clone();
         let remaining = failures.clone();
         let handle = thread::spawn(move || -> Result<()> {
@@ -295,11 +345,23 @@ impl MockCatalog {
                 let method = parts.next().unwrap_or_default().to_owned();
                 let target = parts.next().unwrap_or_default().to_owned();
                 let path = target.split('?').next().unwrap_or_default();
-                let response = if path == API_PATH {
-                    if method != "GET" {
-                        flag.store(true, Ordering::SeqCst);
-                        http_response("500 Internal Server Error", "text/plain", "write blocked")
-                    } else if remaining.load(Ordering::SeqCst) > 0 {
+                let response = if matches!(path, API_PATH | TITLE_API_PATH) && method != "GET" {
+                    flag.store(true, Ordering::SeqCst);
+                    http_response("500 Internal Server Error", "text/plain", "write blocked")
+                } else if path == TITLE_API_PATH {
+                    let page = requested_page(&target);
+                    title_log.lock().unwrap().push(page);
+                    match &titles {
+                        Some(titles) if titles.limited_page == Some(page) => http_response(
+                            "429 Too Many Requests",
+                            "application/json; charset=utf-8",
+                            r#"{"code":429}"#,
+                        ),
+                        Some(titles) => list_response(page, titles.total, &titles.pages),
+                        None => http_response("404 Not Found", "text/plain", ""),
+                    }
+                } else if path == API_PATH {
+                    if remaining.load(Ordering::SeqCst) > 0 {
                         remaining.fetch_sub(1, Ordering::SeqCst);
                         http_response(
                             "200 OK",
@@ -307,26 +369,17 @@ impl MockCatalog {
                             r#"{"code":401,"msg":"账号未登录"}"#,
                         )
                     } else {
-                        let page_no = query_param(&target, "pageNo")
-                            .and_then(|value| value.parse::<u64>().ok())
-                            .unwrap_or(1);
-                        let rows = pages
-                            .iter()
-                            .find(|(page, _)| *page == page_no)
-                            .map(|(_, rows)| *rows)
-                            .unwrap_or("[]");
-                        http_response(
-                            "200 OK",
-                            "application/json; charset=utf-8",
-                            &format!(
-                                r#"{{"code":200,"data":{{"list":{rows},"total":{total},"pageNo":{page_no},"pageSize":2}}}}"#
-                            ),
-                        )
+                        list_response(requested_page(&target), total, &pages)
                     }
                 } else if path == "/favicon.ico" {
                     http_response("404 Not Found", "text/plain", "")
                 } else {
-                    http_response("200 OK", "text/html; charset=utf-8", &page_html(total))
+                    let title_total = titles.as_ref().map_or(0, |value| value.total);
+                    http_response(
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        &page_html(total, title_total),
+                    )
                 };
                 let _ = stream.write_all(response.as_bytes());
             }
@@ -338,6 +391,7 @@ impl MockCatalog {
             handle,
             non_get,
             auth_failures: failures,
+            title_requests,
         })
     }
 
@@ -348,6 +402,26 @@ impl MockCatalog {
             .map_err(|_| anyhow!("模拟平台线程异常"))??;
         Ok(())
     }
+}
+
+fn requested_page(target: &str) -> u64 {
+    query_param(target, "pageNo")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
+fn list_response(page: u64, total: u64, rows: &[(u64, &str)]) -> String {
+    let rows = rows
+        .iter()
+        .find(|(number, _)| *number == page)
+        .map_or("[]", |(_, rows)| *rows);
+    http_response(
+        "200 OK",
+        "application/json; charset=utf-8",
+        &format!(
+            r#"{{"code":200,"data":{{"list":{rows},"total":{total},"pageNo":{page},"pageSize":2}}}}"#
+        ),
+    )
 }
 
 fn query_param(target: &str, key: &str) -> Option<String> {
@@ -367,23 +441,107 @@ fn http_response(status: &str, content_type: &str, body: &str) -> String {
     )
 }
 
-fn page_html(total: u64) -> String {
+fn page_html(total: u64, title_total: u64) -> String {
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
-<h1>教材列表</h1><button>添加教材</button>
+<h1 id="heading"></h1>
 <div class="el-pagination"><button class="btn-next" aria-label="下一页">下一页</button></div>
 <script>
 const next = document.querySelector('.btn-next');
 let page = 1;
 function load() {{
-  return fetch('{API_PATH}?pageNo=' + page + '&pageSize=2')
+  const titles = location.hash === '#/resource/text';
+  document.getElementById('heading').innerText = titles ? '课文管理' : '教材列表';
+  const path = titles ? '{TITLE_API_PATH}' : '{API_PATH}';
+  const total = titles ? {title_total} : {total};
+  return fetch(path + '?pageNo=' + page + '&pageSize=2')
     .then(response => response.json())
-    .then(() => {{ if (page * 2 >= {total}) next.disabled = true; }});
+    .then(() => {{ next.disabled = page * 2 >= total; }});
 }}
 next.onclick = () => {{ if (next.disabled) return; page += 1; load(); }};
+window.addEventListener('hashchange', () => {{ page = 1; next.disabled = true; load(); }});
 load();
 </script></body></html>"#
     )
+}
+
+#[test]
+#[ignore = "requires an installed Chromium browser"]
+fn syncs_published_titles_and_keeps_cache_when_the_next_page_is_rate_limited() -> Result<()> {
+    let fixture = |limited_page| MockTitles {
+        total: 3,
+        pages: vec![
+            (
+                1,
+                r#"[{"id":700,"status":1,"name":"港湾的歌","englishName":"A Song for the Harbour","textBookNameId":90,"stageId":2,"gradeId":7,"volumeId":1,"unitId":11,"classHourId":111},{"id":701,"status":0,"name":"已下架的名字","englishName":"A Song for the Harbour","textBookNameId":90,"stageId":2,"gradeId":7,"volumeId":1,"unitId":11,"classHourId":111}]"#,
+            ),
+            (
+                2,
+                r#"[{"id":702,"status":1,"name":"河边的灯","englishName":"Lights by the River","textBookNameId":90,"stageId":2,"gradeId":7,"volumeId":1,"unitId":11,"classHourId":111}]"#,
+            ),
+        ],
+        limited_page,
+    };
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_path_buf())?;
+    let run = |server: &MockCatalog| {
+        sync_with(
+            &store,
+            &format!("http://{}/#/textbook", server.address),
+            &format!("http://{}", server.address),
+            Some(&format!("http://{}/#/resource/text", server.address)),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+        )
+    };
+    let pages = || vec![(1, PAGE_ONE), (2, PAGE_TWO)];
+    let complete = MockCatalog::start_with_lists(pages(), 3, 0, Some(fixture(None)))?;
+    assert_eq!(run(&complete)?, CatalogSync::Ready);
+    assert_eq!(*complete.title_requests.lock().unwrap(), [1, 2]);
+    assert!(!complete.non_get.load(Ordering::SeqCst));
+    complete.finish()?;
+
+    let cache = store.root.join("lexue-title-cache.json");
+    let before = std::fs::read(cache.as_path())?;
+    let titles = titles::load(&store.root)?.context("缺少同步后的课名缓存")?;
+    let scope = ["90", "2", "7", "1", "11", "111"].map(Some);
+    assert_eq!(
+        titles.complete_title(scope, "", "A Song for the Harbour"),
+        Some("港湾的歌")
+    );
+    assert_eq!(
+        titles.complete_title(scope, "河边的灯", ""),
+        Some("Lights by the River")
+    );
+    let other_scope = ["91", "2", "7", "1", "11", "111"].map(Some);
+    assert_eq!(titles.complete_title(other_scope, "河边的灯", ""), None);
+    assert!(titles::is_recent(&store.root));
+
+    let limited = MockCatalog::start_with_lists(pages(), 3, 0, Some(fixture(Some(2))))?;
+    let CatalogSync::ReadyWithWarning { message } = run(&limited)? else {
+        anyhow::bail!("课名的限流不应当把教材同步标为失败")
+    };
+    assert!(message.contains("429"), "{message}");
+    assert_eq!(*limited.title_requests.lock().unwrap(), [1, 2]);
+    assert!(!limited.non_get.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(cache)?, before);
+    assert_eq!(load(&store)?.unwrap().paths.len(), 3);
+    limited.finish()?;
+
+    let mut missing_page = fixture(None);
+    missing_page.pages[1].1 = "[]";
+    let incomplete = MockCatalog::start_with_lists(pages(), 3, 0, Some(missing_page))?;
+    let CatalogSync::ReadyWithWarning { message } = run(&incomplete)? else {
+        anyhow::bail!("缺少课名页时应保留目录和旧课名")
+    };
+    assert!(message.contains("2 / 3"), "{message}");
+    assert_eq!(
+        std::fs::read(store.root.join("lexue-title-cache.json"))?,
+        before
+    );
+    incomplete.finish()?;
+    Ok(())
 }
 
 fn run_sync(store: &Store, address: SocketAddr) -> Result<TextbookCatalog> {
@@ -391,9 +549,12 @@ fn run_sync(store: &Store, address: SocketAddr) -> Result<TextbookCatalog> {
         store,
         &format!("http://{address}/#/textbook"),
         &format!("http://{address}"),
+        None,
         Duration::from_secs(5),
         Duration::from_secs(5),
-    )
+        None,
+    )?;
+    load(store)?.context("缺少同步后的教材目录")
 }
 
 const PAGE_ONE: &str = r#"[{"textbookId":1001,"name":"人教版","textBookNameId":90,"stageName":"初中","gradeName":"七年级","volumeName":"上册","units":[{"id":11,"name":"Unit 1","classHours":[{"id":111,"name":"Section A"}]}]},{"id":"2002","versionName":"外研版","versionId":"91","stageName":"初中","gradeName":"八年级","volumeName":"下册","unitName":"Module 1","lessonName":"Unit 1"}]"#;

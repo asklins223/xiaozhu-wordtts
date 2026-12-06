@@ -146,21 +146,22 @@ impl Desktop {
         for key in selected {
             self.voice_ui.avatars.request(key, None, true);
         }
-        let limit = if all { usize::MAX } else { 32 };
-        let keys = self
-            .catalog
-            .iter()
-            .filter(|voice| xunfei_common_id(&voice.id).is_some())
-            .filter_map(|voice| {
-                voice
-                    .avatar_url
-                    .as_ref()
-                    .map(|url| (voice.id.clone(), url.clone()))
-            })
-            .take(limit)
-            .collect::<Vec<_>>();
-        for key in keys {
-            self.voice_ui.avatars.request(key, None, false);
+        // 启动时只取当前音色需要的头像；整目录的预取等用户打开音色面板再做。
+        if all {
+            let keys = self
+                .catalog
+                .iter()
+                .filter(|voice| xunfei_common_id(&voice.id).is_some())
+                .filter_map(|voice| {
+                    voice
+                        .avatar_url
+                        .as_ref()
+                        .map(|url| (voice.id.clone(), url.clone()))
+                })
+                .collect::<Vec<_>>();
+            for key in keys {
+                self.voice_ui.avatars.request(key, None, false);
+            }
         }
         self.start_avatar_requests(cx);
     }

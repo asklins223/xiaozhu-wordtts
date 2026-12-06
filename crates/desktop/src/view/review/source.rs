@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, HighlightStyle, Rgba, Stateful, StyledText, TextAlign,
-    div, prelude::*, px,
+    div, list, prelude::*, px,
 };
 use wordtts_protocol::{
     ReviewEntry, ReviewFigureContent, ReviewKind, ReviewParagraph, ReviewTableRow, VocabularyPart,
@@ -165,32 +165,84 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let blocks = model.source_block_ids(&self.review.path);
+        if let Some(status) = self.review.layout_status() {
+            return div()
+                .id("review-layout-status")
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(caption(status, palette.muted))
+                .when(self.review.layout_failed(), |panel| {
+                    panel.child(self.control(
+                        "retry-review-layout",
+                        "重试",
+                        Tone::Quiet,
+                        self.overlay.is_none(),
+                        palette,
+                        cx,
+                        |this, _, cx| this.ensure_review_layout(cx),
+                    ))
+                });
+        }
+        let path = self.review.path.clone();
+        let blocks = self.review.source_blocks(model, &path);
+        let kind = model.document.kind;
         let document_title = self
             .job
             .as_ref()
             .map(|job| job.manuscript.title.clone())
             .unwrap_or_default();
         let first_number = model.document.paragraphs.first().map(|p| p.number);
-        let mut extracted = 0;
-        let mut inferred = 0;
-        let mut unused = 0;
-        for id in &blocks {
-            if let Some(block) = model.source_block(*id) {
-                match source_tone(model, block, &source_links(model, block)) {
-                    SourceTone::Material => extracted += 1,
-                    SourceTone::Inferred => inferred += 1,
-                    SourceTone::Unused => unused += 1,
-                    _ => {}
+        let cache_key = (path, blocks.len());
+        let (extracted, inferred, unused) = match &self.review.source_summary {
+            Some((path, count, totals)) if *path == cache_key.0 && *count == cache_key.1 => *totals,
+            _ => {
+                let mut totals = (0, 0, 0);
+                for id in blocks.iter() {
+                    if let Some(block) = model.source_block(*id) {
+                        match source_tone(model, block, &source_links(model, block)) {
+                            SourceTone::Material => totals.0 += 1,
+                            SourceTone::Inferred => totals.1 += 1,
+                            SourceTone::Unused => totals.2 += 1,
+                            _ => {}
+                        }
+                    }
                 }
+                self.review.source_summary = Some((cache_key.0.clone(), cache_key.1, totals));
+                totals
             }
+        };
+        if blocks.is_empty() {
+            return div()
+                .id("review-source-excerpts")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .pr(px(4.))
+                .pb(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .p(px(16.))
+                        .rounded(px(10.))
+                        .bg(palette.field)
+                        .child(title("这份任务没有保存原文块", 16.))
+                        .child(caption("请重新导入原文件后再核对。", palette.muted)),
+                );
         }
-        let unit = if model.document.kind == ReviewKind::Vocabulary {
+        let unit = if kind == ReviewKind::Vocabulary {
             "行"
         } else {
             "块"
         };
-        let format_name = match model.document.kind {
+        let format_name = match kind {
             ReviewKind::Vocabulary => "Excel 行摘录",
             _ => "Word 原文摘录",
         };
@@ -198,81 +250,58 @@ impl Desktop {
             "{format_name} · {} {unit}原文 · {extracted} {unit}已截取 · {unused} {unit}未截取",
             blocks.len()
         );
-        let mut intro = div().flex_none().flex().flex_col().gap(px(5.)).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .child(title("原文对照", 19.))
-                .child(caption(summary, palette.muted))
-                .child(caption(
-                    if model.document.kind == ReviewKind::Vocabulary {
-                        "此任务保存了行文本。重新导入可查看列坐标。"
-                    } else {
-                        "此任务没有可用的分页版式。"
-                    },
-                    palette.muted,
-                )),
-        );
-        intro = intro.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(14.))
-                .gap_y(px(4.))
-                .child(legend(SourceTone::Material, palette))
-                .child(legend(SourceTone::Entry, palette))
-                .child(legend(SourceTone::Inferred, palette))
-                .child(legend(SourceTone::Unused, palette)),
-        );
-        if inferred > 0 {
-            intro = intro.child(caption(
-                format!("{inferred} 个原文块的题号由相邻题目推断，已用琥珀色标出"),
-                palette.warning,
-            ));
+        if self.review.source_list_key.as_ref() != Some(&cache_key) {
+            self.review.source_list.reset(blocks.len() + 1);
+            self.review.source_list_key = Some(cache_key);
         }
-        let mut body = div()
+        if let Some(index) = self.review.pending_source_reveal.take() {
+            // 摘录列表的第 0 项是说明栏，定位按块序号偏移。
+            self.review.source_list.scroll_to(gpui::ListOffset {
+                item_ix: index + 1,
+                offset_in_item: px(0.),
+            });
+        }
+        let entity = cx.entity();
+        let list_model = self.review.model.clone().unwrap();
+        // 大文档的原文块数以千计，只构建可见行；第 0 行是说明栏。
+        let rows = list(self.review.source_list.clone(), move |row, _, app| {
+            if row == 0 {
+                return source_intro(kind, summary.clone(), inferred, palette).into_any_element();
+            }
+            let index = row - 1;
+            let Some(id) = blocks.get(index).copied() else {
+                return div().into_any_element();
+            };
+            let model = list_model.clone();
+            entity.update(app, |this, cx| {
+                model.source_block(id).map_or_else(
+                    || div().into_any_element(),
+                    |block| {
+                        this.source_block_row(
+                            &model,
+                            block,
+                            index,
+                            &document_title,
+                            first_number,
+                            compact,
+                            palette,
+                            cx,
+                        )
+                        .pb(px(10.))
+                        .into_any_element()
+                    },
+                )
+            })
+        })
+        .size_full()
+        .pb(px(6.));
+        div()
             .id("review-source-excerpts")
             .flex_1()
             .min_h_0()
             .w_full()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .track_scroll(&self.review.detail_scroll)
-            .gap(px(10.))
             .pr(px(4.))
-            .pb(px(16.))
-            .child(intro);
-        if blocks.is_empty() {
-            return body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(16.))
-                    .rounded(px(10.))
-                    .bg(palette.field)
-                    .child(title("这份任务没有保存原文块", 16.))
-                    .child(caption("请重新导入原文件后再核对。", palette.muted)),
-            );
-        }
-        for (index, id) in blocks.iter().enumerate() {
-            if let Some(block) = model.source_block(*id) {
-                body = body.child(self.source_block_row(
-                    model,
-                    block,
-                    index,
-                    &document_title,
-                    first_number,
-                    compact,
-                    palette,
-                    cx,
-                ));
-            }
-        }
-        body
+            .child(rows)
     }
 
     fn source_block_row(
@@ -329,7 +358,7 @@ impl Desktop {
                 first_number,
                 palette,
             )),
-            SourceBlock::Figure(figure) => original.child(self.figure(figure, palette)),
+            SourceBlock::Figure(figure) => original.child(self.figure(figure, palette, cx)),
             SourceBlock::Row(row) => original.child(source_sheet_row(row, palette)),
         };
         let click_entry = links
@@ -473,12 +502,7 @@ impl Desktop {
         let text = self
             .job
             .as_ref()
-            .and_then(|job| {
-                job.manuscript
-                    .segments
-                    .iter()
-                    .find(|segment| segment.id == material_id)
-            })
+            .and_then(|job| crate::review::segment_at(job, &self.review.segment_slots, material_id))
             .map(|segment| segment.text.clone())
             .unwrap_or_else(|| "录音材料不可用".to_owned());
         let mut content = div()
@@ -908,6 +932,44 @@ fn citation_rail(tone: SourceTone, linked: bool, compact: bool, palette: Palette
                 .bg(color),
         )
         .into_any_element()
+}
+
+fn source_intro(kind: ReviewKind, summary: String, inferred: usize, palette: Palette) -> Div {
+    let mut intro = div().flex_none().flex().flex_col().gap(px(5.)).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(title("原文对照", 19.))
+            .child(caption(summary, palette.muted))
+            .child(caption(
+                if kind == ReviewKind::Vocabulary {
+                    "此任务保存了行文本。重新导入可查看列坐标。"
+                } else {
+                    "此任务没有可用的分页版式。"
+                },
+                palette.muted,
+            )),
+    );
+    intro = intro.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(14.))
+            .gap_y(px(4.))
+            .child(legend(SourceTone::Material, palette))
+            .child(legend(SourceTone::Entry, palette))
+            .child(legend(SourceTone::Inferred, palette))
+            .child(legend(SourceTone::Unused, palette)),
+    );
+    if inferred > 0 {
+        intro = intro.child(caption(
+            format!("{inferred} 个原文块的题号由相邻题目推断，已用琥珀色标出"),
+            palette.warning,
+        ));
+    }
+    intro.pb(px(10.))
 }
 
 pub(super) fn legend(tone: SourceTone, palette: Palette) -> Div {

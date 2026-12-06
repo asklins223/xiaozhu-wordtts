@@ -16,6 +16,9 @@ pub(super) const TEXTBOOK_TITLES: &[&str] = &[
     "nameZh",
     "titleZh",
     "name_zh",
+    "nameEn",
+    "titleEn",
+    "name_en",
     "name",
     "title",
     "textbookName",
@@ -37,6 +40,15 @@ pub(super) fn paper_content_id(
     expected: Option<&str>,
     timeout: Duration,
 ) -> Result<String> {
+    paper_content(page, admin_url, expected, timeout).map(|(id, _)| id)
+}
+
+pub(super) fn paper_content(
+    page: &mut Page<'_>,
+    admin_url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, bool)> {
     wait_for_response(
         page,
         admin_url,
@@ -50,7 +62,7 @@ pub(super) fn paper_content_id(
             if let Some(expected) = expected {
                 ensure!(id == expected, "打开的是平台试卷 {id}，应为 {expected}");
             }
-            Ok(Some(id))
+            Ok(Some((id, body.get("data").is_some_and(Value::is_null))))
         },
     )
 }

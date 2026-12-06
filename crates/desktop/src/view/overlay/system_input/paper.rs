@@ -654,7 +654,7 @@ impl Desktop {
             Tone::Primary => palette.on_action,
             Tone::Selected => palette.selected_text,
             Tone::Secondary => palette.ink,
-            Tone::Quiet | Tone::Neutral | Tone::Plain => palette.muted,
+            Tone::Quiet | Tone::Neutral | Tone::Plain | Tone::Bare => palette.muted,
         };
         self.control(
             id,
@@ -949,6 +949,9 @@ impl Desktop {
         } else {
             self.system_input.paper_choice_selected(field, choice)
         };
+        let fit = (field == SystemInputField::PaperTemplate)
+            .then(|| self.system_input.paper_template_fit(choice))
+            .flatten();
         let row = div()
             .w_full()
             .flex()
@@ -961,6 +964,7 @@ impl Desktop {
                     .truncate()
                     .child(choice.label.clone()),
             )
+            .children(fit.map(|label| caption(label, palette.muted).flex_none()))
             .children(selected.then(|| icon(Icon::Check, palette.selected_text, 15.)));
         div().w_full().h(px(38.)).child(
             self.selectable_control(

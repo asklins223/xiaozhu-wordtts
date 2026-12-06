@@ -9,7 +9,7 @@ use wordtts_protocol::{ReviewCellAlignment, ReviewSheet, ReviewTableRow};
 
 use crate::Desktop;
 use crate::components::{Icon, Palette, Tone, caption, icon, title, with_tip};
-use crate::review::ReviewModel;
+use crate::review::{ReviewModel, SheetCache};
 
 use super::compare::{Citation, opacity, panel_viewport};
 
@@ -31,51 +31,69 @@ impl Desktop {
             .map(|(name, _)| name.as_str())
             .or_else(|| model.document.rows.first().map(|row| row.sheet.as_str()))
             .unwrap_or("");
-        let layout = model
-            .document
-            .sheets
-            .iter()
-            .find(|sheet| sheet.name == sheet_name);
-        let rows: HashMap<_, _> = model
-            .document
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.sheet == sheet_name)
-            .map(|(index, row)| (row.number, index))
-            .collect();
-        let fallback = || ReviewSheet {
-            name: sheet_name.to_owned(),
-            row_count: rows.keys().copied().max().unwrap_or(1),
-            column_widths: vec![
-                108.;
-                rows.values()
-                    .map(|&index| model.document.rows[index].cells.len())
-                    .max()
-                    .unwrap_or(1)
-            ],
-            row_height: 27.,
-            custom_rows: Vec::new(),
-            hidden_rows: Vec::new(),
-            merged: Vec::new(),
-        };
-        let sheet = Rc::new(layout.cloned().unwrap_or_else(fallback));
-        let visible_rows: Rc<Vec<_>> = Rc::new(
-            (1..=sheet.row_count)
-                .filter(|row| sheet.hidden_rows.binary_search(row).is_err())
-                .collect(),
-        );
-        let total = sheet.column_widths.iter().sum::<f32>() + ROW_LABEL_WIDTH;
+        let needs_cache = self
+            .review
+            .sheet_cache
+            .as_ref()
+            .is_none_or(|cache| cache.name != sheet_name);
+        if needs_cache {
+            let layout = model
+                .document
+                .sheets
+                .iter()
+                .find(|sheet| sheet.name == sheet_name);
+            let rows: HashMap<_, _> = model
+                .document
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.sheet == sheet_name)
+                .map(|(index, row)| (row.number, index))
+                .collect();
+            let fallback = || ReviewSheet {
+                name: sheet_name.to_owned(),
+                row_count: rows.keys().copied().max().unwrap_or(1),
+                column_widths: vec![
+                    108.;
+                    rows.values()
+                        .map(|&index| model.document.rows[index].cells.len())
+                        .max()
+                        .unwrap_or(1)
+                ],
+                row_height: 27.,
+                custom_rows: Vec::new(),
+                hidden_rows: Vec::new(),
+                merged: Vec::new(),
+            };
+            let layout = layout.cloned().unwrap_or_else(fallback);
+            let visible_rows: Rc<Vec<_>> = Rc::new(
+                (1..=layout.row_count)
+                    .filter(|row| layout.hidden_rows.binary_search(row).is_err())
+                    .collect(),
+            );
+            let total_width = layout.column_widths.iter().sum::<f32>() + ROW_LABEL_WIDTH;
+            self.review.sheet_cache = Some(Rc::new(SheetCache {
+                name: sheet_name.to_owned(),
+                layout,
+                rows,
+                visible_rows,
+                total_width,
+            }));
+        }
+        let cache = Rc::clone(self.review.sheet_cache.as_ref().unwrap());
         let active_cell = state.map(|(_, row)| *row).filter(|row| *row != 0);
         let target = self.review.sheet_column;
-        let current_key = (sheet_name.to_owned(), visible_rows.len());
+        let current_key = (sheet_name.to_owned(), cache.visible_rows.len());
         let horizontal = self.review.sheet_horizontal.clone();
         let same_sheet = self.review.sheet_list_key.as_ref() == Some(&current_key);
         if !same_sheet {
-            self.review.sheet_list.reset(visible_rows.len());
+            self.review.sheet_list.reset(cache.visible_rows.len());
             self.review.sheet_list_key = Some(current_key);
             horizontal.set_offset(point(px(0.), px(0.)));
         }
+        let sheet = &cache.layout;
+        let visible_rows = cache.visible_rows.clone();
+        let total = cache.total_width;
         if std::mem::take(&mut self.review.reveal_sheet_row) {
             if let Some(row) = active_cell
                 && let Ok(index) = visible_rows.binary_search(&row)
@@ -170,15 +188,17 @@ impl Desktop {
         let entity = cx.entity();
         let grid_model = self.review.model.clone().unwrap();
         let viewport = panel_viewport(citation.clone());
+        let grid_rows = Rc::clone(&cache);
         let grid = list(self.review.sheet_list.clone(), move |index, _, cx| {
             let row_number = visible_rows[index];
-            let row = rows
+            let row = grid_rows
+                .rows
                 .get(&row_number)
                 .and_then(|index| grid_model.document.rows.get(*index));
             entity.update(cx, |this, cx| {
                 this.workbook_row(
                     &grid_model,
-                    &sheet,
+                    &grid_rows.layout,
                     row_number,
                     row,
                     citation.clone(),

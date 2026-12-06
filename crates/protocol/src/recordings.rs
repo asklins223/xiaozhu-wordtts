@@ -27,7 +27,7 @@ impl RecordingPhase {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RecordingImport {
     pub id: Uuid,
     pub phase: RecordingPhase,

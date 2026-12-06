@@ -323,6 +323,18 @@ struct MockPlatform {
 impl MockPlatform {
     /// 前 `paper_failures` 个试卷模板列表请求返回 `code: 401`，模拟登录失效。
     fn start(paper_failures: usize) -> Result<Self> {
+        Self::with_paper_failure(
+            paper_failures,
+            "200 OK",
+            r#"{"code":401,"msg":"账号未登录"}"#,
+        )
+    }
+
+    fn with_paper_failure(
+        paper_failures: usize,
+        failure_status: &'static str,
+        failure_body: &'static str,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -364,9 +376,9 @@ impl MockPlatform {
                     } else if path == PAPER_PAGE_PATH && remaining.load(Ordering::SeqCst) > 0 {
                         remaining.fetch_sub(1, Ordering::SeqCst);
                         http_response(
-                            "200 OK",
+                            failure_status,
                             "application/json; charset=utf-8",
-                            r#"{"code":401,"msg":"账号未登录"}"#,
+                            failure_body,
                         )
                     } else {
                         let (first, second) = if path == QUESTION_PAGE_PATH {
@@ -461,6 +473,7 @@ fn run_sync(store: &Store, address: SocketAddr) -> Result<PaperTemplateCatalog> 
         &format!("http://{address}"),
         Duration::from_secs(5),
         Duration::from_secs(5),
+        None,
     )
 }
 
@@ -517,5 +530,27 @@ fn syncs_both_template_tabs_and_keeps_cache_on_partial_failure() -> Result<()> {
     );
     server.finish()?;
     failing.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an installed Chromium browser"]
+fn stops_at_the_first_rate_limit_and_keeps_the_previous_catalog() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_path_buf())?;
+    let catalog = publish(&store, fixture_templates())?;
+
+    for (status, body) in [
+        ("429 Too Many Requests", "Rate limited"),
+        ("200 OK", r#"{"code":"429","msg":"请求频繁"}"#),
+    ] {
+        let server = MockPlatform::with_paper_failure(2, status, body)?;
+        let error = run_sync(&store, server.address).unwrap_err();
+        assert!(error.is::<crate::browser::RateLimited>(), "{error:#}");
+        assert_eq!(server.paper_failures.load(Ordering::SeqCst), 1);
+        assert_eq!(load(&store)?, Some(catalog.clone()));
+        assert!(!server.non_get.load(Ordering::SeqCst));
+        server.finish()?;
+    }
     Ok(())
 }
