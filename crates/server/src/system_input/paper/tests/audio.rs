@@ -159,6 +159,13 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
         page.fill_expression("document.querySelector('#wrong')", "teacher|parents")?;
         let error = verify_saved_groups(&mut page, &job, &group).unwrap_err();
         assert!(format!("{error:#}").contains("「错误回答」与文稿不一致"));
+        page.fill_expression("document.querySelector('#wrong')", "teacher||parents")?;
+        page.eval("document.querySelector('#shared-name').textContent = ''")?;
+        let error = verify_saved_groups(&mut page, &job, &group).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("缺少已保存的音频"),
+            "保存后的页面缺少音频时必须判定失败：{error:#}"
+        );
         let _ = browser.close();
         Ok(())
     })();

@@ -4,27 +4,66 @@ use std::io::{Cursor, Read};
 
 use serde_json::Value;
 use wordtts_protocol::{
-    AutomationApplyReview, AutomationDraftRequest, AutomationGoal, AutomationReview,
-    AutomationReviewChoice, AutomationReviewKind, AutomationReviewRequest, AutomationRunRequest,
-    AutomationState, AutomationStatus, AutomationVoiceChoiceRequest, CollectionExport,
-    CollectionStatus, ExtensionsStatus, PaperChoice, PaperConfig, PaperTemplateReview,
-    PaperTemplateReviewRequest, TextbookClassification, TextbookInputDraft, TextbookTitleOrigin,
-    TextbookTitleRequest, TextbookTitleSuggestion,
+    AutomationApplyReview, AutomationBlocker, AutomationDraftRequest, AutomationGoal,
+    AutomationReview, AutomationReviewChoice, AutomationReviewKind, AutomationReviewRequest,
+    AutomationRunRequest, AutomationState, AutomationStatus, AutomationVoiceChoiceRequest,
+    CollectionExport, CollectionStatus, ExtensionsStatus, PaperChoice, PaperConfig,
+    PaperTemplateReview, PaperTemplateReviewRequest, TextbookClassification, TextbookInputDraft,
+    TextbookTitleOrigin, TextbookTitleRequest, TextbookTitleSuggestion,
 };
 
 fn import_test_model(server: &Server) -> Result<ExtensionsStatus> {
-    let package = serde_json::json!({
-        "schema_version": 1,
-        "ranker": {
-            "revision": "workflow-ranker-v1", "bias": -3.0, "weights": [7.0, 7.0, 7.0, 1.0, 0.0],
-            "minimum": 90, "gap": 15,
-        },
-        "names": {
-            "revision": "english-name-gender-v1",
-            "male": ["peter", "tom"], "female": ["alice", "emma", "helen"],
-        },
-    });
-    json(server.post("/extensions/automation-model/import", &package)?)
+    let mut model = b"GGUF".to_vec();
+    model.extend_from_slice(&3_u32.to_le_bytes());
+    model.extend_from_slice(&1_u64.to_le_bytes());
+    model.extend_from_slice(&1_u64.to_le_bytes());
+    model.extend_from_slice(&[0_u8; 64]);
+    json(
+        server
+            .agent
+            .post(server.url("/extensions/automation-model/import"))
+            .header("Authorization", server.auth())
+            .header("Content-Type", "application/octet-stream")
+            .send(&model[..])?,
+    )
+}
+
+#[test]
+fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
+    let mut server = Server::start()?;
+    let job = server.import("人教九上课文跟读U1.docx")?;
+    let base = format!("/jobs/{}/workflow", job.id);
+    let run = request(&job, AutomationGoal::Platform);
+    let _: AutomationState = json(server.post(&format!("{base}/run"), &run)?)?;
+    let waiting = until(|| {
+        let state: AutomationState = json(server.get(&base)?)?;
+        Ok(state
+            .run
+            .as_ref()
+            .is_some_and(|run| run.status == AutomationStatus::Waiting)
+            .then_some(state))
+    })?;
+    let run = waiting.run.context("workflow was not saved")?;
+    assert_eq!(run.blocker, Some(AutomationBlocker::Voices));
+    assert!(run.message.unwrap().contains("确认音色"));
+    Ok(())
+}
+
+#[test]
+fn rejects_model_files_that_only_carry_the_gguf_header() -> Result<()> {
+    let server = Server::start()?;
+    let mut bare = b"GGUF".to_vec();
+    bare.extend_from_slice(&3_u32.to_le_bytes());
+    let rejected = server
+        .agent
+        .post(server.url("/extensions/automation-model/import"))
+        .header("Authorization", server.auth())
+        .header("Content-Type", "application/octet-stream")
+        .send(&bare[..])?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let extensions: ExtensionsStatus = json(server.get("/extensions")?)?;
+    assert!(!extensions.automation_model.installed);
+    Ok(())
 }
 
 fn save_draft(
@@ -402,7 +441,7 @@ fn textbook_title_lookup_preserves_the_draft_until_adopted() -> Result<()> {
         unavailable
             .body_mut()
             .read_to_string()?
-            .contains("尚未配置")
+            .contains("导入本机模型")
     );
     let mut conflicting = titles.to_vec();
     let mut conflict = titles[0].clone();

@@ -9,7 +9,8 @@ use wordtts_protocol::{
     textbook_unit_key,
 };
 
-use super::{Candidate, Catalog, Decision, Model, key, text_score};
+use super::{Answer, Candidate, Catalog, Decider, Decision, Task, key};
+use crate::error::ServiceError;
 use crate::system_input;
 use crate::system_input::textbook_catalog::titles::BilingualTitles;
 
@@ -31,8 +32,8 @@ pub(in crate::automation) fn paper(
     manual_category: bool,
     options: &PaperOptions,
     templates: Option<&PaperTemplateCatalog>,
-    model: Option<&Model>,
-) -> InputSuggestion {
+    decider: Option<&dyn Decider>,
+) -> Result<InputSuggestion, ServiceError> {
     let facts = super::super::assess(job).facts;
     let fact = |key: &str| facts.iter().find(|fact| fact.key == key);
     let category = fact("entry.paper_category")
@@ -93,9 +94,9 @@ pub(in crate::automation) fn paper(
         &mut config,
         options,
         &evidence,
-        model,
+        decider,
         fill_district,
-    ));
+    )?);
     if config.grade_id.is_empty() {
         let grades: Vec<_> = options
             .stages
@@ -104,13 +105,18 @@ pub(in crate::automation) fn paper(
             .flat_map(|stage| stage.grades.iter().map(move |grade| (&stage.choice, grade)))
             .collect();
         let grade_fact = fact("entry.grade").map_or("", |fact| fact.value.as_str());
+        let grade_evidence = format!(
+            "{} {} {}",
+            job.manuscript.filename, job.manuscript.title, grade_fact
+        );
         let decision = choose_paper(
             "paper.grade",
             grades.iter().map(|(_, grade)| *grade),
-            grade_fact,
+            &grade_evidence,
+            decider,
+            Some(Task::Grade),
             false,
-            model,
-        );
+        )?;
         if let Some((stage, grade)) = decision
             .accepted()
             .and_then(|id| grades.iter().find(|(_, grade)| grade.id == id))
@@ -127,9 +133,10 @@ pub(in crate::automation) fn paper(
             "paper.type",
             options.paper_types.iter(),
             &evidence,
+            decider,
+            None,
             true,
-            model,
-        );
+        )?;
         if let Some(kind) = decision
             .accepted()
             .and_then(|id| options.paper_types.iter().find(|choice| choice.id == id))
@@ -182,7 +189,6 @@ pub(in crate::automation) fn paper(
                         )
                     })
                     .collect(),
-                None,
                 template_waiting.unwrap_or("录入范围和文稿题型与模板一致"),
             );
             if selected.is_none() {
@@ -217,39 +223,68 @@ pub(in crate::automation) fn paper(
         })
         .or_else(|| template_waiting.map(str::to_owned))
         .or_else(|| config.validate_template().err().map(str::to_owned));
-    InputSuggestion {
+    Ok(InputSuggestion {
         config: SystemInputConfig::Paper(config),
         decisions,
         waiting,
         refresh_catalog,
-    }
+    })
 }
 
 fn choose_paper<'a>(
     field: &str,
     choices: impl Iterator<Item = &'a PaperChoice>,
     evidence: &str,
+    decider: Option<&dyn Decider>,
+    task: Option<Task>,
     allow_unique: bool,
-    model: Option<&Model>,
-) -> Decision {
+) -> Result<Decision, ServiceError> {
     let choices: Vec<_> = choices.collect();
-    let unique = allow_unique && choices.len() == 1;
-    Decision::rank(
+    let picked = if allow_unique && choices.len() == 1 {
+        Some(0)
+    } else if let Some(index) = mentioned_choice(&choices, evidence) {
+        Some(index)
+    } else if let (Some(decider), Some(task), true) =
+        (decider, task, (2..=8).contains(&choices.len()))
+    {
+        let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        match decider.choose(task, evidence, &labels, false)? {
+            Answer::Option(index) => Some(index),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(Decision::rank(
         field.into(),
         Catalog::Paper,
         choices
-            .into_iter()
-            .map(|choice| {
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| {
                 Candidate::new(
                     &choice.id,
                     &choice.label,
-                    text_score(model, evidence, &choice.label, unique),
+                    if Some(index) == picked { 100 } else { 0 },
                 )
             })
             .collect(),
-        model,
         evidence,
-    )
+    ))
+}
+
+fn mentioned_choice(choices: &[&PaperChoice], evidence: &str) -> Option<usize> {
+    let evidence = key(evidence);
+    let matches: Vec<usize> = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, choice)| {
+            let name = key(&choice.label);
+            name.chars().count() >= 2 && evidence.contains(&name)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    (matches.len() == 1).then(|| matches[0])
 }
 
 fn fact_decision(field: &str, value: &str, evidence: &str) -> Decision {
@@ -257,7 +292,6 @@ fn fact_decision(field: &str, value: &str, evidence: &str) -> Decision {
         field.into(),
         Catalog::Paper,
         vec![Candidate::new(value, value, 100)],
-        None,
         evidence,
     )
 }
@@ -456,7 +490,6 @@ pub(in crate::automation) fn textbook(
                     format!("textbook.{}.{level}", record.unit_id),
                     Catalog::Textbook,
                     candidates,
-                    None,
                     &evidence,
                 );
                 // Existing selections must match their live directory label or a
@@ -506,7 +539,6 @@ pub(in crate::automation) fn textbook(
                     format!("textbook.{}.{field}", record.unit_id),
                     Catalog::Textbook,
                     vec![Candidate::new(title, title, 100)],
-                    None,
                     "乐学同教材、单元和课时的双语课名",
                 ));
             }

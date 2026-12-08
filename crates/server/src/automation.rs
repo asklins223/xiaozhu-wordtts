@@ -1,4 +1,6 @@
+pub(crate) mod local_model;
 pub(super) mod model;
+mod runtime;
 mod suggestions;
 pub(super) mod workflow;
 

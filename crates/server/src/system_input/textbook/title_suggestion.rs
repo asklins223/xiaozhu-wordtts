@@ -16,8 +16,6 @@ use crate::error::ServiceError;
 use crate::store::Store;
 use crate::{ApiResult, StateData, automation, blocking};
 
-mod runtime;
-
 pub(in crate::system_input) fn routes() -> Router<StateData> {
     Router::new().route("/jobs/{id}/system-input/textbook-title", post(suggest))
 }
@@ -108,7 +106,7 @@ fn resolve(
         }
     }
 
-    let translation = runtime::translate(&store.root, body, language)?;
+    let translation = automation::local_model::translate(&store.root, body, language)?;
     let translation = translation.trim();
     let title = format!("{prefix}{translation}");
     if !valid_text(translation)

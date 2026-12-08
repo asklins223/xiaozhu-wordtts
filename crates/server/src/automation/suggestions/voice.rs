@@ -1,27 +1,74 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use serde::Deserialize;
 use wordtts_protocol::{
     GenerateRequest, Language, Manuscript, ReviewGroup, Segment, Voice, VoiceRole, VoiceSettings,
     VoiceSlot, speaker_key, xunfei_common_id,
 };
 
-use super::{Candidate, Catalog, Decision};
-use crate::automation::model::NameModel;
+use super::{Answer, Candidate, Catalog, Decider, Decision, Task};
+use crate::automation::model;
+use crate::error::ServiceError;
 
 mod evidence;
+
+/// 公开的英语姓名统计，只用于仅凭姓名时的常见性别判断。
+#[derive(Deserialize)]
+struct NameModel {
+    male: BTreeSet<String>,
+    female: BTreeSet<String>,
+}
+
+static NAMES: LazyLock<NameModel> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/english-name-gender-v1.json"
+    )))
+    .expect("内置的英语姓名性别数据无效")
+});
+
+const NAME_MODEL: &str = "english-name-gender-v1";
+
+fn name_gender(label: &str) -> Option<VoiceRole> {
+    let name = label.split_whitespace().next()?.to_ascii_lowercase();
+    if NAMES.male.contains(&name) {
+        Some(VoiceRole::Male)
+    } else if NAMES.female.contains(&name) {
+        Some(VoiceRole::Female)
+    } else {
+        None
+    }
+}
 
 struct Role<'a> {
     label: &'a str,
     slots: BTreeSet<VoiceSlot>,
+    lines: Vec<String>,
     evidence: evidence::Evidence,
 }
 
 impl Role<'_> {
-    fn gender<'a>(&self, names: &'a NameModel) -> (Option<VoiceRole>, Option<&'a str>) {
-        match self.evidence.resolution() {
-            evidence::Resolution::Known(role) => (Some(role), None),
-            evidence::Resolution::Conflict => (None, None),
-            evidence::Resolution::Unknown => (names.gender(self.label), Some(names.revision())),
+    fn model_evidence(&self, paragraphs: &[&str]) -> String {
+        let name = super::key(self.label);
+        let mut lines = vec![format!("角色：{}", self.label)];
+        if !self.lines.is_empty() {
+            lines.push("台词：".into());
+            lines.extend(self.lines.iter().cloned());
         }
+        let notes = paragraphs
+            .iter()
+            .filter(|text| !name.is_empty() && super::key(text).contains(&name))
+            .take(3);
+        let mut has_notes = false;
+        for note in notes {
+            if !has_notes {
+                lines.push("角色表：".into());
+                has_notes = true;
+            }
+            lines.push((*note).to_owned());
+        }
+        lines.join("\n")
     }
 }
 
@@ -114,8 +161,8 @@ pub(in crate::automation) fn suggest(
     manuscript: &Manuscript,
     request: &mut GenerateRequest,
     voices: &[Voice],
-    names: Option<&NameModel>,
-) -> Vec<Decision> {
+    decider: Option<&dyn Decider>,
+) -> Result<Vec<Decision>, ServiceError> {
     let active = manuscript
         .segments
         .iter()
@@ -129,9 +176,17 @@ pub(in crate::automation) fn suggest(
             let role = roles.entry(speaker_key(label)).or_insert_with(|| Role {
                 label,
                 slots: BTreeSet::new(),
+                lines: Vec::new(),
                 evidence: evidence::Evidence::default(),
             });
             role.slots.insert(utterance.slot);
+            let line = utterance.text.trim();
+            if !line.is_empty()
+                && role.lines.len() < 4
+                && !role.lines.iter().any(|item| item == line)
+            {
+                role.lines.push(line.chars().take(160).collect());
+            }
             let parsed = match utterance.slot {
                 VoiceSlot::EnglishMale => Some(VoiceRole::Male),
                 VoiceSlot::EnglishFemale => Some(VoiceRole::Female),
@@ -146,7 +201,7 @@ pub(in crate::automation) fn suggest(
         }
     }
     if roles.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut groups = Vec::new();
@@ -178,6 +233,12 @@ pub(in crate::automation) fn suggest(
             .map(|(_, segment)| VoiceGroup::from_segments([*segment], &request.settings, voices)),
     );
 
+    let paragraphs: Vec<&str> = manuscript
+        .review
+        .iter()
+        .flat_map(|review| &review.paragraphs)
+        .map(|paragraph| paragraph.text.as_str())
+        .collect();
     let mut decisions = Vec::new();
     for (key, mut role) in roles {
         if let Some(gender) = evidence::label(role.label) {
@@ -192,17 +253,33 @@ pub(in crate::automation) fn suggest(
         if explicit.is_some_and(|id| !occupied.contains(id.as_str())) {
             continue;
         }
-        let Some(names) = names else {
+        let Some(decider) = decider else {
             decisions.push(Decision::rank(
                 format!("role.{key}"),
                 Catalog::Voice,
                 Vec::new(),
-                None,
                 role.label,
             ));
             continue;
         };
-        let (gender, model) = role.gender(names);
+        let (gender, source) = match role.evidence.resolution() {
+            evidence::Resolution::Known(role) => (Some(role), None),
+            evidence::Resolution::Conflict => (None, None),
+            evidence::Resolution::Unknown => match name_gender(role.label) {
+                Some(gender) => (Some(gender), Some(NAME_MODEL)),
+                None => {
+                    let evidence = role.model_evidence(&paragraphs);
+                    let gender =
+                        match decider.choose(Task::Voice, &evidence, &["男声", "女声"], false)?
+                        {
+                            Answer::Option(0) => Some(VoiceRole::Male),
+                            Answer::Option(1) => Some(VoiceRole::Female),
+                            _ => None,
+                        };
+                    (gender, Some(model::MODEL_LABEL))
+                }
+            },
+        };
         let available = voices.iter().filter(|voice| {
             english_xunfei(voice)
                 && role
@@ -231,16 +308,17 @@ pub(in crate::automation) fn suggest(
             format!("role.{key}"),
             Catalog::Voice,
             candidates,
-            None,
             role.label,
         );
-        decision.model = model.map(str::to_owned);
+        if let Some(source) = source {
+            decision.model = Some(source.into());
+        }
         if let Some(id) = decision.accepted() {
             request.settings.role_voices.insert(key, id.to_owned());
         }
         decisions.push(decision);
     }
-    decisions
+    Ok(decisions)
 }
 
 #[cfg(test)]
@@ -252,12 +330,34 @@ mod tests {
 
     use super::*;
 
-    fn names() -> NameModel {
-        serde_json::from_value(serde_json::json!({
-            "revision": "english-name-gender-v1", "male": ["tom"],
-            "female": ["alice", "betty", "emma"],
-        }))
-        .unwrap()
+    fn names() -> Names {
+        Names
+    }
+
+    struct Names;
+
+    impl Decider for Names {
+        fn choose(
+            &self,
+            task: Task,
+            evidence: &str,
+            _options: &[&str],
+            _sync: bool,
+        ) -> Result<Answer, ServiceError> {
+            assert!(matches!(task, Task::Voice));
+            let key = super::super::key(evidence);
+            let answer = if ["alice", "betty", "emma"]
+                .iter()
+                .any(|name| key.contains(name))
+            {
+                Some(1)
+            } else if key.contains("tom") {
+                Some(0)
+            } else {
+                None
+            };
+            Ok(answer.map_or(Answer::Unsure, Answer::Option))
+        }
     }
 
     fn segment(id: u32, speaker: Option<&str>, role: Option<VoiceRole>) -> Segment {
@@ -383,7 +483,7 @@ mod tests {
     #[test]
     fn uses_distinct_english_voices_in_each_group_and_keeps_fixed_slots() {
         let (manuscript, mut request, voices) = fixture();
-        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names()));
+        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names())).unwrap();
         assert_eq!(decisions.len(), 4);
         assert!(decisions.iter().all(|decision| decision.applied));
         assert_eq!(request.settings.role_voices["alice"], FEMALE_ALT);
@@ -430,7 +530,7 @@ mod tests {
                 marked_red: Vec::new(),
             });
 
-        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names()));
+        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names())).unwrap();
         assert_eq!(request.settings.role_voices["avery"], XUNFEI_GEORGE);
         assert_eq!(request.settings.role_voices["rory"], FEMALE_ALT);
         for role in ["teacher han", "alice"] {
@@ -472,7 +572,7 @@ mod tests {
             })
             .collect();
 
-        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names()));
+        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names())).unwrap();
         assert_eq!(request.settings.role_voices["fenn pine"], XUNFEI_GEORGE);
         for role in ["hale", "kerry pike"] {
             assert!(!request.settings.role_voices.contains_key(role));
@@ -497,7 +597,7 @@ mod tests {
             .role_voices
             .insert("betty".into(), FEMALE_ALT.into());
 
-        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names()));
+        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names())).unwrap();
         for role in ["alice", "avery", "betty"] {
             assert!(
                 decisions

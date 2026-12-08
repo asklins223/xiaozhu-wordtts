@@ -1,14 +1,15 @@
 use wordtts_protocol::{PaperChoice, PaperConfig, PaperOptions};
 
-use super::{Candidate, Catalog, Decision, Model, key, text_score};
+use super::{Answer, Candidate, Catalog, Decider, Decision, Task, key};
+use crate::error::ServiceError;
 
 pub(super) fn suggest(
     config: &mut PaperConfig,
     options: &PaperOptions,
     evidence: &str,
-    model: Option<&Model>,
+    decider: Option<&dyn Decider>,
     fill_district: bool,
-) -> Vec<Decision> {
+) -> Result<Vec<Decision>, ServiceError> {
     let mut decisions = Vec::new();
     let normalized = key(evidence);
     let named: Vec<_> = options
@@ -24,11 +25,10 @@ pub(super) fn suggest(
                 .iter()
                 .map(|province| Candidate::new(&province.choice.id, &province.choice.label, 100))
                 .collect(),
-            None,
             evidence,
         );
         let Some(province) = decision.accepted().and_then(|id| options.province(id)) else {
-            return vec![decision];
+            return Ok(vec![decision]);
         };
         config.province_id.clone_from(&province.choice.id);
         config.province_label.clone_from(&province.choice.label);
@@ -48,32 +48,45 @@ pub(super) fn suggest(
                     .map(move |city| (province, &city.choice))
             })
             .collect();
+        let matched: Vec<usize> = cities
+            .iter()
+            .enumerate()
+            .filter(|(_, (province, city))| mentioned_city(&normalized, &province.choice, city))
+            .map(|(index, _)| index)
+            .collect();
+        let mut picked = match matched.as_slice() {
+            [index] => Some(*index),
+            _ => None,
+        };
+        if picked.is_none()
+            && (2..=8).contains(&matched.len())
+            && let Some(decider) = decider
+        {
+            let labels: Vec<&str> = matched
+                .iter()
+                .map(|index| cities[*index].1.label.as_str())
+                .collect();
+            if let Answer::Option(index) = decider.choose(Task::City, evidence, &labels, false)? {
+                picked = Some(matched[index]);
+            }
+        }
         let decision = Decision::rank(
             "paper.city".into(),
             Catalog::Paper,
             cities
                 .iter()
-                .map(|(province, city)| {
-                    let label = city.label.trim_end_matches('市');
-                    let province_name = key(&province.choice.label);
-                    // “吉林省”本身不能证明选择了吉林市。直辖市的省市标签一致。
-                    let score = if province.choice.label != city.label
-                        && province_name.starts_with(label)
-                    {
-                        text_score(model, &normalized.replace(&province_name, ""), label, false)
-                    } else {
-                        text_score(model, &normalized, label, false)
-                    };
-                    Candidate::new(&city.id, &city.label, score)
+                .enumerate()
+                .map(|(index, (_, city))| {
+                    Candidate::new(
+                        &city.id,
+                        &city.label,
+                        if picked == Some(index) { 100 } else { 0 },
+                    )
                 })
                 .collect(),
-            model,
             evidence,
         );
-        if let Some((province, city)) = decision
-            .accepted()
-            .and_then(|id| cities.iter().find(|(_, city)| city.id == id))
-        {
+        if let Some((province, city)) = picked.and_then(|index| cities.get(index).copied()) {
             config.province_id.clone_from(&province.choice.id);
             config.province_label.clone_from(&province.choice.label);
             config.city_id.clone_from(&city.id);
@@ -93,11 +106,25 @@ pub(super) fn suggest(
             "paper.districts".into(),
             Catalog::Paper,
             vec![Candidate::new(&district.id, &district.label, 100)],
-            None,
             evidence,
         ));
     }
-    decisions
+    Ok(decisions)
+}
+
+fn mentioned_city(evidence: &str, province: &PaperChoice, city: &PaperChoice) -> bool {
+    let label = city.label.trim_end_matches('市');
+    let name = key(label);
+    if name.is_empty() {
+        return false;
+    }
+    let province_name = key(&province.label);
+    // “吉林省”本身不能证明选择了吉林市。直辖市的省市标签一致。
+    if province.label != city.label && province_name.starts_with(&name) {
+        evidence.replace(&province_name, "").contains(&name)
+    } else {
+        evidence.contains(&name)
+    }
 }
 
 fn attached_district<'a>(

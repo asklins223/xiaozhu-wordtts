@@ -89,6 +89,7 @@ impl Desktop {
             && self.workflow.state.draft.is_some();
         let has_entry = self.document_entry_kind().is_some();
         let can_start = self.busy.is_none();
+        let voice_blocked = self.workflow_voice_blocked();
         if self.workflow_review_available() {
             panel = panel.child(self.workflow_action(
                 "automation-review",
@@ -100,10 +101,36 @@ impl Desktop {
                 cx,
                 |this, window, cx| this.open_workflow_review(window, cx),
             ));
+        } else if voice_blocked {
+            panel = panel.child(self.workflow_action(
+                "automation-adjust-voices",
+                "调整角色音色",
+                Icon::Waveform,
+                palette.blue,
+                can_start,
+                palette,
+                cx,
+                |this, window, cx| this.present(Overlay::ReadingSettings, window, cx),
+            ));
+            if self.workflow_review_needs_model() {
+                panel = panel.child(self.workflow_action(
+                    "automation-import-model",
+                    "导入本机模型",
+                    Icon::Gear,
+                    palette.muted,
+                    can_start,
+                    palette,
+                    cx,
+                    |this, window, cx| {
+                        this.select_settings_tab(crate::SettingsTab::Extensions, cx);
+                        this.present(Overlay::Settings, window, cx);
+                    },
+                ));
+            }
         } else if self.workflow_review_needs_model() {
             panel = panel.child(self.workflow_action(
                 "automation-import-model",
-                "导入离线建议模型",
+                "导入本机模型",
                 Icon::Gear,
                 palette.blue,
                 can_start,
@@ -145,27 +172,36 @@ impl Desktop {
                 },
             ));
         }
-        let audio_ready = self
-            .job
-            .as_ref()
-            .is_some_and(|job| matches!(job.stage, Stage::Ready | Stage::Accepted));
+        let stage = self.job.as_ref().map(|job| job.stage);
+        let audio_ready = matches!(stage, Some(Stage::Ready | Stage::Accepted));
         let resume_goal = self.workflow_resume_goal();
-        panel = panel.child(self.workflow_action(
-            "automation-goal-audio",
-            if resume_goal == Some(AutomationGoal::Audio) {
-                "自动继续音频任务"
-            } else if audio_ready {
-                "确认现有音频"
-            } else {
-                "只生成音频"
-            },
-            Icon::Waveform,
-            palette.muted,
-            can_start,
-            palette,
-            cx,
-            |this, _, cx| this.start_workflow(AutomationGoal::Audio, cx),
-        ));
+        if resume_goal == Some(AutomationGoal::Audio) || !audio_ready {
+            panel = panel.child(self.workflow_action(
+                "automation-goal-audio",
+                if resume_goal == Some(AutomationGoal::Audio) {
+                    "自动继续音频任务"
+                } else {
+                    "只生成音频"
+                },
+                Icon::Waveform,
+                palette.muted,
+                can_start,
+                palette,
+                cx,
+                |this, _, cx| this.start_workflow(AutomationGoal::Audio, cx),
+            ));
+        } else if stage == Some(Stage::Ready) {
+            panel = panel.child(self.workflow_action(
+                "automation-confirm-audio",
+                "确认现有音频",
+                Icon::Waveform,
+                palette.muted,
+                can_start,
+                palette,
+                cx,
+                |this, _, cx| this.confirm_workflow_audio(cx),
+            ));
+        }
         if has_entry {
             panel = panel.child(self.workflow_action(
                 "automation-goal-platform",
@@ -177,7 +213,11 @@ impl Desktop {
                     "生成音频并录入乐学"
                 },
                 Icon::Arrow,
-                palette.blue,
+                if voice_blocked {
+                    palette.muted
+                } else {
+                    palette.blue
+                },
                 self.can_resume_workflow(AutomationGoal::Platform),
                 palette,
                 cx,

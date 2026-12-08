@@ -490,23 +490,17 @@ impl Client {
         path: &Path,
     ) -> Result<wordtts_protocol::ExtensionsStatus> {
         let file = File::open(path).context("无法读取模型文件")?;
-        let limit = wordtts_protocol::MAX_AUTOMATION_MODEL_BYTES;
-        let mut bytes = Vec::new();
-        file.take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .context("无法读取模型文件")?;
-        ensure!(
-            !bytes.is_empty() && bytes.len() <= limit,
-            "请选择有效的离线建议模型文件"
-        );
+        let size = file.metadata().context("无法读取模型文件")?.len();
+        let limit = wordtts_protocol::MAX_AUTOMATION_MODEL_BYTES as u64;
+        ensure!(size > 0 && size <= limit, "请选择有效的本机模型文件");
         let (url, authorization) = self.target("/extensions/automation-model/import");
         let response = self
             .agent
             .post(url)
             .header(header::AUTHORIZATION, authorization)
-            .header(header::CONTENT_TYPE, "application/json")
-            .send(bytes)
-            .context("无法导入离线建议模型")?;
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .send(file)
+            .context("无法导入本机模型")?;
         read_json(response)
     }
 

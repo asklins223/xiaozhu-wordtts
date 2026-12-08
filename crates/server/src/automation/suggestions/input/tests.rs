@@ -63,7 +63,7 @@ fn paper_choice(id: &str, label: &str) -> PaperChoice {
 fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
     let options = paper_options::options()?;
     let mut province = blank_paper();
-    paper_region::suggest(&mut province, options, "2028年吉林省九年级英语", None, true);
+    paper_region::suggest(&mut province, options, "2028年吉林省九年级英语", None, true).unwrap();
     assert_eq!(province.province_label, "吉林省");
     assert!(province.city_id.is_empty());
 
@@ -74,7 +74,8 @@ fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
         "2028年吉林省长春市南关区八年级英语听说测试",
         None,
         true,
-    );
+    )
+    .unwrap();
     assert_eq!(exact.city_label, "长春市");
     assert_eq!(exact.district_labels, ["南关区"]);
 
@@ -85,7 +86,8 @@ fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
         "2028年吉林省长春市南关区八年级英语听说测试",
         None,
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(manual.city_label, "长春市");
     assert!(manual.district_ids.is_empty());
 
@@ -96,7 +98,8 @@ fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
         "广东省广州市天河区、广州市越秀区听说测试题",
         None,
         true,
-    );
+    )
+    .unwrap();
     assert_eq!(ambiguous.city_label, "广州市");
     assert!(ambiguous.district_ids.is_empty());
     Ok(())
@@ -109,7 +112,7 @@ fn whole_paper_duration_requires_explicit_evidence_or_a_saved_value() -> Result<
     source.manuscript.title.push_str("（考试时间：３５分钟）");
     assert_eq!(declared_duration(&source), Some(35));
     let options = paper_options::options()?;
-    let result = paper(&source, None, true, options, None, None);
+    let result = paper(&source, None, true, options, None, None).unwrap();
     let SystemInputConfig::Paper(mut config) = result.config else {
         panic!("expected paper");
     };
@@ -122,14 +125,15 @@ fn whole_paper_duration_requires_explicit_evidence_or_a_saved_value() -> Result<
         options,
         None,
         None,
-    );
+    )
+    .unwrap();
     let SystemInputConfig::Paper(config) = result.config else {
         panic!("expected paper");
     };
     assert_eq!(config.answer_time_minutes, 30);
 
     source.manuscript.filename = "2028英语听说测试（考试时间：40分钟）.docx".into();
-    let result = paper(&source, None, true, options, None, None);
+    let result = paper(&source, None, true, options, None, None).unwrap();
     let SystemInputConfig::Paper(config) = result.config else {
         panic!("expected paper");
     };
@@ -206,6 +210,7 @@ fn selects_only_catalog_templates_that_fit_the_parsed_paper() -> Result<()> {
             }),
             None,
         )
+        .unwrap()
     };
     let selection = |suggestion: InputSuggestion| {
         let SystemInputConfig::Paper(config) = suggestion.config else {

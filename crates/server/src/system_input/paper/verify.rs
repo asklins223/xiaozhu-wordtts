@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    Job, ReviewEntry, ReviewGroup, answer_rows_expression, answer_selected_expression,
+    Job, ReviewEntry, ReviewGroup, answer_rows_expression, answer_selected_expression, audio,
     card_expression, card_prompt, choice_answer, labeled_editor, labeled_editor_in_scope,
     labeled_input_in_scope, option_editor_expression, response, retelling, scoring, visit_sections,
 };
@@ -53,6 +53,18 @@ pub(in crate::system_input) fn verify_saved_groups(
                             "听力原文",
                         )
                         .with_context(|| format!("第 {number} 题"))?;
+                        // 保存后的录音材料必须仍带有本段音频；只有文件名回显
+                        // 或音频预览都能证明平台保留了上传。
+                        let region = audio::page_region(&["原文音频", "音频"], occurrence);
+                        ensure!(
+                            page.eval(&audio::rendered(
+                                &region,
+                                &format!("{:04}", material.segment_id)
+                            ))?
+                            .as_bool()
+                                == Some(true),
+                            "第 {number} 题的听力材料缺少已保存的音频"
+                        );
                     }
                 }
             }

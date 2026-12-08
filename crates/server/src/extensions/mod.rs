@@ -71,7 +71,9 @@ pub fn status(store: &Store) -> ExtensionsStatus {
         asr,
         automation_model: ExtensionItem {
             installed: crate::automation::model::installed(&store.root),
-            detail: "从本机文件导入，用于角色音色和录入字段建议".into(),
+            detail:
+                "导入训练好的 .gguf 模型，用于角色音色、录入字段建议和课名翻译；仅在挑选建议时运行。"
+                    .into(),
             ..Default::default()
         },
         browser,

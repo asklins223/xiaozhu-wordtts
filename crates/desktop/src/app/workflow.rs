@@ -326,6 +326,36 @@ impl Desktop {
         cx.notify();
     }
 
+    /// 确认已生成的现有音频，与录入前的「确认音频」是同一次验收。
+    pub(crate) fn confirm_workflow_audio(&mut self, cx: &mut Context<Self>) {
+        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
+            return;
+        };
+        if job.stage != Stage::Ready || self.busy.is_some() || self.workflow.command {
+            return;
+        }
+        let (id, version) = (job.id, job.version);
+        self.busy = Some("正在确认音频");
+        self.workflow.error = None;
+        Self::request(
+            cx,
+            move || client.accept(id, version),
+            move |this, result, cx| {
+                if this.job.as_ref().is_none_or(|job| job.id != id) {
+                    return;
+                }
+                this.busy = None;
+                match result {
+                    Ok(job) => this.adopt(job, cx),
+                    Err(error) => this.workflow.error = Some(error.to_string()),
+                }
+                this.observe_workflow(Duration::ZERO, cx);
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
     pub(crate) fn stop_workflow(&mut self, cx: &mut Context<Self>) {
         let (Some(client), Some(id), Some(run)) = (
             self.client.clone(),
@@ -569,7 +599,7 @@ impl Desktop {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择离线建议模型".into()),
+            prompt: Some("选择本机模型（.gguf）".into()),
         });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;

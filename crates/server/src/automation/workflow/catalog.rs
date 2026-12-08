@@ -5,7 +5,7 @@ use wordtts_protocol::{CatalogSync, EntryKind, Job, SystemInputConfig};
 
 use super::{load, running, save};
 use crate::StateData;
-use crate::automation::model::Model;
+use crate::automation::suggestions::Decider;
 use crate::automation::suggestions::input::{self, InputSuggestion};
 use crate::error::ServiceError;
 use crate::store::Store;
@@ -17,10 +17,10 @@ pub(super) fn suggest(
     kind: EntryKind,
     draft: Option<SystemInputConfig>,
     manual_category: bool,
-    model: &Model,
+    decider: Option<&dyn Decider>,
 ) -> Result<InputSuggestion, ServiceError> {
     match kind {
-        EntryKind::Paper => Ok(input::paper(
+        EntryKind::Paper => input::paper(
             job,
             draft,
             manual_category,
@@ -28,8 +28,8 @@ pub(super) fn suggest(
             paper_catalog::load(store)
                 .map_err(ServiceError::internal)?
                 .as_ref(),
-            Some(model),
-        )),
+            decider,
+        ),
         EntryKind::Textbook => {
             let bilingual = textbook_catalog::titles::load(&store.root)
                 .inspect_err(|error| eprintln!("乐学课名缓存：{error:#}"))

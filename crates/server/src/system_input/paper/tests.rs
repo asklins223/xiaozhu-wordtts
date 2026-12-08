@@ -721,6 +721,7 @@ document.querySelector('#search').onclick=()=> {
 fn saved_choice_content() -> String {
     r#"<button>听后选择</button>
 <div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true">Where are you going?</div></div></div>
+<div><span>原文音频</span><div class="examAudioContent"><span class="showNameContent">0001.mp3</span></div></div>
 <div class="card"><div>小题 1(选择题)</div>
 <div><span>题干</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true">Where are you going?</div></div></div>
 <div class="rich-text-editor"><div class="editor-content" data-placeholder="请输入选项" contenteditable="true">Library</div></div>
@@ -735,6 +736,11 @@ fn saved_retelling_content() -> String {
             r#"<div><span>{label}</span><div class="rich-text-editor"><div class="editor-content" contenteditable="true">{text}</div></div></div>"#
         )
     };
+    let audio = |stem: &str| {
+        format!(
+            r#"<div><span>原文音频</span><div class="examAudioContent"><span class="showNameContent">{stem}.mp3</span></div></div>"#
+        )
+    };
     let card = |kind: &str, index: u32, number: u32, prompt: &str, score: u8| {
         let prompt = editor("题干", prompt);
         format!(
@@ -747,13 +753,16 @@ fn saved_retelling_content() -> String {
     };
     let recording = [
         editor("听力原文", "Recording 1."),
+        audio("0001"),
         editor("听力原文", "Recording 2."),
+        audio("0002"),
         card("填空题", 1, 1, "Fill one", 3),
         card("填空题", 2, 2, "Fill two", 4),
     ]
     .join("");
-    let repeat =
-        editor("听力原文", "Recording 1.") + &card("录音题", 1, 3, "Retell the recording", 5);
+    let repeat = editor("听力原文", "Recording 1.")
+        + &audio("0001")
+        + &card("录音题", 1, 3, "Retell the recording", 5);
     format!(
         r#"<button onclick="document.querySelector('#read-record').style.display='block';document.querySelector('#read-repeat').style.display='none'">听后记录并转述信息</button>
 <button onclick="document.querySelector('#read-repeat').style.display='block';document.querySelector('#read-record').style.display='none'">信息转述</button>

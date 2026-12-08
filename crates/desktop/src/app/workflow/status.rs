@@ -1,6 +1,6 @@
 use wordtts_protocol::{
-    AutomationGoal, AutomationPhase, AutomationRun, AutomationStatus, InputRunStatus, Stage,
-    SystemInputState,
+    AutomationBlocker, AutomationGoal, AutomationPhase, AutomationRun, AutomationStatus,
+    InputRunStatus, Stage, SystemInputState,
 };
 
 use crate::components::workflow_orb::OrbMood;
@@ -20,6 +20,11 @@ impl Desktop {
         let input_version = self.workflow_input().map(|input| input.version);
         (self.workflow.job_id == Some(job.id) && current(run, job.version, input_version))
             .then_some(run)
+    }
+
+    pub(super) fn workflow_voice_blocked(&self) -> bool {
+        self.current_workflow_run()
+            .is_some_and(|run| run.blocker == Some(AutomationBlocker::Voices))
     }
 
     pub(super) fn workflow_mood(&self) -> OrbMood {
@@ -129,6 +134,7 @@ mod tests {
             status,
             phase,
             message: None,
+            blocker: None,
             finished_job_version: Some(12),
             finished_input_version: Some(7),
         }

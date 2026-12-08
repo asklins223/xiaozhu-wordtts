@@ -1,0 +1,65 @@
+//! 测试用的本机推理运行时替身：按 llama-server 的 HTTP 协议返回固定结果。
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::Result;
+
+pub(super) const STUB_RUNTIME: &str = r#"#!/usr/bin/env python3
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+args = sys.argv[1:]
+def flag(name):
+    return args[args.index(name) + 1]
+
+port = int(flag('--port'))
+with open(flag('--api-key-file')) as stream:
+    key = stream.read().strip()
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == '/health':
+            self.reply({'status': 'ok'})
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        payload = json.loads(self.rfile.read(length) or b'{}')
+        prompt = payload.get('messages', [{}])[-1].get('content', '')
+        if '只输出一个选项字母' in prompt:
+            content = 'U'
+        elif '翻译成简体中文' in prompt:
+            content = '小桥的故事'
+        else:
+            content = 'A Little Bridge'
+        self.reply({'choices': [{'finish_reason': 'stop',
+                                 'message': {'content': content}}]})
+
+HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+"#;
+
+#[cfg(unix)]
+pub(super) fn install(data_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = data_dir.join("runtime").join("llama-b13005");
+    fs::create_dir_all(&directory)?;
+    let executable = directory.join("llama-server");
+    fs::write(&executable, STUB_RUNTIME)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}

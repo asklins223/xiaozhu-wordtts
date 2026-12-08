@@ -29,6 +29,9 @@ mod mcp;
 #[path = "local_workflow/recordings.rs"]
 mod recordings;
 
+#[path = "local_workflow/runtime_stub.rs"]
+mod runtime_stub;
+
 #[path = "local_workflow/scoring.rs"]
 mod scoring;
 
@@ -60,6 +63,8 @@ impl Server {
                 .new_agent(),
         };
         seed_voice_cache(server.directory.path())?;
+        #[cfg(unix)]
+        runtime_stub::install(server.directory.path())?;
         server.restart()?;
         Ok(server)
     }

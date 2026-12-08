@@ -252,9 +252,9 @@ impl Desktop {
             .children(asr_error.map(|error| caption(error, palette.error).px(px(12.)).pb(px(8.))))
             .children(progress)
             .child(resource(
-                "离线建议模型",
+                "本机模型",
                 availability(model, "已导入", "未导入", self.settings_resource_request),
-                "导入本机模型文件后可识别角色音色和录入字段".into(),
+                "导入 .gguf 模型后可识别角色音色、录入字段和课名译名；仅在挑选建议时运行".into(),
                 model_action,
                 palette,
             ))

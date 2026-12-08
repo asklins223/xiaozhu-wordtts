@@ -16,7 +16,7 @@ use super::{
     Action, Journal, catalog, catalog_context, journal, load, manual, record_decisions, save,
     voice_context,
 };
-use crate::automation::{model, suggestions};
+use crate::automation::{local_model, model, suggestions};
 use crate::error::ServiceError;
 use crate::{ApiResult, StateData, blocking, system_input};
 
@@ -344,10 +344,12 @@ fn build(
                 .as_ref()
                 .filter(|draft| draft.job_version == job.version)
                 .map_or(&job.settings, |draft| &draft.settings);
-            let Ok(model) = model::load(&state.store.root) else {
+            if !model::installed(&state.store.root) {
                 return Ok(None);
-            };
-            voice_plan(job, base, &state.voices.read().unwrap(), &model.names)
+            }
+            // 模型只在本次建议期间运行，返回后立即结束进程。
+            let decider = local_model::LocalModel::start(&state.store.root)?;
+            voice_plan(job, base, &state.voices.read().unwrap(), &decider)?
         }
         AutomationReviewKind::Input => {
             if job.stage != Stage::Accepted {
@@ -359,16 +361,18 @@ fn build(
             let previous = journal.state.draft.clone().or_else(|| existing.clone());
             let category = journal.state.paper_category_confirmed
                 || matches!(existing, Some(SystemInputConfig::Paper(_)));
-            let Ok(model) = model::load(&state.store.root) else {
+            if !model::installed(&state.store.root) {
                 return Ok(None);
-            };
+            }
+            // 模型只在本次建议期间运行，返回后立即结束进程。
+            let decider = local_model::LocalModel::start(&state.store.root)?;
             let proposed = catalog::suggest(
                 &state.store,
                 job,
                 kind,
                 previous.clone(),
                 category,
-                &model.ranker,
+                Some(&decider),
             )?;
             input::plan(job, previous, proposed)?
         }
@@ -396,12 +400,12 @@ fn voice_plan(
     job: &Job,
     current: &VoiceSettings,
     voices: &[Voice],
-    names: &model::NameModel,
-) -> Plan {
+    decider: &dyn suggestions::Decider,
+) -> Result<Plan, ServiceError> {
     let mut request = voice_request(job, current.clone());
     let mut manuscript = job.manuscript.clone();
     crate::source::speakers::populate(&mut manuscript);
-    let decisions = suggestions::voice::suggest(&manuscript, &mut request, voices, Some(names));
+    let decisions = suggestions::voice::suggest(&manuscript, &mut request, voices, Some(decider))?;
     let rows: Vec<_> = decisions
         .iter()
         .filter_map(|decision| {
@@ -459,13 +463,13 @@ fn voice_plan(
         .iter()
         .any(|decision| decision.candidates.is_empty())
         .then(|| "部分角色需要在朗读设置中确认音色".into());
-    Plan {
+    Ok(Plan {
         base: Base::Voices(current.clone()),
         rows,
         voices,
         decisions,
         message,
-    }
+    })
 }
 
 fn approved_voices(
@@ -496,7 +500,7 @@ fn approved_voices(
         &mut voice_request(job, settings.clone()),
         voices,
         None,
-    );
+    )?;
     if let Some(conflict) = decisions
         .iter()
         .find(|decision| fields.contains(&decision.field))

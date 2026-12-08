@@ -19,7 +19,7 @@ pub use recordings::*;
 pub use review::*;
 pub use system_input::*;
 
-pub const API_VERSION: u16 = 10;
+pub const API_VERSION: u16 = 11;
 pub const MAX_JSON_RESPONSE_BYTES: u64 = 12 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 300 * 1024 * 1024;
 pub const MAX_SEGMENTS: usize = 2_000;

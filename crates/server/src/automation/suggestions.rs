@@ -1,9 +1,33 @@
 use serde::{Deserialize, Serialize};
 
-use super::model::Model;
+use crate::error::ServiceError;
 
 pub(super) mod input;
 pub(super) mod voice;
+
+/// 本机模型负责的训练任务。证据不足时模型会要求人工确认。
+#[derive(Clone, Copy)]
+pub(super) enum Task {
+    Voice,
+    City,
+    Grade,
+}
+
+pub(super) enum Answer {
+    Option(usize),
+    Unsure,
+    Sync,
+}
+
+pub(super) trait Decider {
+    fn choose(
+        &self,
+        task: Task,
+        evidence: &str,
+        options: &[&str],
+        sync: bool,
+    ) -> Result<Answer, ServiceError>;
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,17 +75,15 @@ impl Decision {
         field: String,
         catalog: Catalog,
         mut candidates: Vec<Candidate>,
-        model: Option<&Model>,
         evidence: &str,
     ) -> Self {
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-        let (minimum, gap) = model.map_or((100, 20), |m| (m.minimum, m.gap));
         let first = candidates.first();
         let applied = first.is_some_and(|first| {
-            first.score >= minimum
+            first.score >= 100
                 && candidates
                     .get(1)
-                    .is_none_or(|second| first.score.saturating_sub(second.score) >= gap)
+                    .is_none_or(|second| first.score.saturating_sub(second.score) >= 20)
         });
         let confidence = first.map(|item| item.score);
         let suggested = first.map(|item| item.id.clone());
@@ -72,7 +94,7 @@ impl Decision {
             suggested,
             confidence,
             applied,
-            model: model.map(|model| model.revision().into()),
+            model: None,
             evidence: evidence.into(),
             catalog_context: None,
             input_context: None,
@@ -104,7 +126,9 @@ impl Decision {
         };
         let (model, evidence) = match suggestion.origin {
             TextbookTitleOrigin::Published => (None, "乐学已发布课名"),
-            TextbookTitleOrigin::LocalTranslation => (Some("hy-mt3-1.8b".into()), "本机课名译稿"),
+            TextbookTitleOrigin::LocalTranslation => {
+                (Some(super::model::MODEL_LABEL.into()), "本机课名译稿")
+            }
         };
         let title = &suggestion.title;
         Self {
@@ -128,20 +152,4 @@ fn key(value: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-fn text_score(model: Option<&Model>, evidence: &str, candidate: &str, unique: bool) -> u8 {
-    let name = key(candidate);
-    if name.is_empty() {
-        return 0;
-    }
-    let evidence = key(evidence);
-    let exact = !evidence.is_empty() && evidence == name;
-    let mentioned = name.chars().count() >= 2 && evidence.contains(&name);
-    if unique || exact {
-        return 100;
-    }
-    model.map_or(u8::from(mentioned) * 100, |m| {
-        m.score([false, mentioned, false, false, false])
-    })
 }

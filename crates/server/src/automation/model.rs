@@ -1,169 +1,130 @@
-use std::collections::BTreeSet;
+//! 本机模型的导入与状态。模型是单个 GGUF 文件，导入后在数据目录内固定存放。
+
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use wordtts_protocol::{MAX_AUTOMATION_MODEL_BYTES, VoiceRole};
+use wordtts_protocol::MAX_AUTOMATION_MODEL_BYTES;
 
 use crate::error::ServiceError;
-use crate::store::write_json;
 
-const RANKER_REVISION: &str = "workflow-ranker-v1";
-const NAMES_REVISION: &str = "english-name-gender-v1";
-pub(super) const MODEL_REQUIRED: &str = "请在设置的「扩展资源」中导入离线建议模型";
+const MODEL_DIR: &str = "automation-models";
+const MODEL_FILE: &str = "wordtts-model.gguf";
+const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+const GGUF_HEADER_BYTES: usize = 24;
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Package {
-    schema_version: u32,
-    pub(super) ranker: Model,
-    pub(super) names: NameModel,
+pub(super) const MODEL_REQUIRED: &str = "请在设置的「扩展资源」中导入本机模型";
+pub(super) const MODEL_LABEL: &str = "wordtts-2b";
+
+pub(crate) fn path(root: &Path) -> PathBuf {
+    root.join(MODEL_DIR).join(MODEL_FILE)
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Model {
-    revision: String,
-    bias: f64,
-    weights: [f64; 5],
-    pub(super) minimum: u8,
-    pub(super) gap: u8,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct NameModel {
-    revision: String,
-    male: BTreeSet<String>,
-    female: BTreeSet<String>,
-}
-
-impl NameModel {
-    pub(super) fn revision(&self) -> &str {
-        &self.revision
-    }
-
-    pub(super) fn gender(&self, label: &str) -> Option<VoiceRole> {
-        let name = label.split_whitespace().next()?.to_ascii_lowercase();
-        if self.male.contains(&name) {
-            Some(VoiceRole::Male)
-        } else if self.female.contains(&name) {
-            Some(VoiceRole::Female)
-        } else {
-            None
-        }
-    }
-}
-
-impl Model {
-    pub(super) fn revision(&self) -> &str {
-        &self.revision
-    }
-
-    pub(super) fn score(&self, features: [bool; 5]) -> u8 {
-        let logit = features
-            .into_iter()
-            .zip(self.weights)
-            .filter_map(|(present, weight)| present.then_some(weight))
-            .sum::<f64>()
-            + self.bias;
-        (100.0 / (1.0 + (-logit).exp())).round() as u8
-    }
-}
-
-fn path(root: &Path) -> PathBuf {
-    root.join("automation-models")
-        .join("offline-suggestions-v1.json")
+pub(crate) fn staging_dir(root: &Path) -> PathBuf {
+    root.join(MODEL_DIR)
 }
 
 pub(crate) fn installed(root: &Path) -> bool {
-    load(root).is_ok()
+    valid_file(&path(root))
 }
 
-pub(super) fn load(root: &Path) -> Result<Package> {
-    let mut bytes = Vec::new();
-    File::open(path(root))?
-        .take(MAX_AUTOMATION_MODEL_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    validate(&bytes)
+fn valid_file(path: &Path) -> bool {
+    let Ok(metadata) = path.symlink_metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() > MAX_AUTOMATION_MODEL_BYTES as u64 {
+        return false;
+    }
+    let mut header = [0_u8; GGUF_HEADER_BYTES];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && valid_header(&header)
 }
 
-fn validate(bytes: &[u8]) -> Result<Package> {
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= MAX_AUTOMATION_MODEL_BYTES,
-        "模型文件为空或超出大小限制"
-    );
-    let package: Package = serde_json::from_slice(bytes).context("无法读取离线建议模型格式")?;
-    let Package {
-        schema_version,
-        ranker,
-        names,
-    } = &package;
-    ensure!(
-        *schema_version == 1
-            && ranker.revision == RANKER_REVISION
-            && names.revision == NAMES_REVISION,
-        "离线建议模型版本不兼容"
-    );
-    ensure!(
-        ranker
-            .weights
-            .iter()
-            .chain([&ranker.bias])
-            .all(|value| value.abs() <= 100.0)
-            && (1..=100).contains(&ranker.minimum)
-            && (1..=100).contains(&ranker.gap),
-        "录入排序模型参数无效"
-    );
-    ensure!(
-        !names.male.is_empty()
-            && !names.female.is_empty()
-            && names.male.is_disjoint(&names.female)
-            && names.male.iter().chain(&names.female).all(|name| {
-                !name.is_empty()
-                    && name.len() <= 80
-                    && name.trim() == name
-                    && name.to_ascii_lowercase() == *name
-            }),
-        "姓名识别模型数据无效"
-    );
-    Ok(package)
+/// GGUF 头部：魔数、版本、张量数量、元数据数量。只有文件头、没有张量
+/// 或元数据的文件不能作为模型加载，应当在导入时拒绝。
+fn valid_header(header: &[u8; GGUF_HEADER_BYTES]) -> bool {
+    if &header[..4] != GGUF_MAGIC {
+        return false;
+    }
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let tensors = u64::from_le_bytes(header[8..16].try_into().expect("header slice"));
+    let metadata = u64::from_le_bytes(header[16..24].try_into().expect("header slice"));
+    (2..=3).contains(&version) && tensors > 0 && metadata > 0
 }
 
-pub(crate) fn import(root: &Path, data: &[u8]) -> Result<(), ServiceError> {
-    let package = validate(data).map_err(|error| ServiceError::invalid(error.to_string()))?;
+/// 把完整上传的文件移入模型位置。`staged` 必须在数据目录内，先校验再替换。
+pub(crate) fn install(root: &Path, staged: &Path) -> Result<(), ServiceError> {
+    let _slot = super::local_model::exclusive()?;
+    let metadata = staged
+        .metadata()
+        .map_err(|_| ServiceError::invalid("无法读取模型文件"))?;
+    if !metadata.is_file()
+        || metadata.len() == 0
+        || metadata.len() > MAX_AUTOMATION_MODEL_BYTES as u64
+    {
+        return Err(ServiceError::invalid("请选择有效的本机模型文件"));
+    }
+    let mut header = [0_u8; GGUF_HEADER_BYTES];
+    File::open(staged)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|_| ServiceError::invalid("请选择有效的本机模型文件"))?;
+    if !valid_header(&header) {
+        return Err(ServiceError::invalid("请选择有效的本机模型文件"));
+    }
     let target = path(root);
-    fs::create_dir_all(root.join("automation-models")).map_err(ServiceError::internal)?;
-    write_json(&target, &package).map_err(ServiceError::internal)
+    let parent = target.parent().expect("model path has a parent");
+    fs::create_dir_all(parent).map_err(ServiceError::internal)?;
+    // Windows 不能直接覆盖已存在的文件；新文件已校验完成再替换旧模型。
+    match fs::rename(staged, &target) {
+        Ok(()) => Ok(()),
+        Err(_) if target.is_file() => {
+            fs::remove_file(&target).map_err(ServiceError::internal)?;
+            fs::rename(staged, &target).map_err(ServiceError::internal)
+        }
+        Err(error) => Err(ServiceError::internal(error)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    fn model_file(root: &Path, header: &[u8]) -> PathBuf {
+        let path = staging_dir(root).join("upload.gguf");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = File::create(&path).unwrap();
+        file.write_all(header).unwrap();
+        path
+    }
+
+    fn gguf(tensors: u64, metadata: u64) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(&tensors.to_le_bytes());
+        bytes.extend_from_slice(&metadata.to_le_bytes());
+        bytes
+    }
 
     #[test]
-    fn accepts_valid_local_models_and_preserves_the_previous_import_on_error() -> Result<()> {
-        let root = tempfile::tempdir()?;
+    fn accepts_only_complete_gguf_models() {
+        let root = tempfile::tempdir().unwrap();
         assert!(!installed(root.path()));
-        let sample = serde_json::json!({
-            "schema_version": 1,
-            "ranker": {
-                "revision": RANKER_REVISION, "bias": -2.0, "weights": [6.0, 6.0, 6.0, 1.0, 0.0],
-                "minimum": 90, "gap": 15,
-            },
-            "names": {"revision": NAMES_REVISION, "male": ["tom"], "female": ["emma"]},
-        });
-        import(root.path(), &serde_json::to_vec(&sample)?)?;
-        let package = load(root.path())?;
-        assert!(package.ranker.score([false, true, false, false, false]) >= package.ranker.minimum);
-        assert_eq!(package.names.gender("Emma"), Some(VoiceRole::Female));
 
-        let mut invalid = sample;
-        invalid["schema_version"] = 2.into();
-        assert!(import(root.path(), &serde_json::to_vec(&invalid)?).is_err());
+        let bare = model_file(root.path(), b"GGUF\x03\0\0\0");
+        assert!(install(root.path(), &bare).is_err());
+        let empty = model_file(root.path(), &gguf(0, 0));
+        assert!(install(root.path(), &empty).is_err());
+        assert!(!installed(root.path()));
+
+        let valid = model_file(root.path(), &gguf(320, 37));
+        install(root.path(), &valid).unwrap();
         assert!(installed(root.path()));
-        Ok(())
+
+        let invalid = model_file(root.path(), b"not a model");
+        assert!(install(root.path(), &invalid).is_err());
+        assert!(installed(root.path()));
     }
 }

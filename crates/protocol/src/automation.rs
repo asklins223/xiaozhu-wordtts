@@ -51,6 +51,12 @@ impl AutomationStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationBlocker {
+    Voices,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AutomationRun {
     pub id: Uuid,
@@ -58,6 +64,8 @@ pub struct AutomationRun {
     pub status: AutomationStatus,
     pub phase: AutomationPhase,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<AutomationBlocker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_job_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

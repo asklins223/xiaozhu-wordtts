@@ -9,17 +9,17 @@ use axum::{Json, Router};
 use serde_json::json;
 use uuid::Uuid;
 use wordtts_protocol::{
-    AutomationDraftRequest, AutomationGoal, AutomationPhase, AutomationRun, AutomationRunRequest,
-    AutomationState, AutomationStatus, AutomationStopRequest, AutomationVoiceChoiceRequest,
-    EntryKind, EntryLookup, InputRunStatus, Job, Stage, SystemInputConfig, SystemInputRequest,
-    SystemInputState,
+    AutomationBlocker, AutomationDraftRequest, AutomationGoal, AutomationPhase, AutomationRun,
+    AutomationRunRequest, AutomationState, AutomationStatus, AutomationStopRequest,
+    AutomationVoiceChoiceRequest, EntryKind, EntryLookup, InputRunStatus, Job, Stage,
+    SystemInputConfig, SystemInputRequest, SystemInputState,
 };
 
 use crate::error::{ErrorKind, ServiceError};
 use crate::store::Store;
 use crate::{ApiResult, StateData, blocking, jobs, system_input};
 
-use super::{model, suggestions};
+use super::{local_model, model, suggestions};
 use journal::{Action, Checkpoint, Journal};
 
 mod catalog;
@@ -142,6 +142,7 @@ async fn start(
                 status: AutomationStatus::Running,
                 phase: AutomationPhase::Preparing,
                 message: None,
+                blocker: None,
                 finished_job_version: None,
                 finished_input_version: None,
             });
@@ -579,7 +580,7 @@ fn wait_for_manual_work(store: &Store, id: Uuid, run_id: Uuid) -> Result<(), Ser
 fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result<(), ServiceError> {
     let store = &state.store;
     let run_id = request.id;
-    let model = model::load(&store.root).ok();
+    let model_installed = model::installed(&store.root);
     let generation = {
         let _lock = store.automation_write.lock().unwrap();
         let mut journal = load(store, id)?;
@@ -610,26 +611,39 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
             let voices = state.voices.read().unwrap().clone();
             let mut generate = request.generation;
             generate.expected_version = job.version;
+            // 模型只在生成音色建议时运行，建议写完立即结束进程。
+            let decider = if model_installed {
+                Some(local_model::LocalModel::start(&store.root)?)
+            } else {
+                None
+            };
             let decisions = suggestions::voice::suggest(
                 &job.manuscript,
                 &mut generate,
                 &voices,
-                model.as_ref().map(|package| &package.names),
-            );
+                decider
+                    .as_ref()
+                    .map(|decider| decider as &dyn suggestions::Decider),
+            )?;
+            drop(decider);
             let missing = decisions
                 .iter()
                 .find(|decision| !decision.applied)
                 .map(|decision| decision.evidence.clone());
-            if model.is_some() && !decisions.is_empty() {
+            if model_installed && !decisions.is_empty() {
                 let reference =
                     voice_context(store, id, &voices).map_err(ServiceError::internal)?;
                 record_decisions(&mut journal, &job, decisions, Some(reference));
                 save(store, id, &journal)?;
             }
             if let Some(role) = missing {
-                if model.is_none() {
+                if let Some(run) = journal.state.run.as_mut() {
+                    run.blocker = Some(AutomationBlocker::Voices);
+                }
+                save(store, id, &journal)?;
+                if !model_installed {
                     return Err(ServiceError::conflict(format!(
-                        "请为「{role}」手动确认音色，或在扩展资源中导入离线建议模型"
+                        "请为「{role}」手动确认音色，或在设置的「扩展资源」中导入本机模型"
                     )));
                 }
                 return Err(ServiceError::conflict(format!(
@@ -722,23 +736,29 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
         }
         (job, kind, draft, manual_category)
     };
-    let input = match model {
-        Some(package) => catalog::suggest_with_refresh(
-            || {
-                catalog::suggest(
-                    store,
-                    &job,
-                    kind,
-                    draft.clone(),
-                    manual_category,
-                    &package.ranker,
-                )
-            },
-            || catalog::refresh(state, id, run_id, kind),
-        )?,
-        None => {
+    let input = match model_installed {
+        true => {
+            // 模型只在生成本次录入建议时运行，建议写完立即结束进程。
+            let decider = local_model::LocalModel::start(&store.root)?;
+            let input = catalog::suggest_with_refresh(
+                || {
+                    catalog::suggest(
+                        store,
+                        &job,
+                        kind,
+                        draft.clone(),
+                        manual_category,
+                        Some(&decider),
+                    )
+                },
+                || catalog::refresh(state, id, run_id, kind),
+            )?;
+            drop(decider);
+            input
+        }
+        false => {
             let config = draft.ok_or_else(|| {
-                ServiceError::conflict("请填写录入配置，或在扩展资源中导入离线建议模型")
+                ServiceError::conflict("请填写录入配置，或在设置的「扩展资源」中导入本机模型")
             })?;
             if matches!(&config, SystemInputConfig::Paper(_)) && !manual_category {
                 return Err(ServiceError::conflict("请确认试卷分类后继续录入"));

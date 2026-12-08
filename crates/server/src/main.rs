@@ -20,14 +20,14 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore};
@@ -35,10 +35,10 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 use wordtts_protocol::{
     API_VERSION, ApiError, AudioFormat, AutomationAssessment, CatalogSync, ENDPOINT_FILE, Endpoint,
-    GenerateRequest, Health, Job, JobPage, JobProgress, MAX_UPLOAD_BYTES, PaperOptions,
-    PaperTemplateCatalog, ReconcileRequest, RecordingImport, ReviewImageFormat, ReviewLayout,
-    Stage, SystemInputRequest, SystemInputState, TextbookCatalog, VersionRequest, Voice,
-    VoiceAssetKind, VoiceSettings, data_dir, xunfei_common_id,
+    GenerateRequest, Health, Job, JobPage, JobProgress, MAX_AUTOMATION_MODEL_BYTES,
+    MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog, ReconcileRequest, RecordingImport,
+    ReviewImageFormat, ReviewLayout, Stage, SystemInputRequest, SystemInputState, TextbookCatalog,
+    VersionRequest, Voice, VoiceAssetKind, VoiceSettings, data_dir, xunfei_common_id,
 };
 
 use error::{ErrorKind, ServiceError};
@@ -187,7 +187,7 @@ async fn serve(root: PathBuf) -> Result<()> {
         .route("/extensions/asr/install", post(extensions_install_asr))
         .route(
             "/extensions/automation-model/import",
-            post(extensions_import_automation_model),
+            post(extensions_import_automation_model).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/extensions/voice-cache/clear",
@@ -421,13 +421,48 @@ async fn extensions_install_asr(
 
 async fn extensions_import_automation_model(
     State(state): State<StateData>,
-    model: Bytes,
+    request: Request,
 ) -> ApiResult<Json<wordtts_protocol::ExtensionsStatus>> {
+    let directory = automation::model::staging_dir(&state.store.root);
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|error| ServiceError::internal(error.to_string()))?;
+    let staged = directory.join(format!("upload-{}.gguf", Uuid::new_v4().simple()));
+    if let Err(error) = receive_model(request, &staged).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(error);
+    }
+    let root = state.store.root.clone();
     blocking(move || {
-        automation::model::import(&state.store.root, &model)?;
+        if let Err(error) = automation::model::install(&root, &staged) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error);
+        }
         Ok(Json(extensions::status(&state.store)))
     })
     .await
+}
+
+async fn receive_model(request: Request, staged: &std::path::Path) -> Result<(), ServiceError> {
+    let mut file = tokio::fs::File::create(staged)
+        .await
+        .map_err(|error| ServiceError::internal(error.to_string()))?;
+    let mut stream = request.into_body().into_data_stream();
+    let mut received = 0_u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ServiceError::invalid("模型文件读取中断"))?;
+        received += chunk.len() as u64;
+        if received > MAX_AUTOMATION_MODEL_BYTES as u64 {
+            return Err(ServiceError::invalid("模型文件超出大小限制"));
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| ServiceError::internal(error.to_string()))?;
+    }
+    file.sync_all()
+        .await
+        .map_err(|error| ServiceError::internal(error.to_string()))?;
+    Ok(())
 }
 
 async fn extensions_clear_voice_cache(
