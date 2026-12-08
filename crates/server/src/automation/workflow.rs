@@ -55,9 +55,27 @@ async fn paper_template_review(
         }
         let templates =
             system_input::paper_catalog::load(&state.store).map_err(ServiceError::internal)?;
-        Ok(Json(templates.as_ref().map(|catalog| {
-            suggestions::input::paper_template::review(&job, catalog, &request.config)
-        })))
+        let decider = if model::installed(&state.store.root) {
+            local_model::LocalModel::start(&state.store.root)
+                .inspect_err(|error| eprintln!("本机模型模板推荐不可用：{error}"))
+                .ok()
+        } else {
+            None
+        };
+        let review = templates
+            .as_ref()
+            .map(|catalog| {
+                suggestions::input::paper_template::review(
+                    &job,
+                    catalog,
+                    &request.config,
+                    decider
+                        .as_ref()
+                        .map(|model| model as &dyn suggestions::Decider),
+                )
+            })
+            .transpose()?;
+        Ok(Json(review))
     })
     .await
 }
@@ -79,16 +97,6 @@ fn load(store: &Store, id: Uuid) -> Result<Journal, ServiceError> {
 
 fn save(store: &Store, id: Uuid, journal: &Journal) -> Result<(), ServiceError> {
     journal.save(store, id).map_err(ServiceError::internal)
-}
-
-/// 记录本次自动执行停在用户必须处理的那一步，桌面端据此给出直接动作。
-fn mark_blocker(store: &Store, id: Uuid, blocker: AutomationBlocker) -> Result<(), ServiceError> {
-    let _lock = store.automation_write.lock().unwrap();
-    let mut journal = load(store, id)?;
-    if let Some(run) = journal.state.run.as_mut() {
-        run.blocker = Some(blocker);
-    }
-    save(store, id, &journal)
 }
 
 fn clear_blocker(journal: &mut Journal, blocker: AutomationBlocker) {
@@ -758,8 +766,10 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
     };
     let input = match model_installed {
         true => {
-            // 模型只在生成本次录入建议时运行，建议写完立即结束进程。
-            let decider = local_model::LocalModel::start(&store.root)?;
+            // 模型只在生成本次录入建议时运行；运行时不可用时继续应用确定性建议。
+            let decider = local_model::LocalModel::start(&store.root)
+                .inspect_err(|error| eprintln!("本机模型暂不可用，使用文稿规则继续：{error}"))
+                .ok();
             let input = catalog::suggest_with_refresh(
                 || {
                     catalog::suggest(
@@ -768,7 +778,9 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
                         kind,
                         draft.clone(),
                         manual_category,
-                        Some(&decider),
+                        decider
+                            .as_ref()
+                            .map(|model| model as &dyn suggestions::Decider),
                     )
                 },
                 || catalog::refresh(state, id, run_id, kind),
@@ -776,24 +788,10 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
             drop(decider);
             input
         }
-        false => {
-            let Some(config) = draft else {
-                mark_blocker(store, id, AutomationBlocker::Input)?;
-                return Err(ServiceError::conflict(
-                    "请填写录入配置，或在设置的「扩展资源」中导入本机模型",
-                ));
-            };
-            if matches!(&config, SystemInputConfig::Paper(_)) && !manual_category {
-                mark_blocker(store, id, AutomationBlocker::Input)?;
-                return Err(ServiceError::conflict("请确认试卷分类后继续录入"));
-            }
-            suggestions::input::InputSuggestion {
-                config,
-                decisions: Vec::new(),
-                waiting: None,
-                refresh_catalog: false,
-            }
-        }
+        false => catalog::suggest_with_refresh(
+            || catalog::suggest(store, &job, kind, draft.clone(), manual_category, None),
+            || catalog::refresh(state, id, run_id, kind),
+        )?,
     };
     {
         let _lock = store.automation_write.lock().unwrap();

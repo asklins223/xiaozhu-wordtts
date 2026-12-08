@@ -13,20 +13,14 @@ use super::lifecycle::BrowserProcess;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod badge;
 #[cfg(target_os = "macos")]
-mod curtain;
-#[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(target_os = "windows", test))]
-mod raster;
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-mod style;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandLine {
-    Show { animated: bool },
+    Show,
     Hide,
     Quit,
 }
@@ -35,8 +29,7 @@ enum CommandLine {
 impl CommandLine {
     fn parse(line: &str) -> Option<Self> {
         match line.trim() {
-            "show" => Some(Self::Show { animated: true }),
-            "show-static" => Some(Self::Show { animated: false }),
+            "show" | "show-static" => Some(Self::Show),
             "hide" => Some(Self::Hide),
             "quit" => Some(Self::Quit),
             _ => None,
@@ -69,7 +62,7 @@ pub(crate) fn run(browser_pid: u32) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = browser_pid;
-        anyhow::bail!("此系统未启用浏览器外框提示");
+        anyhow::bail!("此系统未启用浏览器控制状态提示");
     }
 }
 
@@ -95,7 +88,7 @@ impl WindowGlow {
         }
     }
 
-    pub(super) fn set_visible(&mut self, visible: bool, animated: bool) {
+    pub(super) fn set_visible(&mut self, visible: bool) {
         if self
             .helper
             .as_ref()
@@ -111,10 +104,9 @@ impl WindowGlow {
         }
         if let Some(helper) = self.helper.as_mut()
             && helper
-                .send(match (visible, animated) {
-                    (true, true) => b"show\n",
-                    (true, false) => b"show-static\n",
-                    (false, _) => b"hide\n",
+                .send(match visible {
+                    true => b"show\n",
+                    false => b"hide\n",
                 })
                 .is_err()
         {

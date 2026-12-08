@@ -11,6 +11,9 @@ pub(super) enum Task {
     Voice,
     City,
     Grade,
+    PaperCategory,
+    PaperType,
+    PaperTemplate,
 }
 
 pub(super) enum Answer {

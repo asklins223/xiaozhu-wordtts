@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, rc::autoreleasepool,
-    runtime::Bool, runtime::NSObject,
+    runtime::NSObject,
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSPanel,
     NSResponder, NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWorkspace,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
@@ -26,7 +26,6 @@ use objc2_foundation::{NSDate, NSRunLoop};
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use super::badge::macos::Badge;
-use super::curtain::Curtain;
 use super::{CommandLine, read_commands};
 
 #[cfg(test)]
@@ -35,7 +34,6 @@ mod tests;
 
 const WINDOW_TICK: Duration = Duration::from_millis(40);
 const GLOW_MARGIN: f64 = 16.0;
-const CORNER_RADIUS: f64 = 12.0;
 
 type WindowInfo = CFDictionary<CFString, CFType>;
 
@@ -102,7 +100,7 @@ fn frame_for_bounds(bounds: CGRect, display_top: f64) -> CGRect {
 /// 子进程入口：必须在 macOS 主线程上调用（tokio Runtime 建立之前）。
 pub fn run(pid: u32) -> Result<()> {
     ensure!(pid != 0, "无效的浏览器进程号");
-    let main_thread = MainThreadMarker::new().context("窗口光效需要在 macOS 主线程启动")?;
+    let main_thread = MainThreadMarker::new().context("窗口状态标识需要在 macOS 主线程启动")?;
     let commands = read_commands();
     let mut glow = WindowGlow::new(main_thread, i64::from(pid))?;
     let mut desired = None;
@@ -111,14 +109,8 @@ pub fn run(pid: u32) -> Result<()> {
     loop {
         loop {
             match commands.try_recv() {
-                Ok(CommandLine::Show { animated }) => {
-                    let reduced: Bool = unsafe {
-                        msg_send![
-                            &*NSWorkspace::sharedWorkspace(),
-                            accessibilityDisplayShouldReduceMotion
-                        ]
-                    };
-                    let mode = Some(animated && !reduced.as_bool());
+                Ok(CommandLine::Show) => {
+                    let mode = Some(());
                     if desired != mode {
                         desired = mode;
                         last_sync = None;
@@ -149,11 +141,9 @@ struct WindowGlow {
     main_thread: MainThreadMarker,
     pid: i64,
     panel: Retained<GlowPanel>,
-    curtain: Curtain,
     badge: Badge,
     visible: bool,
     shown_bounds: Option<CGRect>,
-    animated: bool,
 }
 
 struct Placement {
@@ -197,23 +187,20 @@ impl WindowGlow {
         view.setLayer(Some(&layer));
         view.setWantsLayer(true);
 
-        let curtain = Curtain::new(&layer);
         let badge = Badge::new(&layer);
 
         Ok(Self {
             main_thread,
             pid,
             panel,
-            curtain,
             badge,
             visible: false,
             shown_bounds: None,
-            animated: false,
         })
     }
 
-    fn sync(&mut self, desired: Option<bool>) {
-        let Some(animated) = desired else {
+    fn sync(&mut self, desired: Option<()>) {
+        let Some(()) = desired else {
             self.hide();
             return;
         };
@@ -221,24 +208,12 @@ impl WindowGlow {
             self.hide();
             return;
         };
-        let resized = self
-            .shown_bounds
-            .is_none_or(|bounds| bounds.size != placement.bounds.size);
         if self.shown_bounds != Some(placement.bounds) {
-            self.align(placement.bounds);
+            if !self.align(placement.bounds) {
+                self.hide();
+                return;
+            }
             self.shown_bounds = Some(placement.bounds);
-        }
-        if resized {
-            let browser = CGRect::new(
-                CGPoint::new(GLOW_MARGIN, GLOW_MARGIN),
-                placement.bounds.size,
-            );
-            self.curtain
-                .configure(browser, self.panel.frame().size, CORNER_RADIUS);
-        }
-        if !self.visible || self.animated != animated {
-            self.curtain.set_breathing(animated);
-            self.animated = animated;
         }
         if !self.visible || !placement.directly_above {
             // 始终紧贴浏览器窗口上方，其他应用前层窗口可以覆盖两者。
@@ -255,7 +230,6 @@ impl WindowGlow {
     fn hide(&mut self) {
         self.shown_bounds = None;
         if std::mem::replace(&mut self.visible, false) {
-            self.curtain.set_breathing(false);
             self.panel.orderOut(None);
             CATransaction::flush();
         }
@@ -274,7 +248,7 @@ impl WindowGlow {
         })
     }
 
-    fn align(&self, bounds: CGRect) {
+    fn align(&self, bounds: CGRect) -> bool {
         self.panel.setFrame_display(
             frame_for_bounds(bounds, display_top(self.main_thread)),
             false,
@@ -282,8 +256,9 @@ impl WindowGlow {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         let browser = CGRect::new(CGPoint::new(GLOW_MARGIN, GLOW_MARGIN), bounds.size);
-        self.badge.align(browser, self.panel.backingScaleFactor());
+        let visible = self.badge.align(browser, self.panel.backingScaleFactor());
         CATransaction::commit();
+        visible
     }
 }
 

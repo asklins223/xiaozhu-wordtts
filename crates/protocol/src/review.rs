@@ -276,6 +276,10 @@ pub struct ReviewEntry {
     pub translation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading: Option<ReviewReading>,
+    /// Text-only subsection guidance on the platform, such as the legacy
+    /// asking introduction that has no generated audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation_seconds: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

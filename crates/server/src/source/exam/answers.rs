@@ -149,7 +149,11 @@ pub(super) struct NumberedAnswers {
 
 impl NumberedAnswers {
     pub fn merge_into(&self, answers: &mut Answers, scoring: &mut ReviewScoring) {
-        answers.extend_from(&self.references);
+        if !self.references.values.is_empty() {
+            answers.values.clear();
+            answers.source = None;
+            answers.extend_from(&self.references);
+        }
         if scoring.keyword.is_none() {
             scoring.keyword.clone_from(&self.scoring.keyword);
         }

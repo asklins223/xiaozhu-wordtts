@@ -244,6 +244,31 @@ fn load_returns_none_until_the_catalog_is_synced() -> Result<()> {
 }
 
 #[test]
+fn missing_bilingual_title_cache_requests_a_textbook_sync() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_path_buf())?;
+    assert!(titles_need_sync(&store));
+
+    titles::publish_rows(
+        &store.root,
+        vec![json!({
+            "id": 1,
+            "status": 1,
+            "name": "港湾的歌",
+            "englishName": "A Song for the Harbour",
+            "textBookNameId": "90",
+            "stageId": "2",
+            "gradeId": "7",
+            "volumeId": "1",
+            "unitId": "11",
+            "classHourId": "111"
+        })],
+    )?;
+    assert!(!titles_need_sync(&store));
+    Ok(())
+}
+
+#[test]
 fn published_catalog_round_trips_with_stable_ids_and_names() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;

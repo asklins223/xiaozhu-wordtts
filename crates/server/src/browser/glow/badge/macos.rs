@@ -1,10 +1,10 @@
 use objc2::rc::Retained;
+use objc2_app_kit::NSColor;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 use objc2_quartz_core::{CALayer, CATextLayer};
 
 use super::{BACKGROUND, BOTTOM, FONT_SIZE, HEIGHT, LABEL, OUTLINE, SIGNAL, TEXT, WIDTH};
-use crate::browser::glow::curtain::color;
 
 pub(in crate::browser::glow) struct Badge {
     body: Retained<CALayer>,
@@ -44,19 +44,29 @@ impl Badge {
         Self { body, text }
     }
 
-    pub(in crate::browser::glow) fn align(&self, browser: CGRect, scale: f64) {
+    pub(in crate::browser::glow) fn align(&self, browser: CGRect, scale: f64) -> bool {
+        let visible = browser.size.width >= WIDTH + 16.0 && browser.size.height >= HEIGHT + BOTTOM;
         self.body.setFrame(rect(
             browser.origin.x + (browser.size.width - WIDTH) * 0.5,
             browser.origin.y + BOTTOM,
             WIDTH,
             HEIGHT,
         ));
-        self.body
-            .setHidden(browser.size.width < WIDTH + 16.0 || browser.size.height < HEIGHT + BOTTOM);
+        self.body.setHidden(!visible);
         self.text.setContentsScale(scale);
+        visible
     }
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+}
+
+fn color([red, green, blue]: [u8; 3], alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        f64::from(red) / 255.0,
+        f64::from(green) / 255.0,
+        f64::from(blue) / 255.0,
+        alpha,
+    )
 }

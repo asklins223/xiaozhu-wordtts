@@ -1,4 +1,4 @@
-//! 将 CDP 的操作坐标投影为可穿透的页面指针。整窗光幕由原生窗口负责。
+//! 将 CDP 的操作坐标投影为可穿透的页面指针；底部控制状态标识由原生窗口负责。
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};

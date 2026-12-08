@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use wordtts_protocol::{
-    EntryUnit, Manuscript, ManuscriptReview, ReviewGroup, TextbookClassification, TextbookConfig,
-    TextbookForm, TextbookInputDraft, TextbookUnitConfig, TextbookUnitScope,
+    EntryUnit, Manuscript, ManuscriptReview, TextbookClassification, TextbookConfig, TextbookForm,
+    TextbookInputDraft, TextbookUnitConfig, TextbookUnitScope,
 };
 
 use super::group_at_path;
@@ -22,6 +22,8 @@ static UNIT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^0-9A-Za-z])(?P<starter>starter\s*)?(?P<marker>unit|u)\s*(?P<number>[0-9]{1,2})")
         .unwrap()
 });
+static LEGACY_UNIT_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:starter\s*)?unit\s*0?[0-9]{1,2}").unwrap());
 static CHINESE_UNIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^第\s*([0-9]{1,2})\s*单元").unwrap());
 
@@ -62,7 +64,7 @@ pub(super) fn draft(
     review: &ManuscriptReview,
     units: Vec<EntryUnit>,
 ) -> Result<TextbookInputDraft> {
-    let (mut classification, filename_title) = book_suggestions(manuscript);
+    let mut classification = book_suggestions(manuscript);
     let specs = source_placements(review, &units)?;
     let per_record = uses_record_units(manuscript, &specs);
     let unit_scope = if per_record {
@@ -80,28 +82,48 @@ pub(super) fn draft(
         }
         TextbookUnitScope::Shared
     };
-    let fallback_title = if per_record {
-        None
-    } else {
-        filename_title.as_deref().and_then(english_title)
-    };
+    let name_en_base = legacy_book_name_en(manuscript).unwrap_or_default();
     let records = units
         .iter()
         .zip(specs)
         .map(|(unit, (unit_name, chapter))| {
             let lesson = if chapter == "课文" { "" } else { chapter };
+            let anchor =
+                group_at_path(&review.groups, &unit.group_path).context("找不到课文单元")?;
             let article = unit_article_title(review, unit);
-            // 名称分别取对应语言的原文标题。文章标题优先，其次沿源章节
-            // 路径取中文子标题和英文章节名；不能用英文课时回填中文名称。
-            let mut titles = Vec::new();
-            source_titles(&review.groups, &unit.group_path, &mut titles);
-            if let Some(first) = titles.first_mut() {
-                *first = chapter;
-            }
-            let name_zh = source_title(&titles, article, chinese_title).unwrap_or_default();
-            let name_en = source_title(&titles, article, english_title)
-                .or(fallback_title)
+            let category = unit
+                .group_path
+                .get(..2)
+                .and_then(|path| group_at_path(&review.groups, path))
+                .map_or(anchor.title.as_str(), |group| group.title.as_str());
+            let (paragraph_title, first_paragraph_title) = paragraph_title_values(review, unit)?;
+            let subgroup = article
+                .map(str::to_owned)
+                .or(first_paragraph_title)
+                .or_else(|| {
+                    matches!(category, "段落跟读" | "语篇跟读" | "对话跟读")
+                        .then(|| "段落".to_owned())
+                });
+            // The previous entry flow used article title, then the first
+            // paragraph title, then the lesson as the Chinese name. Its
+            // English name was the filename title plus the legacy subgroup.
+            let name_zh = article
+                .map(str::to_owned)
+                .or(paragraph_title)
+                .or_else(|| (!chapter.is_empty()).then(|| chapter.to_owned()))
+                .or_else(|| subgroup.clone())
                 .unwrap_or_default();
+            let name_en = if matches!(category, "段落跟读" | "语篇跟读")
+                && let Some(article) = article
+            {
+                article.to_owned()
+            } else if let Some(subgroup) = subgroup {
+                join_name(&name_en_base, &subgroup)
+            } else if !name_en_base.is_empty() && !chapter.is_empty() {
+                format!("{} · {}", name_en_base, chapter)
+            } else {
+                name_en_base.clone()
+            };
             let own_classification = per_record.then(|| TextbookClassification {
                 version: classification.version.clone(),
                 stage: classification.stage.clone(),
@@ -276,7 +298,77 @@ fn unit_article_title<'a>(review: &'a ManuscriptReview, unit: &EntryUnit) -> Opt
     }
 }
 
-fn book_suggestions(manuscript: &Manuscript) -> (TextbookClassification, Option<String>) {
+fn paragraph_title_values(
+    review: &ManuscriptReview,
+    unit: &EntryUnit,
+) -> Result<(Option<String>, Option<String>)> {
+    let group = group_at_path(&review.groups, &unit.group_path).context("找不到课文段落结构")?;
+    let selected: HashSet<_> = unit.segment_ids.iter().copied().collect();
+    let mut pending = None;
+    let mut first_item_title = None;
+    let mut saw_first_item = false;
+    let mut first_title = None;
+    for (index, entry) in group.entries.iter().enumerate() {
+        if entry.materials.is_empty()
+            && let Some(reading) = &entry.reading
+            && reading.standalone_heading
+        {
+            if index > 0 {
+                pending = Some(reading.text.clone());
+            }
+            continue;
+        }
+        let pending_title = pending.take();
+        let heading = entry
+            .reading
+            .as_ref()
+            .and_then(|reading| reading.heading.as_deref())
+            .filter(|heading| !heading.trim().eq_ignore_ascii_case(group.title.trim()))
+            .map(str::to_owned);
+        let title = heading
+            .or(pending_title)
+            .filter(|title| !title.trim().is_empty());
+        let included = entry
+            .materials
+            .iter()
+            .any(|material| selected.contains(&material.segment_id));
+        if !included {
+            continue;
+        }
+        if !saw_first_item {
+            first_item_title = title.clone();
+            saw_first_item = true;
+        }
+        if first_title.is_none() {
+            first_title = title;
+        }
+    }
+    Ok((first_title, first_item_title))
+}
+
+fn legacy_book_name_en(manuscript: &Manuscript) -> Option<String> {
+    let filename = Path::new(&manuscript.filename)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&manuscript.filename);
+    let unit = LEGACY_UNIT_NAME.find(filename)?;
+    let name = filename[unit.end()..]
+        .trim_matches([' ', '-', '_', '—', '·'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+fn join_name(base: &str, subgroup: &str) -> String {
+    if base.is_empty() {
+        subgroup.to_owned()
+    } else {
+        format!("{base} · {subgroup}")
+    }
+}
+
+fn book_suggestions(manuscript: &Manuscript) -> TextbookClassification {
     let filename = Path::new(&manuscript.filename)
         .file_stem()
         .and_then(|name| name.to_str())
@@ -285,7 +377,6 @@ fn book_suggestions(manuscript: &Manuscript) -> (TextbookClassification, Option<
     let version = [
         ("人教", "人教版"),
         ("外研", "外研版"),
-        ("沪教", "沪教版"),
         ("仁爱", "仁爱版"),
         ("译林", "译林版"),
         ("冀教", "冀教版"),
@@ -323,23 +414,21 @@ fn book_suggestions(manuscript: &Manuscript) -> (TextbookClassification, Option<
                 "下册"
             }
         });
-    let unit = sources.into_iter().find_map(unit_suggestion);
-    (
-        TextbookClassification {
-            version: version.to_owned(),
-            stage: if grade.is_empty() {
-                String::new()
-            } else {
-                "初中".into()
-            },
-            grade: grade.to_owned(),
-            volume: volume.to_owned(),
-            unit: unit
-                .as_ref()
-                .map_or_else(String::new, |(name, _)| name.clone()),
+    let unit = sources
+        .into_iter()
+        .find_map(unit_suggestion)
+        .map_or_else(String::new, |(name, _)| name);
+    TextbookClassification {
+        version: version.to_owned(),
+        stage: if grade.is_empty() {
+            String::new()
+        } else {
+            "初中".into()
         },
-        unit.and_then(|(_, title)| title),
-    )
+        grade: grade.to_owned(),
+        volume: volume.to_owned(),
+        unit,
+    }
 }
 
 fn grade_label(capture: &regex::Captures<'_>) -> &'static str {
@@ -385,30 +474,6 @@ fn unit_name_from_heading(text: &str) -> Option<String> {
     unit_suggestion(text).map(|(name, _)| name)
 }
 
-fn source_titles<'a>(groups: &'a [ReviewGroup], path: &[usize], out: &mut Vec<&'a str>) {
-    let Some((first, rest)) = path.split_first() else {
-        return;
-    };
-    let Some(group) = groups.get(*first) else {
-        return;
-    };
-    out.push(&group.title);
-    source_titles(&group.groups, rest, out);
-}
-
-fn source_title<'a>(
-    titles: &[&'a str],
-    article: Option<&'a str>,
-    matches: fn(&str) -> Option<&str>,
-) -> Option<&'a str> {
-    article.and_then(matches).or_else(|| {
-        titles
-            .iter()
-            .rev()
-            .find_map(|title| matches(title).filter(|title| *title != "课文"))
-    })
-}
-
 fn has_english(text: &str) -> bool {
     text.chars().any(|ch| ch.is_ascii_alphabetic())
 }
@@ -418,6 +483,7 @@ fn has_chinese(text: &str) -> bool {
         .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
 }
 
+#[cfg(test)]
 fn chinese_title(title: &str) -> Option<&str> {
     let title = title.trim();
     bilingual_title(title)
@@ -425,6 +491,7 @@ fn chinese_title(title: &str) -> Option<&str> {
         .or_else(|| (has_chinese(title) && !has_english(title)).then_some(title))
 }
 
+#[cfg(test)]
 fn english_title(title: &str) -> Option<&str> {
     let title = title.trim();
     bilingual_title(title)
@@ -450,7 +517,7 @@ fn bilingual_title(title: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wordtts_protocol::{ReviewEntry, ReviewKind, ReviewMaterial, SourceFormat};
+    use wordtts_protocol::{ReviewEntry, ReviewGroup, ReviewKind, ReviewMaterial, SourceFormat};
 
     fn entry(id: u32, segment_id: u32) -> ReviewEntry {
         ReviewEntry {

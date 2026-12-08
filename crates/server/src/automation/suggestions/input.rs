@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use anyhow::Result;
+use chrono::Datelike;
 use regex::Regex;
 use wordtts_protocol::{
     EntryKind, Job, PaperCategory, PaperChoice, PaperConfig, PaperOptions, PaperTemplateCatalog,
@@ -36,41 +37,91 @@ pub(in crate::automation) fn paper(
 ) -> Result<InputSuggestion, ServiceError> {
     let facts = super::super::assess(job).facts;
     let fact = |key: &str| facts.iter().find(|fact| fact.key == key);
-    let category = fact("entry.paper_category")
-        .filter(|fact| fact.confidence >= 95)
-        .map(|fact| {
-            if fact.value == "listening_exam" {
-                PaperCategory::ListeningExam
-            } else {
-                PaperCategory::QuestionPractice
-            }
-        });
+    let category_fact = fact("entry.paper_category");
+    let category = category_fact.and_then(|fact| match fact.value.as_str() {
+        "listening_exam" => Some(PaperCategory::ListeningExam),
+        "question_practice" => Some(PaperCategory::QuestionPractice),
+        _ => None,
+    });
+    let has_draft = matches!(&draft, Some(SystemInputConfig::Paper(_)));
     let fill_district = draft.is_none();
     let mut config = match draft {
         Some(SystemInputConfig::Paper(config)) => config,
         _ => blank_paper(),
     };
     let mut decisions = Vec::new();
-    let mut waiting =
-        (!manual_category && category.is_none()).then(|| "请确认试卷分类后继续".to_owned());
-    if !manual_category && let Some(category) = category {
-        config.category = category;
+    let mut waiting = None;
+    let evidence = format!("{} {}", job.manuscript.filename, job.manuscript.title);
+    if !manual_category {
+        let category_choices = [
+            PaperChoice {
+                id: "question_practice".into(),
+                label: PaperCategory::QuestionPractice.label().into(),
+            },
+            PaperChoice {
+                id: "listening_exam".into(),
+                label: PaperCategory::ListeningExam.label().into(),
+            },
+        ];
+        let category_decision = if category_fact.is_none_or(|fact| fact.confidence < 95) {
+            Some(choose_paper(
+                "paper.category",
+                category_choices.iter(),
+                &evidence,
+                decider,
+                Some(Task::PaperCategory),
+                false,
+            )?)
+        } else {
+            None
+        };
+        let model_category = category_decision
+            .as_ref()
+            .and_then(Decision::accepted)
+            .and_then(|id| match id {
+                "listening_exam" => Some(PaperCategory::ListeningExam),
+                "question_practice" => Some(PaperCategory::QuestionPractice),
+                _ => None,
+            });
+        if let Some(category) = model_category.or(category) {
+            if config.category != category {
+                config.clear_template();
+                config.paper_type_id = None;
+                config.paper_type_label = None;
+            }
+            config.category = category;
+        }
+        if let Some(decision) = category_decision.filter(|decision| decision.applied) {
+            decisions.push(decision);
+        } else if category_fact.is_some_and(|fact| fact.confidence >= 95)
+            && let Some(category) = category
+        {
+            decisions.push(fact_decision(
+                "paper.category",
+                category.label(),
+                "标题和已解析题型",
+            ));
+        }
     }
     if config.name.trim().is_empty() {
         config.name = job.manuscript.title.clone();
         decisions.push(fact_decision("paper.name", &config.name, "文稿标题"));
     }
-    if config.year == 0
-        && let Some(year) = fact("entry.year").and_then(|f| f.value.parse::<u16>().ok())
-    {
-        config.year = year;
-        decisions.push(fact_decision(
-            "paper.year",
-            &year.to_string(),
-            "文件名或标题",
-        ));
+    if !(has_draft && config.year != 0) {
+        if let Some(year @ 2000..=2100) =
+            fact("entry.year").and_then(|fact| fact.value.parse::<u16>().ok())
+        {
+            config.year = year;
+            decisions.push(fact_decision(
+                "paper.year",
+                &year.to_string(),
+                "文件名或标题",
+            ));
+        } else if config.year == 0 {
+            config.year = current_year();
+        }
     }
-    if config.answer_time_minutes == 0 {
+    if !(has_draft && config.answer_time_minutes != 0) {
         if let Some(minutes) = declared_duration(job) {
             config.answer_time_minutes = minutes;
             decisions.push(fact_decision(
@@ -78,18 +129,10 @@ pub(in crate::automation) fn paper(
                 &minutes.to_string(),
                 "文稿中的整卷答题时长",
             ));
-        } else if config.category == PaperCategory::QuestionPractice {
-            config.answer_time_minutes = 20;
+        } else {
+            config.answer_time_minutes = 30;
         }
     }
-    if !manual_category && let Some(category) = category {
-        decisions.push(fact_decision(
-            "paper.category",
-            category.label(),
-            "试卷标题和题型",
-        ));
-    }
-    let evidence = format!("{} {}", job.manuscript.filename, job.manuscript.title);
     decisions.extend(paper_region::suggest(
         &mut config,
         options,
@@ -129,25 +172,54 @@ pub(in crate::automation) fn paper(
         decisions.push(decision);
     }
     if config.category == PaperCategory::ListeningExam && config.paper_type_id.is_none() {
-        let decision = choose_paper(
-            "paper.type",
-            options.paper_types.iter(),
-            &evidence,
-            decider,
-            None,
-            true,
-        )?;
-        if let Some(kind) = decision
-            .accepted()
-            .and_then(|id| options.paper_types.iter().find(|choice| choice.id == id))
-        {
+        let type_fact = fact("entry.paper_type");
+        let type_decision = if type_fact.is_none_or(|fact| fact.confidence < 95) {
+            Some(choose_paper(
+                "paper.type",
+                options.paper_types.iter(),
+                &evidence,
+                decider,
+                Some(Task::PaperType),
+                false,
+            )?)
+        } else {
+            None
+        };
+        let model_choice = type_decision
+            .as_ref()
+            .and_then(Decision::accepted)
+            .and_then(|id| options.paper_types.iter().find(|choice| choice.id == id));
+        let fact_choice = type_fact.and_then(|fact| {
+            options
+                .paper_types
+                .iter()
+                .find(|choice| choice.label == fact.value)
+        });
+        let fallback = options
+            .paper_types
+            .iter()
+            .find(|choice| choice.label == "阶段测试题")
+            .or_else(|| options.paper_types.first());
+        if let Some(kind) = model_choice.or(fact_choice).or(fallback) {
             config.paper_type_id = Some(kind.id.clone());
             config.paper_type_label = Some(kind.label.clone());
         }
-        decisions.push(decision);
+        if let Some(decision) = type_decision.filter(|decision| decision.applied) {
+            decisions.push(decision);
+        } else if type_fact.is_some_and(|fact| fact.confidence >= 95)
+            && let Some(choice) = fact_choice
+        {
+            decisions.push(fact_decision(
+                "paper.type",
+                &choice.label,
+                type_fact.map_or("文稿标题", |fact| fact.source.as_str()),
+            ));
+        }
+    } else if config.category == PaperCategory::QuestionPractice {
+        config.paper_type_id = None;
+        config.paper_type_label = None;
     }
-    let scope_known = (manual_category || category.is_some())
-        && config.validate_region().is_ok()
+    let scope_known = config.validate_region().is_ok()
         && (config.category == PaperCategory::QuestionPractice
             || config.validate_stage_grade().is_ok());
     let mut refresh_catalog = scope_known && templates.is_none();
@@ -155,6 +227,13 @@ pub(in crate::automation) fn paper(
     if scope_known && let Some(templates) = templates {
         if config.template_id.is_empty() {
             let selection = paper_template::for_manuscript(job, templates, &config);
+            let model_choice = match selection.outcome {
+                paper_template::TemplateMatch::Review(_) if selection.confirmed_structure => {
+                    paper_template::resolve_ambiguous(job, &config, &selection.choices, decider)?
+                }
+                _ => None,
+            };
+            let selected_by_model = model_choice.is_some();
             let selected = match selection.outcome {
                 paper_template::TemplateMatch::Verified(choice) => {
                     config.template_id.clone_from(&choice.id);
@@ -162,8 +241,14 @@ pub(in crate::automation) fn paper(
                     Some(choice.id.as_str())
                 }
                 paper_template::TemplateMatch::Review(reason) => {
-                    template_waiting = Some(reason);
-                    None
+                    if let Some(choice) = model_choice {
+                        config.template_id.clone_from(&choice.id);
+                        config.template_name.clone_from(&choice.label);
+                        Some(choice.id.as_str())
+                    } else {
+                        template_waiting = Some(reason);
+                        None
+                    }
                 }
                 paper_template::TemplateMatch::Missing => {
                     refresh_catalog = true;
@@ -191,6 +276,9 @@ pub(in crate::automation) fn paper(
                     .collect(),
                 template_waiting.unwrap_or("录入范围和文稿题型与模板一致"),
             );
+            if selected_by_model {
+                decision.model = Some(super::super::model::MODEL_LABEL.into());
+            }
             if selected.is_none() {
                 decision.suggested = None;
                 decision.confidence = None;
@@ -248,9 +336,13 @@ fn choose_paper<'a>(
         (decider, task, (2..=8).contains(&choices.len()))
     {
         let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
-        match decider.choose(task, evidence, &labels, false)? {
-            Answer::Option(index) => Some(index),
-            _ => None,
+        match decider.choose(task, evidence, &labels, false) {
+            Ok(Answer::Option(index)) => Some(index),
+            Ok(Answer::Unsure | Answer::Sync) => None,
+            Err(error) => {
+                eprintln!("本机模型未能判断 {field}，使用规则建议：{error}");
+                None
+            }
         }
     } else {
         None
@@ -333,13 +425,17 @@ pub(in crate::automation) fn blank_paper() -> PaperConfig {
         stage_label: String::new(),
         grade_id: String::new(),
         grade_label: String::new(),
-        year: 0,
-        answer_time_minutes: 0,
+        year: current_year(),
+        answer_time_minutes: 30,
         template_id: String::new(),
         template_name: String::new(),
         paper_type_id: None,
         paper_type_label: None,
     }
+}
+
+fn current_year() -> u16 {
+    chrono::Local::now().year() as u16
 }
 
 pub(in crate::automation) fn textbook(

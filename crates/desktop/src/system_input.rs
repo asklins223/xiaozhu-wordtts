@@ -23,11 +23,12 @@ mod title_suggestion;
 use crate::components::text_editor::TextEditor;
 pub(crate) use catalog::Catalog;
 pub(crate) use clipboard::{EntryClipboardConfig, InputCopy};
-use paper::paper_duration;
+use paper::{DEFAULT_ANSWER_TIME_MINUTES, current_paper_year};
 pub(crate) use paper::{PaperPicker, PaperSetup, RegionStep};
 pub(crate) use textbook::{BatchField, ClassificationField};
 pub(crate) use title_suggestion::TitleLookupStatus;
 
+#[derive(Clone)]
 pub(crate) struct SetupIssue {
     pub(crate) message: String,
     pub(crate) field: Option<SystemInputField>,
@@ -119,40 +120,39 @@ impl SystemInput {
     }
 
     pub(crate) fn setup_issue(&self) -> Option<SetupIssue> {
+        self.setup_issues().into_iter().next()
+    }
+
+    pub(crate) fn setup_issues(&self) -> Vec<SetupIssue> {
         if self.kind == EntryKind::Paper {
             let paper = &self.paper;
+            let mut issues = Vec::new();
             if let Err(message) = paper.validate_name() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: message.into(),
                     field: Some(SystemInputField::PaperName),
                 });
             }
-            if self.paper_category_needs_confirmation() {
-                return Some(SetupIssue {
-                    message: "请确认试卷分类".into(),
-                    field: None,
-                });
-            }
             if paper.province_id.is_empty() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: "请选择省份".into(),
                     field: Some(SystemInputField::Province),
                 });
             }
             if paper.city_id.is_empty() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: "请选择城市".into(),
                     field: Some(SystemInputField::City),
                 });
             }
             if paper.stage_id.is_empty() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: "请选择学段".into(),
                     field: Some(SystemInputField::PaperStage),
                 });
             }
             if paper.grade_id.is_empty() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: "请选择年级".into(),
                     field: Some(SystemInputField::PaperGrade),
                 });
@@ -160,25 +160,25 @@ impl SystemInput {
             if paper.category == PaperCategory::ListeningExam
                 && (paper.paper_type_id.is_none() || paper.paper_type_label.is_none())
             {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: "请选择试卷类型".into(),
                     field: Some(SystemInputField::PaperType),
                 });
             }
             if let Err(message) = paper.validate_year() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: message.into(),
                     field: Some(SystemInputField::PaperYear),
                 });
             }
             if let Err(message) = paper.validate_duration() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: message.into(),
                     field: Some(SystemInputField::PaperDuration),
                 });
             }
             if let Err(message) = paper.validate_template() {
-                return Some(SetupIssue {
+                issues.push(SetupIssue {
                     message: if self.paper_setup.templates.has_data() {
                         message.into()
                     } else {
@@ -187,8 +187,12 @@ impl SystemInput {
                     field: Some(SystemInputField::PaperTemplate),
                 });
             }
-            return None;
+            return issues;
         }
+        self.textbook_setup_issue().into_iter().collect()
+    }
+
+    fn textbook_setup_issue(&self) -> Option<SetupIssue> {
         let draft = self.textbook.as_ref()?;
         if draft.units.is_empty() {
             return Some(SetupIssue {
@@ -382,8 +386,8 @@ impl Default for SystemInput {
                 stage_label: String::new(),
                 grade_id: String::new(),
                 grade_label: String::new(),
-                year: 2026,
-                answer_time_minutes: paper_duration(PaperCategory::ListeningExam),
+                year: current_paper_year(),
+                answer_time_minutes: DEFAULT_ANSWER_TIME_MINUTES,
                 template_id: String::new(),
                 template_name: String::new(),
                 paper_type_id: None,
@@ -426,6 +430,7 @@ impl Desktop {
         self.review.entry_open = false;
         self.overlay = Some(Overlay::SystemInput);
         self.system_input.error = None;
+        self.workflow.clear_error();
         self.apply_workflow_draft();
         self.refresh_system_input(cx);
         if self.system_input.kind == EntryKind::Paper {
@@ -448,12 +453,19 @@ impl Desktop {
                 let has_year = config.year != 0;
                 let has_reviewed_duration =
                     self.workflow.state.input_reviewed && config.answer_time_minutes != 0;
+                let has_reviewed_year = self.workflow.state.input_reviewed && has_year;
                 self.system_input.paper.clone_from(config);
+                if self.system_input.paper.year == 0 {
+                    self.system_input.paper.year = current_paper_year();
+                }
+                if self.system_input.paper.answer_time_minutes == 0 {
+                    self.system_input.paper.answer_time_minutes = DEFAULT_ANSWER_TIME_MINUTES;
+                }
                 self.system_input.mark_key_edited("paper:name");
                 if self.workflow.state.paper_category_confirmed {
                     self.system_input.mark_key_edited("paper:category");
                 }
-                if has_year {
+                if has_reviewed_year {
                     self.system_input.mark_key_edited("paper:year");
                 }
                 if has_reviewed_duration {
@@ -692,6 +704,13 @@ impl Desktop {
                                             this.system_input.paper_setup.category_from_document =
                                                 fact.confidence >= 95;
                                             this.system_input.apply_paper_category(category);
+                                        }
+                                        "entry.paper_type"
+                                            if !this.system_input.is_edited_key("paper:type") =>
+                                        {
+                                            this.system_input.paper_setup.paper_type_hint =
+                                                Some(fact.value);
+                                            this.system_input.apply_paper_type_hint();
                                         }
                                         "document.title"
                                             if !this.system_input.is_edited_key("paper:name")

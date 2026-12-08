@@ -5,10 +5,10 @@ use wordtts_protocol::{EntryKind, Stage};
 
 use crate::Desktop;
 use crate::app::config_clipboard::ConfigCopy;
-use crate::components::material::{Surface, surface};
+use crate::components::material::{Surface, alpha, surface};
 use crate::components::motion::translated;
 use crate::components::{Icon, Palette, Tone, caption, disclosure_chevron, icon, title, with_tip};
-use crate::system_input::{PaperPicker, RegionStep, SystemInputField};
+use crate::system_input::{PaperPicker, RegionStep, SetupIssue, SystemInputField};
 
 mod batch;
 mod paper;
@@ -126,7 +126,8 @@ impl Desktop {
         };
         let setup_blocked = picker.is_none() && catalog_missing;
         let editing = self.system_input.inline_editor_field.is_some();
-        let issue = self.system_input.setup_issue();
+        let issues = self.system_input.setup_issues();
+        let issue = issues.first().cloned();
         let content = if let Some(picker) = picker {
             self.paper_picker_panel(picker, palette, cx)
         } else if setup_blocked {
@@ -135,7 +136,16 @@ impl Desktop {
             self.textbook_setup(roomy, palette, window, cx)
         } else {
             let form = self.paper_setup_panel(palette, cx);
-            self.scroll_setup_fields(form, cx)
+            let fields = match self.paper_setup_attention(&issues, palette) {
+                Some(attention) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(attention)
+                    .child(form),
+                None => form,
+            };
+            self.scroll_setup_fields(fields, cx)
         };
         let (page_key, page_order) = match picker {
             Some(PaperPicker::Region(_)) => match self.system_input.region_step {
@@ -179,14 +189,19 @@ impl Desktop {
             Some(caption("同步后核对教材和课时", palette.muted))
         } else if is_textbook && let Some(message) = self.system_input.catalog.warning() {
             Some(caption(message.to_owned(), palette.warning))
+        } else if !is_textbook && !issues.is_empty() {
+            Some(caption(
+                format!("还有 {} 项待处理，详见上方清单", issues.len()),
+                palette.warning,
+            ))
         } else {
             issue
                 .as_ref()
                 .map(|issue| caption(issue.message.clone(), palette.muted))
         };
         let idle = self.busy.is_none();
-        let can_start =
-            issue.is_none() && (is_textbook || self.system_input.paper_setup.templates.has_data());
+        let can_start = issues.is_empty()
+            && (is_textbook || self.system_input.paper_setup.templates.has_data());
         let (action_label, action_enabled) = if !idle {
             ("正在准备…", false)
         } else if editing {
@@ -313,6 +328,47 @@ impl Desktop {
                     .children(copy)
                     .child(footer_action)
             }))
+    }
+
+    fn paper_setup_attention(&self, issues: &[SetupIssue], palette: Palette) -> Option<Div> {
+        if issues.is_empty() {
+            return None;
+        }
+        let rows = issues.iter().enumerate().map(|(index, issue)| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(caption(format!("{}.", index + 1), palette.warning).flex_none())
+                .child(caption(issue.message.clone(), palette.ink).min_w_0())
+        });
+        Some(
+            surface(Surface::Dock, palette)
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(alpha(palette.warning, 0.32))
+                .bg(alpha(palette.warning, 0.08))
+                .p(px(11.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(title("请一并处理这些项目", 14.))
+                        .child(caption(format!("{} 项", issues.len()), palette.warning)),
+                )
+                .children(rows)
+                .child(caption(
+                    "下方字段已同时列出，处理完即可继续录入。",
+                    palette.muted,
+                )),
+        )
     }
 
     fn entry_catalog_guide(

@@ -152,6 +152,8 @@ impl Desktop {
                 "automation-edit-input",
                 if needs_reconcile {
                     "核对平台记录"
+                } else if input_blocked {
+                    "处理录入待办"
                 } else {
                     "编辑录入配置"
                 },
@@ -163,7 +165,7 @@ impl Desktop {
                 if needs_reconcile {
                     palette.warning
                 } else if input_blocked {
-                    palette.blue
+                    palette.warning
                 } else {
                     palette.muted
                 },
@@ -251,32 +253,50 @@ impl Desktop {
     }
 
     fn workflow_panel_status(&self, mood: OrbMood, palette: Palette) -> Option<Div> {
+        if self.overlay == Some(Overlay::SystemInput) && self.workflow_input_blocked() {
+            return None;
+        }
         let input = self.workflow_input();
-        let reason = match mood {
-            OrbMood::NeedsLogin => Some("在浏览器完成登录后会自动继续。".into()),
-            OrbMood::NeedsReview
-                if input.is_some_and(|input| input.status == InputRunStatus::Ambiguous) =>
-            {
-                Some("请确认平台是否已保存这条记录。".into())
-            }
-            OrbMood::Failed | OrbMood::NeedsReview | OrbMood::Stopped => self
-                .workflow
-                .error
-                .clone()
-                .or_else(|| {
+        let reason = if self.workflow.command {
+            None
+        } else if self.workflow_input_blocked() {
+            Some(if self.workflow.show_input_draft {
+                let count = self.system_input.setup_issues().len();
+                if count == 0 {
+                    "配置已更新，可点击自动继续录入。".to_owned()
+                } else {
+                    format!("录入配置还剩 {count} 项，请打开待办清单处理。")
+                }
+            } else {
+                "录入配置待处理，点击「处理录入待办」查看全部项目。".to_owned()
+            })
+        } else {
+            match mood {
+                OrbMood::NeedsLogin => Some("在浏览器完成登录后会自动继续。".into()),
+                OrbMood::NeedsReview
+                    if input.is_some_and(|input| input.status == InputRunStatus::Ambiguous) =>
+                {
+                    Some("请确认平台是否已保存这条记录。".into())
+                }
+                OrbMood::Failed | OrbMood::NeedsReview | OrbMood::Stopped => self
+                    .workflow
+                    .error
+                    .clone()
+                    .or_else(|| {
+                        self.current_workflow_run()
+                            .and_then(|run| run.message.clone())
+                    })
+                    .or_else(|| {
+                        self.job
+                            .as_ref()
+                            .filter(|job| job.stage == Stage::Failed)
+                            .and_then(|job| job.error.clone())
+                    }),
+                _ => self.workflow.error.clone().or_else(|| {
                     self.current_workflow_run()
                         .and_then(|run| run.message.clone())
-                })
-                .or_else(|| {
-                    self.job
-                        .as_ref()
-                        .filter(|job| job.stage == Stage::Failed)
-                        .and_then(|job| job.error.clone())
                 }),
-            _ => self.workflow.error.clone().or_else(|| {
-                self.current_workflow_run()
-                    .and_then(|run| run.message.clone())
-            }),
+            }
         };
         if mood == OrbMood::Standby && reason.is_none() {
             return None;
@@ -286,6 +306,7 @@ impl Desktop {
             (OrbMood::Stopping, _) => "正在停止并保存进度",
             (OrbMood::NeedsReview, Some(InputRunStatus::Ambiguous)) => "待核对平台记录",
             (OrbMood::NeedsReview, Some(InputRunStatus::Partial)) => "部分录入完成",
+            (OrbMood::NeedsReview, _) if self.workflow_input_blocked() => "录入配置待处理",
             (OrbMood::Entering, Some(InputRunStatus::Running)) => "正在录入乐学",
             (OrbMood::Entering, _) => "正在检查乐学记录",
             _ => mood.label(),

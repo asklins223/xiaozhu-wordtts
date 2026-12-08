@@ -39,9 +39,9 @@ impl ControlFeedback {
             });
             self.pointer
                 .set_reduced_motion(&mut Channel::new(cdp, session), reduced_motion);
-            self.glow.set_visible(true, !reduced_motion);
+            self.glow.set_visible(true);
         } else {
-            self.glow.set_visible(false, false);
+            self.glow.set_visible(false);
             if !self.pointer.hide(&mut Channel::new(cdp, session)) {
                 self.clear_pointer(cdp, session);
             }
@@ -60,7 +60,7 @@ impl ControlFeedback {
     }
 
     pub(super) fn finish(&mut self, cdp: &mut Cdp, session: &str) {
-        self.glow.set_visible(false, false);
+        self.glow.set_visible(false);
         self.clear_pointer(cdp, session);
     }
 

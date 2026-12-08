@@ -49,6 +49,10 @@ impl WorkflowUi {
             .as_ref()
             .is_some_and(|run| run.status.is_active())
     }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
 }
 
 impl Desktop {
@@ -447,6 +451,16 @@ impl Desktop {
                         }
                         if let Some(job) = updated {
                             this.adopt(job, cx);
+                        }
+                        let input_blocked = this.workflow.state.run.as_ref().is_some_and(|run| {
+                            run.status == AutomationStatus::Waiting
+                                && run.blocker == Some(wordtts_protocol::AutomationBlocker::Input)
+                        });
+                        if input_blocked
+                            && this.overlay != Some(Overlay::SystemInput)
+                            && !this.workflow.show_input_draft
+                        {
+                            this.open_workflow_draft(cx);
                         }
                         if !this.workflow.active() {
                             this.restore_reviewed_voices();

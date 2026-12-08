@@ -29,7 +29,7 @@ window.getCookie = name => name === 'uid' ? '1001' : '';
 <div class="ssml-editor" contenteditable="true" spellcheck="false"><p>Earlier draft.</p></div>
 <button id="voices" disabled onclick="togglePanel()">多人配音</button>
 <button onclick="insertPause()">2s</button>
-<button onclick="document.querySelector('.ant-modal').style.display='block'">生成音频</button>
+<button id="generate" class="disabled" disabled onclick="document.querySelector('.ant-modal').style.display='block'">生成音频</button>
 <div class="ant-modal" style="display:none">
   <label><input type="radio" name="format" checked>WAV</label>
   <label><input id="mp3" type="radio" name="format">MP3</label>
@@ -160,6 +160,7 @@ function insertPause() {
   pause.setAttribute('data-value', '2000');
   pause.textContent = '2s';
   paragraph.appendChild(pause);
+  setTimeout(() => { document.querySelector('#generate').disabled = false; }, 3500);
 }
 function generate() {
   confirmCount++;

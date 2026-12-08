@@ -55,6 +55,7 @@ pub(super) struct Docx {
     pub figures: Vec<ReviewFigure>,
     pub images: Vec<ExtractedImage>,
     pub drawing_owners: HashMap<Vec<usize>, u32>,
+    pub drawing_textboxes: Vec<super::drawing::TextBoxLayout>,
 }
 
 pub(super) fn read(path: &Path) -> Result<Docx> {
@@ -97,11 +98,14 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
         figures: Vec::new(),
         images: Vec::new(),
         drawing_owners: HashMap::new(),
+        drawing_textboxes: Vec::new(),
     };
     let mut bytes_read = 0;
     let mut total_chars = 0;
     let mut tables: BTreeMap<u32, (Node<'_, '_>, SourceSpan)> = BTreeMap::new();
     let mut diagram = Vec::new();
+    let mut diagram_images = Vec::new();
+    let mut diagram_image_complete = true;
     let mut diagram_span = None::<SourceSpan>;
     let body = document
         .root_element()
@@ -170,15 +174,31 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
             if let Some(path) = source_path.as_ref() {
                 result.drawing_owners.insert(path.clone(), number);
             }
+            result
+                .drawing_textboxes
+                .extend(super::drawing::paragraph_textboxes(node, number));
             if diagram_span.is_none() {
                 diagram_span = Some(SourceSpan::paragraph(number));
             }
             diagram_span.as_mut().unwrap().last = number;
             if !shapes.is_empty() {
                 diagram.push(shapes);
+                match super::drawing::render_paragraph(node) {
+                    Ok(Some(image)) => diagram_images.push(image),
+                    Ok(None) => diagram_image_complete = false,
+                    Err(_) => {
+                        diagram_image_complete = false;
+                    }
+                }
             }
         } else if !text.is_empty() || !related_images.is_empty() {
-            finish_diagram(&mut result, &mut diagram_span, &mut diagram);
+            finish_diagram(
+                &mut result,
+                &mut diagram_span,
+                &mut diagram,
+                &mut diagram_images,
+                &mut diagram_image_complete,
+            );
         }
         let table = node
             .ancestors()
@@ -228,7 +248,13 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
             });
         }
     }
-    finish_diagram(&mut result, &mut diagram_span, &mut diagram);
+    finish_diagram(
+        &mut result,
+        &mut diagram_span,
+        &mut diagram,
+        &mut diagram_images,
+        &mut diagram_image_complete,
+    );
     for (table, source) in tables.into_values() {
         let rows = table
             .children()
@@ -424,7 +450,12 @@ fn paragraph_text(paragraph: Node<'_, '_>) -> (String, Vec<Range<usize>>) {
         let start = text.len();
         for item in run.children() {
             if word(item, "t") {
-                text.push_str(item.text().unwrap_or(""));
+                text.extend(item.text().unwrap_or("").chars().filter(|character| {
+                    !matches!(
+                        character,
+                        '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}'
+                    )
+                }));
             } else if word(item, "br") || word(item, "cr") {
                 text.push('\n');
             } else if word(item, "tab") {
@@ -553,13 +584,23 @@ fn read_image(
     Ok(Some(ExtractedImage { id, format, bytes }))
 }
 
-fn finish_diagram(docx: &mut Docx, span: &mut Option<SourceSpan>, rows: &mut Vec<Vec<String>>) {
+fn finish_diagram(
+    docx: &mut Docx,
+    span: &mut Option<SourceSpan>,
+    rows: &mut Vec<Vec<String>>,
+    images: &mut Vec<Vec<u8>>,
+    image_complete: &mut bool,
+) {
     if rows.is_empty() {
         *span = None;
+        images.clear();
+        *image_complete = true;
         return;
     }
     let Some(source) = span.take() else {
         rows.clear();
+        images.clear();
+        *image_complete = true;
         return;
     };
     let id = docx.figures.len() as u32 + 1;
@@ -569,6 +610,18 @@ fn finish_diagram(docx: &mut Docx, span: &mut Option<SourceSpan>, rows: &mut Vec
         source,
         content: ReviewFigureContent::Diagram { rows },
     });
+    if *image_complete
+        && !images.is_empty()
+        && let Some(bytes) = super::drawing::combine_vertical(images)
+    {
+        docx.images.push(ExtractedImage {
+            id,
+            format: ReviewImageFormat::Png,
+            bytes,
+        });
+    }
+    images.clear();
+    *image_complete = true;
 }
 
 fn source_child_index(parent: Node<'_, '_>, child: Node<'_, '_>) -> Option<usize> {

@@ -3,6 +3,8 @@ use wordtts_protocol::ReviewScoring;
 
 use crate::browser::Page;
 
+pub(super) const RESPONSE_QUESTION_KEYWORD_WEIGHT: f32 = 0.7;
+
 pub(super) fn fill(page: &mut Page<'_>, card: &str, scoring: &ReviewScoring) -> Result<()> {
     for (label, expected) in fields(scoring) {
         let inputs = field_inputs(card, label);
@@ -16,6 +18,27 @@ pub(super) fn fill(page: &mut Page<'_>, card: &str, scoring: &ReviewScoring) -> 
             ensure!(expected.is_empty(), "试题缺少「{label}」输入框");
         }
     }
+    Ok(())
+}
+
+pub(super) fn fill_keyword_weight(page: &mut Page<'_>, card: &str, expected: f32) -> Result<()> {
+    let inputs = weight_inputs(card);
+    let actual =
+        read_value(page, &inputs, "关键词得分权重")?.context("试题缺少“关键词得分权重”输入框")?;
+    if parse_weight(&actual) != Some(expected) {
+        page.fill_expression(&format!("({inputs})[0]"), &expected.to_string())
+            .context("填写“关键词得分权重”")?;
+    }
+    verify_keyword_weight(page, card, expected)
+}
+
+pub(super) fn verify_keyword_weight(page: &mut Page<'_>, card: &str, expected: f32) -> Result<()> {
+    let inputs = weight_inputs(card);
+    let actual = read_value(page, &inputs, "关键词得分权重")?.unwrap_or_default();
+    ensure!(
+        parse_weight(&actual) == Some(expected),
+        "保存后的“关键词得分权重”应为 {expected}"
+    );
     Ok(())
 }
 
@@ -51,6 +74,26 @@ fn read_value(page: &mut Page<'_>, inputs: &str, label: &str) -> Result<Option<S
         serde_json::from_value(page.eval(&format!("({inputs}).map(input => input.value)"))?)?;
     ensure!(values.len() <= 1, "试题有多个「{label}」输入框");
     Ok(values.into_iter().next())
+}
+
+fn weight_inputs(card: &str) -> String {
+    format!(
+        r#"(() => {{
+            const card = ({card});
+            if (!card) return [];
+            const visible = el => el.getBoundingClientRect().width > 0
+                && el.getBoundingClientRect().height > 0
+                && getComputedStyle(el).visibility === 'visible';
+            return Array.from(card.querySelectorAll(
+                '.weightInputContent input:not([type="file"]), .weightInputContent textarea'
+            )).filter(visible);
+        }})()"#
+    )
+}
+
+fn parse_weight(value: &str) -> Option<f32> {
+    let weight = value.trim().parse::<f32>().ok()?;
+    weight.is_finite().then_some(weight)
 }
 
 fn field_inputs(card: &str, label: &str) -> String {

@@ -47,6 +47,7 @@ pub fn assess(job: &Job) -> AutomationAssessment {
     if let Some(kind) = entry_kind {
         if kind == EntryKind::Paper {
             facts.extend(paper_category_fact(job));
+            facts.push(paper_type_fact(job));
         }
         facts.push(fact(
             "entry.kind",
@@ -138,6 +139,19 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
         }));
     let named_practice = headings.clone().any(|title| title.contains("专项"));
     let mixed_suite = suite_types.iter().any(|types| types.len() > 1);
+    let mixed_structure_is_known = mixed_suite
+        && review.groups.iter().all(|suite| {
+            suite
+                .groups
+                .iter()
+                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
+                .all(|group| {
+                    group
+                        .paper_section
+                        .or_else(|| crate::source::paper_template_section(&group.title))
+                        .is_some_and(|section| section != PaperSection::Other)
+                })
+        });
     let category = if mixed_suite {
         "listening_exam"
     } else {
@@ -149,7 +163,7 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
         (false, true) => suite_types.first().is_some_and(|first| {
             first.len() == 1 && suite_types.iter().all(|types| types == first)
         }),
-        _ => false,
+        _ => mixed_structure_is_known,
     };
     Some(fact(
         "entry.paper_category",
@@ -161,6 +175,31 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
             "parser"
         },
     ))
+}
+
+fn paper_type_fact(job: &Job) -> AutomationFact {
+    let metadata = format!("{} {}", job.manuscript.filename, job.manuscript.title);
+    let normalized = metadata
+        .chars()
+        .map(|character| match character {
+            '！'..='～' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
+            '_' | '\u{3000}' => ' ',
+            _ => character,
+        })
+        .collect::<String>();
+    let (value, confidence, source) = if normalized.contains("期末") {
+        ("期末模拟题", 95, "title")
+    } else if normalized.contains("单元") || extract_unit(&normalized).is_some() {
+        ("单元测试题", 95, "title_or_unit")
+    } else if ["阶段", "期中", "月考", "周测", "周练"]
+        .iter()
+        .any(|marker| normalized.contains(marker))
+    {
+        ("阶段测试题", 95, "title")
+    } else {
+        ("阶段测试题", 60, "generic_default")
+    };
+    fact("entry.paper_type", value, confidence, source)
 }
 
 fn roles_len(job: &Job) -> usize {
@@ -428,6 +467,19 @@ mod tests {
         assert_eq!(
             fact_value(&check(review.clone()), "entry.paper_category"),
             Some(("listening_exam", 95))
+        );
+        let generic_title = assess(&job(
+            "佛山七上U6（综合）",
+            "佛山七上U6（综合）(1).docx",
+            Some(review.clone()),
+        ));
+        assert_eq!(
+            fact_value(&generic_title, "entry.paper_category"),
+            Some(("listening_exam", 95))
+        );
+        assert_eq!(
+            fact_value(&generic_title, "entry.paper_type"),
+            Some(("单元测试题", 95))
         );
         review.groups[0].groups[1].paper_section = Some(PaperSection::Other);
         assert_eq!(

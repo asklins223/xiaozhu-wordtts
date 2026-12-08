@@ -604,11 +604,16 @@ mod tests {
             payload_hash: "fixture".into(),
             unit_payloads: Default::default(),
         };
+        let mut units = plan::replan::units(&plan, None)?;
+        for unit in &mut units[1..] {
+            unit.attempts = 1;
+            unit.external_draft = true;
+        }
         let state = SystemInputState {
             version: 1,
             run_id: job.id,
             status: InputRunStatus::Running,
-            units: plan::replan::units(&plan, None)?,
+            units,
             plan,
         };
         save(&store, job.id, &state)?;

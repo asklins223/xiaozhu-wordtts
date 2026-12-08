@@ -66,8 +66,10 @@ pub(super) fn suggest(
                 .iter()
                 .map(|index| cities[*index].1.label.as_str())
                 .collect();
-            if let Answer::Option(index) = decider.choose(Task::City, evidence, &labels, false)? {
-                picked = Some(matched[index]);
+            match decider.choose(Task::City, evidence, &labels, false) {
+                Ok(Answer::Option(index)) => picked = Some(matched[index]),
+                Ok(Answer::Unsure | Answer::Sync) => {}
+                Err(error) => eprintln!("本机模型未能判断城市，保留地区待选：{error}"),
             }
         }
         let decision = Decision::rank(

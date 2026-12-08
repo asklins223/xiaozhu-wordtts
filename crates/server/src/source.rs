@@ -1,4 +1,5 @@
 mod docx;
+mod drawing;
 mod exam;
 pub(crate) mod render;
 mod sheet;
@@ -7,6 +8,7 @@ mod textbook;
 pub(crate) use exam::paper_template_section;
 pub(crate) use textbook::mentions_unit_range;
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -94,7 +96,13 @@ pub fn parse(path: &Path, filename: String, format: SourceFormat) -> Result<Pars
                     review.figures = document.figures;
                 }
                 images = document.images;
-                pages = match render::render(path, review, &images, &document.drawing_owners) {
+                pages = match render::render(
+                    path,
+                    review,
+                    &mut images,
+                    &document.drawing_owners,
+                    &document.drawing_textboxes,
+                ) {
                     Ok(pages) => pages,
                     Err(error) => {
                         eprintln!("原文页面渲染失败：{error:#}");
@@ -137,10 +145,23 @@ pub fn parse(path: &Path, filename: String, format: SourceFormat) -> Result<Pars
 struct Segments {
     items: Vec<Segment>,
     chars: usize,
+    legacy_filename_counts: HashMap<String, usize>,
+    legacy_filenames: HashSet<String>,
 }
 
 impl Segments {
+    #[cfg(test)]
     fn append(&mut self, text: &str, location: String, kind: SegmentKind) -> Result<Option<u32>> {
+        self.append_named(text, location, kind, None)
+    }
+
+    fn append_named(
+        &mut self,
+        text: &str,
+        location: String,
+        kind: SegmentKind,
+        filename_stem: Option<String>,
+    ) -> Result<Option<u32>> {
         let text = text.trim();
         if text.is_empty() {
             return Ok(None);
@@ -160,7 +181,7 @@ impl Segments {
             language: language(text),
             kind,
             included: kind == SegmentKind::Text,
-            filename_stem: None,
+            filename_stem,
             voice_role: None,
             script: Vec::new(),
         });
@@ -174,10 +195,11 @@ impl Segments {
         stem: String,
         plays: Option<u16>,
     ) -> Result<Option<ReviewMaterial>> {
-        let Some(segment_id) = self.append(text, location(source), SegmentKind::Text)? else {
+        let Some(segment_id) =
+            self.append_named(text, location(source), SegmentKind::Text, Some(stem))?
+        else {
             return Ok(None);
         };
-        self.items.last_mut().unwrap().filename_stem = Some(stem);
         Ok(Some(ReviewMaterial {
             segment_id,
             source: Some(source),
@@ -187,6 +209,73 @@ impl Segments {
             role: None,
             question_prompt: false,
         }))
+    }
+
+    fn legacy_filename_stem(&mut self, category: &str, requested: Option<&str>) -> String {
+        let label = category.strip_suffix("录音稿").unwrap_or(category).trim();
+        let mut prefix = label.replace('-', "_");
+        prefix = prefix
+            .chars()
+            .map(|character| {
+                if matches!(
+                    character,
+                    '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                ) {
+                    '_'
+                } else {
+                    character
+                }
+            })
+            .collect();
+        if prefix.is_empty() {
+            prefix = String::from("audio");
+        }
+        let sequence = self
+            .legacy_filename_counts
+            .entry(prefix.clone())
+            .or_default();
+        *sequence += 1;
+        let requested = requested.map(str::trim).filter(|stem| !stem.is_empty());
+        let raw = requested
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{prefix}-录音稿{sequence}"));
+        let mut stem = raw
+            .chars()
+            .map(|character| {
+                if matches!(
+                    character,
+                    '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                ) {
+                    '_'
+                } else {
+                    character
+                }
+            })
+            .take(120)
+            .collect::<String>();
+        stem = stem.trim_matches([' ', '.']).to_owned();
+        let base = stem.clone();
+        let mut suffix = 2;
+        while !self.legacy_filenames.insert(stem.to_lowercase()) {
+            stem = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        stem
+    }
+
+    fn legacy_material(
+        &mut self,
+        text: &str,
+        source: SourceSpan,
+        category: &str,
+        requested: Option<&str>,
+        plays: Option<u16>,
+    ) -> Result<Option<ReviewMaterial>> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let stem = self.legacy_filename_stem(category, requested);
+        self.material(text, source, stem, plays)
     }
 }
 
@@ -228,6 +317,8 @@ fn read_xlsx(path: &Path, segments: &mut Segments) -> Result<ManuscriptReview> {
     let mut rows = Vec::new();
     let mut sheets = Vec::new();
     let mut id = 0;
+    let mut word_sequence = 0;
+    let mut sentence_sequence = 0;
     for name in workbook.sheet_names().to_vec() {
         let range = workbook.worksheet_range(&name).context("无法读取工作表")?;
         let styles = workbook.worksheet_style(&name)?;
@@ -314,8 +405,18 @@ fn read_xlsx(path: &Path, segments: &mut Segments) -> Result<ManuscriptReview> {
                 ("例句", example, VocabularyPart::Example),
             ] {
                 let source = format!("{name} · 第 {row_number} 行 · {label}");
+                let content = text(column);
+                let filename_stem = if content.is_empty() {
+                    None
+                } else if part == VocabularyPart::Word {
+                    word_sequence += 1;
+                    Some(format!("单词{word_sequence}"))
+                } else {
+                    sentence_sequence += 1;
+                    Some(format!("句子{sentence_sequence}"))
+                };
                 if let Some(segment_id) =
-                    segments.append(text(column), source, SegmentKind::Text)?
+                    segments.append_named(content, source, SegmentKind::Text, filename_stem)?
                 {
                     materials.push(ReviewMaterial {
                         segment_id,

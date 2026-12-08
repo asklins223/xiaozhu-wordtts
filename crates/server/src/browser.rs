@@ -619,7 +619,7 @@ impl<'a> Page<'a> {
         before_press: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         const ENABLED: &str = r#"const enabled = el => el?.isConnected && getComputedStyle(el).visibility === 'visible'
-            && !el.closest(':disabled,[aria-disabled="true"],[data-disabled="true"],.is-disabled,.disabled');"#;
+            && !el.disabled && !el.closest(':disabled,[aria-disabled="true"],[data-disabled="true"]');"#;
         let point = format!(
             r#"(() => {{
                 {ENABLED}

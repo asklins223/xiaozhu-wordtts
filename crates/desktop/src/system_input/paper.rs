@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use chrono::Datelike;
 use gpui::{Context, Window};
 use wordtts_protocol::{
     PaperCategory, PaperChoice, PaperConfig, PaperOptions, PaperTemplateCatalog,
@@ -20,8 +21,10 @@ pub(crate) struct PaperSetup {
     pub(crate) grade_from_document: bool,
     pub(crate) year_from_document: bool,
     pub(super) grade_hint: Option<String>,
+    pub(super) paper_type_hint: Option<String>,
     pub(super) fetched_facts: bool,
     template_review: Option<(PaperConfig, PaperTemplateReview)>,
+    template_reviewing: Option<PaperConfig>,
     pending_province: Option<PaperChoice>,
     pending_districts: Vec<PaperChoice>,
 }
@@ -29,6 +32,7 @@ pub(crate) struct PaperSetup {
 impl PaperSetup {
     pub(super) fn reset_suggestions(&mut self) {
         self.grade_hint = None;
+        self.paper_type_hint = None;
         self.fetched_facts = false;
         self.details_open = false;
         self.category_from_document = false;
@@ -61,11 +65,10 @@ impl RegionStep {
     }
 }
 
-pub(super) fn paper_duration(category: PaperCategory) -> u16 {
-    match category {
-        PaperCategory::ListeningExam => 60,
-        PaperCategory::QuestionPractice => 20,
-    }
+pub(super) const DEFAULT_ANSWER_TIME_MINUTES: u16 = 30;
+
+pub(super) fn current_paper_year() -> u16 {
+    chrono::Local::now().year() as u16
 }
 
 impl SystemInputField {
@@ -101,10 +104,6 @@ impl SystemInputField {
 }
 
 impl SystemInput {
-    pub(crate) fn paper_category_needs_confirmation(&self) -> bool {
-        !self.paper_setup.category_from_document && !self.is_edited_key("paper:category")
-    }
-
     pub(super) fn apply_paper_category(&mut self, category: PaperCategory) {
         if self.paper.category == category {
             return;
@@ -113,7 +112,7 @@ impl SystemInput {
         let paper = &mut self.paper;
         paper.category = category;
         if use_default_duration {
-            paper.answer_time_minutes = paper_duration(category);
+            paper.answer_time_minutes = DEFAULT_ANSWER_TIME_MINUTES;
         }
         paper.clear_template();
         paper.paper_type_id = None;
@@ -495,13 +494,43 @@ impl SystemInput {
             self.paper_setup.grade_from_document = true;
         }
     }
+
+    pub(super) fn apply_paper_type_hint(&mut self) {
+        if self.paper.category != PaperCategory::ListeningExam || self.is_edited_key("paper:type") {
+            return;
+        }
+        let Some(label) = self.paper_setup.paper_type_hint.as_deref() else {
+            return;
+        };
+        let Some(choice) = self
+            .paper_setup
+            .options
+            .as_ref()
+            .and_then(|options| {
+                options
+                    .paper_types
+                    .iter()
+                    .find(|choice| choice.label == label)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.apply_paper_choice(SystemInputField::PaperType, choice);
+    }
 }
 
 impl Desktop {
     pub(super) fn review_open_paper_templates(&mut self, cx: &mut Context<Self>) {
-        if self.system_input.expanded_catalog != Some(SystemInputField::PaperTemplate)
+        let paper = &self.system_input.paper;
+        let target_ready = paper.validate_region().is_ok()
+            && (paper.category == PaperCategory::QuestionPractice
+                || paper.validate_stage_grade().is_ok());
+        if (!self.system_input.paper.template_id.is_empty()
+            && self.system_input.expanded_catalog != Some(SystemInputField::PaperTemplate))
             || self.system_input.current_template_review().is_some()
             || !self.system_input.paper_setup.templates.has_data()
+            || !target_ready
         {
             return;
         }
@@ -510,6 +539,10 @@ impl Desktop {
         };
         let (id, version, revision) = (job.id, job.version, self.system_input.revision);
         let target = self.system_input.paper_without_template();
+        if self.system_input.paper_setup.template_reviewing.as_ref() == Some(&target) {
+            return;
+        }
+        self.system_input.paper_setup.template_reviewing = Some(target.clone());
         let request = PaperTemplateReviewRequest {
             expected_version: version,
             config: target.clone(),
@@ -517,20 +550,44 @@ impl Desktop {
         Self::request(
             cx,
             move || client.paper_template_review(id, &request),
-            move |this, result, _| {
-                if this.system_input.revision == revision
-                    && this.system_input.paper_without_template() == target
-                    && let Ok(Some(review)) = result
-                    && this
-                        .system_input
-                        .paper_setup
-                        .templates
-                        .data
-                        .as_ref()
-                        .is_some_and(|catalog| catalog.synced_at == review.catalog_synced_at)
-                {
-                    this.system_input.paper_setup.template_review = Some((target, review));
+            move |this, result, cx| {
+                if this.system_input.paper_setup.template_reviewing.as_ref() == Some(&target) {
+                    this.system_input.paper_setup.template_reviewing = None;
                 }
+                if this.system_input.revision != revision {
+                    return;
+                }
+                if this.system_input.paper_without_template() != target {
+                    this.review_open_paper_templates(cx);
+                    return;
+                }
+                match result {
+                    Ok(Some(review))
+                        if this
+                            .system_input
+                            .paper_setup
+                            .templates
+                            .data
+                            .as_ref()
+                            .is_some_and(|catalog| {
+                                catalog.synced_at == review.catalog_synced_at
+                            }) =>
+                    {
+                        let recommended = review.recommended.clone();
+                        this.system_input.paper_setup.template_review = Some((target, review));
+                        if !this.workflow.state.input_reviewed
+                            && !this.system_input.is_edited_key("paper:template")
+                            && this.system_input.paper.template_id.is_empty()
+                            && let Some(choice) = recommended
+                        {
+                            this.system_input
+                                .apply_paper_choice(SystemInputField::PaperTemplate, choice);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.system_input.error = Some(error.to_string()),
+                }
+                cx.notify();
             },
         );
     }
@@ -567,10 +624,12 @@ impl Desktop {
                         setup.options = Some(options);
                         if !this.workflow.state.input_reviewed {
                             this.system_input.apply_grade_hint();
+                            this.system_input.apply_paper_type_hint();
                         }
                     }
                     Err(error) => setup.options_error = Some(error.to_string()),
                 }
+                this.review_open_paper_templates(cx);
                 cx.notify();
             },
         );
@@ -593,7 +652,9 @@ impl Desktop {
         }
         self.system_input.mark_key_edited("paper:category");
         self.system_input.apply_paper_category(category);
+        self.system_input.apply_paper_type_hint();
         self.persist_input_choice("paper:category", cx);
+        self.review_open_paper_templates(cx);
         self.system_input.error = None;
         cx.notify();
     }
@@ -670,6 +731,7 @@ impl Desktop {
             SystemInputField::Province | SystemInputField::City => {
                 self.system_input.apply_paper_choice(field, choice.clone());
                 self.persist_input_choice(self.system_input.choice_key(field), cx);
+                self.review_open_paper_templates(cx);
                 self.system_input.error = None;
                 self.close_paper_search(cx);
             }
@@ -707,12 +769,18 @@ impl Desktop {
             return;
         };
         self.system_input.apply_paper_choice(field, choice);
+        if field == SystemInputField::PaperType {
+            self.system_input.mark_key_edited("paper:type");
+        }
         self.system_input.error = None;
         let field = self.system_input.choice_key(field);
         if selecting_template {
             self.persist_input_choice_with_templates(field, choices, cx);
             self.close_paper_search(cx);
         } else {
+            if matches!(field.as_str(), "paper.stage" | "paper.grade") {
+                self.review_open_paper_templates(cx);
+            }
             self.persist_input_choice(field, cx);
             self.system_input.expanded_catalog = None;
             cx.notify();
@@ -742,6 +810,7 @@ impl Desktop {
                 {
                     self.system_input.apply_region_choice(city.clone());
                     self.persist_input_choice("paper.city", cx);
+                    self.review_open_paper_templates(cx);
                     self.close_paper_picker(cx);
                 } else {
                     self.focus_region_search(cx);
@@ -749,6 +818,7 @@ impl Desktop {
             }
             RegionStep::City => {
                 self.persist_input_choice("paper.city", cx);
+                self.review_open_paper_templates(cx);
                 self.close_paper_picker(cx);
             }
             RegionStep::District => {}

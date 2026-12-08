@@ -9,12 +9,6 @@ use std::time::Duration;
 use crate::browser::Page;
 
 pub(super) fn before_read(page: &Page<'_>) -> anyhow::Result<()> {
-    if !cfg!(test) {
-        for _ in 0..20 {
-            page.check_control()?;
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
     page.check_control()
 }
 

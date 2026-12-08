@@ -393,10 +393,8 @@ mod tests {
             Some("平台检索用名称")
         );
         let copied = serde_json::to_string(&EntryClipboardConfig::from_plan(&plan))?;
-        assert!(input.paper_category_needs_confirmation());
         input.import_config(EntryClipboardConfig::from_clipboard(&copied)?)?;
         assert_eq!(input.paper, config);
-        assert!(!input.paper_category_needs_confirmation());
 
         input.paper_setup.category_from_document = true;
         let wrong_category = PaperConfig {

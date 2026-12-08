@@ -38,6 +38,10 @@ pub(crate) fn load(store: &Store) -> Result<Option<TextbookCatalog>> {
     read_json(&path).map(Some)
 }
 
+pub(crate) fn titles_need_sync(store: &Store) -> bool {
+    !titles::is_recent(&store.root)
+}
+
 /// 打开可见浏览器读取平台列表，成功后替换缓存。
 pub(crate) fn sync(store: &Store, check: Option<&dyn Fn() -> Result<()>>) -> Result<CatalogSync> {
     let title_page = (check.is_none() || !titles::is_recent(&store.root))

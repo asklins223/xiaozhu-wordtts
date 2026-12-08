@@ -171,12 +171,7 @@ impl Desktop {
                 )
                 .flex_1()
             }));
-        let label = if self.system_input.paper_category_needs_confirmation() {
-            "试卷分类（待确认）"
-        } else {
-            "试卷分类"
-        };
-        field_frame(label, control, palette)
+        field_frame("试卷分类", control, palette)
     }
 
     fn paper_school_fields(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {

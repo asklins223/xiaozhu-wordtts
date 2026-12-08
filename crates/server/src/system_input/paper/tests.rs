@@ -17,6 +17,7 @@ use wordtts_protocol::{
 
 mod audio;
 mod controls;
+mod images;
 
 fn test_scoring(keyword: &str, wrong_answer: Option<&str>) -> ReviewScoring {
     let field = |text: &str| ReviewScoringField {
@@ -227,6 +228,111 @@ fn material_audio_wait_ignores_the_same_file_name_elsewhere() -> Result<()> {
     stop.store(true, Ordering::Relaxed);
     page_fixture.join().unwrap()?;
     result
+}
+
+#[test]
+fn information_choice_prompt_uses_inline_slash_separated_options() {
+    let entry = ReviewEntry {
+        prompt: "Which part of the bird was hurt?".into(),
+        options: vec![
+            ReviewOption {
+                label: "A".into(),
+                text: "A wing.".into(),
+                correct: true,
+            },
+            ReviewOption {
+                label: "B".into(),
+                text: "A leg.".into(),
+                correct: false,
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        card_prompt(&entry, true),
+        "Which part of the bird was hurt? (A wing. / A leg.)"
+    );
+    assert_eq!(
+        card_prompt(&entry, false),
+        "Which part of the bird was hurt?"
+    );
+}
+
+#[test]
+fn recording_section_prompts_match_legacy_blank_stems() {
+    let entry = ReviewEntry {
+        prompt: "模仿朗读".into(),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        section_card_prompt("模仿朗读", &entry, false),
+        "",
+        "模仿朗读卡片题干应留空"
+    );
+    assert!(
+        !upload_question_audio_for_section("模仿朗读", false),
+        "模仿朗读卡片题干音频应留空"
+    );
+    assert!(
+        !upload_question_audio_for_section("第一节 · 听后记录", false),
+        "听后记录填空卡题干音频应留空"
+    );
+    assert_eq!(
+        section_card_prompt("回答问题", &entry, false),
+        "模仿朗读",
+        "其他题型仍按原题干录入"
+    );
+    assert_eq!(
+        section_card_prompt("第一节 · 听后记录", &entry, false),
+        "",
+        "听后记录填空卡题干应留空"
+    );
+}
+
+#[test]
+fn answer_time_mapping_matches_legacy_card_rules() {
+    let entry = ReviewEntry {
+        preparation_seconds: Some(10),
+        answer_seconds: Some(8),
+        ..Default::default()
+    };
+    assert_eq!(card_answer_seconds(&entry, "选择题", false), Some(10));
+    assert_eq!(card_answer_seconds(&entry, "录音题", false), Some(8));
+    assert_eq!(card_answer_seconds(&entry, "填空题", false), None);
+    assert_eq!(card_answer_seconds(&entry, "录音题", true), None);
+}
+
+#[test]
+fn info_acquisition_keeps_material_play_count_at_the_template_default() {
+    let entry = ReviewEntry {
+        materials: vec![ReviewMaterial {
+            segment_id: 1,
+            source: None,
+            plays: Some(2),
+            part: None,
+            sheet_column: None,
+            role: None,
+            question_prompt: false,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(material_plays(&entry, 1, true), None);
+    assert_eq!(material_plays(&entry, 1, false), Some(2));
+}
+
+#[test]
+fn platform_text_removes_speaker_tags_at_each_line_start() {
+    assert_eq!(platform_text("(M)I'm Lucy."), "I'm Lucy.");
+    assert_eq!(platform_text("(M): I'm Lucy."), "I'm Lucy.");
+    assert_eq!(platform_text("  （W） I'm Lucy."), "I'm Lucy.");
+    assert_eq!(
+        platform_text("(M) First line.\n(W): Second line.\n  （M） Third line."),
+        "First line.\nSecond line.\nThird line."
+    );
+    assert_eq!(platform_text("W: I'm Lucy."), "W: I'm Lucy.");
+    assert_eq!(platform_text("I'm (M)Lucy."), "I'm (M)Lucy.");
 }
 
 #[test]

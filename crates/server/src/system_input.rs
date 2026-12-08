@@ -526,7 +526,7 @@ fn preflight_batch(
 ) -> Result<bool> {
     let mut clear = true;
     for unit in &state.units {
-        if unit.status.can_attempt() && unit.observed_record_id.is_none() {
+        if needs_preflight(unit) {
             page.check_control()?;
             if !preflight(store, job, page, url, &state.plan, &unit.unit)? {
                 clear = false;
@@ -534,6 +534,16 @@ fn preflight_batch(
         }
     }
     Ok(clear)
+}
+
+pub(super) fn has_preflight_candidates(state: &SystemInputState) -> bool {
+    state.units.iter().any(needs_preflight)
+}
+
+fn needs_preflight(unit: &InputUnitState) -> bool {
+    unit.status.can_attempt()
+        && unit.observed_record_id.is_none()
+        && (unit.attempts > 0 || unit.external_draft)
 }
 
 pub(super) fn lookup(

@@ -1,5 +1,9 @@
 use super::*;
-use wordtts_protocol::{MAX_SEGMENT_CHARS, SegmentKind};
+use anyhow::Context;
+use wordtts_protocol::{
+    MAX_SEGMENT_CHARS, ReviewFigureContent, ReviewGroup, ReviewImageFormat, SegmentKind,
+    SourceFormat, VoiceRole,
+};
 
 fn sample(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -185,6 +189,23 @@ fn numbered_imitation_keeps_each_question_text_and_position() -> Result<()> {
 }
 
 #[test]
+fn one_question_imitation_uses_its_section_score() -> Result<()> {
+    fn find_group<'a>(groups: &'a [ReviewGroup], title: &str) -> Option<&'a ReviewGroup> {
+        groups.iter().find_map(|group| {
+            (group.title == title)
+                .then_some(group)
+                .or_else(|| find_group(&group.groups, title))
+        })
+    }
+
+    let (_, review, _) = parse_sample("七上StarterUnit2听说测试题-信息转述答案扩展版.docx")?;
+    let imitation = find_group(&review.groups, "模仿朗读").context("缺少模仿朗读")?;
+    assert_eq!(imitation.entries.len(), 1);
+    assert_eq!(imitation.entries[0].score, Some(7.0));
+    Ok(())
+}
+
+#[test]
 fn synthesized_segments_keep_the_character_limit() {
     let mut segments = Segments::default();
     let error = segments
@@ -236,6 +257,7 @@ fn recognizes_numbered_family_headings_without_a_parent_title() -> Result<()> {
         figures: Vec::new(),
         images: Vec::new(),
         drawing_owners: Default::default(),
+        drawing_textboxes: Vec::new(),
     };
     let mut segments = Segments::default();
     let review = parse(&docx, "专项", &mut segments)?.unwrap();
@@ -333,9 +355,12 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
     assert_eq!(entries[0].options[2].text, "Science stories.");
     assert_eq!(entries[0].answers.len(), 8);
     assert_eq!(entries[0].answers[0], "Fairy tales.");
-    assert_eq!(entries[9].answers[0], "On the school stage.");
+    assert_eq!(entries[6].answers, ["The shadow play club."]);
+    assert_eq!(entries[7].answers, ["Every Thursday."]);
+    assert_eq!(entries[8].answers, ["Mr. Lin."]);
+    assert_eq!(entries[9].answers, ["On the school stage."]);
     assert!(entries.iter().all(|entry| entry.score == Some(1.5)));
-    assert!(entries.iter().all(|entry| entry.answer_seconds == Some(8)));
+    assert!(entries.iter().all(|entry| entry.answer_seconds.is_none()));
 
     let filename = "7上-U6-信息获取(1).docx";
     let manuscript = super::super::parse(
@@ -404,7 +429,7 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
     assert_eq!(major.groups[0].entries.len(), 1);
     assert_eq!(major.groups[0].entries[0].score, Some(6.0));
     let entry = &major.groups[0].entries[0];
-    assert_eq!(entry.materials.len(), 6);
+    assert_eq!(entry.materials.len(), 3);
     assert!(entry.materials[0].role.is_none());
     assert!(
         entry.materials[1..]
@@ -412,7 +437,7 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
             .all(|part| part.role.as_deref() == Some(wordtts_protocol::QUESTION_STEM_ROLE))
     );
     assert!(entry.prompt.starts_with("你的介绍可以这样开始"));
-    let spoken_cues: Vec<_> = entry.materials[2..5]
+    let spoken_cues: Vec<_> = entry.materials[1..]
         .iter()
         .map(|material| {
             retelling_audio
@@ -427,9 +452,8 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
     assert_eq!(
         spoken_cues,
         [
-            "现在，你有 15 秒钟的时间准备。",
-            "下面请听录音两遍。",
-            "下面你有 50 秒钟的时间准备。"
+            "你将听到 Emma 介绍她的计划卡，录音播放两遍。请根据所听到的内容，选择思维导图中的正确信息，在 50 秒钟内转述介绍，包含以下要点。",
+            "你的介绍可以这样开始：Let me tell you about Emma’s plan card."
         ]
     );
     assert_eq!(major.groups[1].title, "询问信息");
@@ -442,14 +466,12 @@ fn real_legacy_info_documents_keep_their_question_boundaries() -> Result<()> {
     );
     assert_eq!(major.groups[1].entries[0].number, Some(11));
     assert_eq!(major.groups[1].entries[1].number, Some(12));
-    assert_eq!(major.groups[1].entries[0].materials.len(), 2);
-    assert_eq!(major.groups[1].entries[1].materials.len(), 1);
-    assert!(
-        major.groups[1]
-            .entries
-            .iter()
-            .all(|entry| entry.preparation_seconds == Some(15) && entry.answer_seconds == Some(8))
-    );
+    assert!(major.groups[1].entries.iter().all(|entry| {
+        entry.materials.is_empty()
+            && entry.preparation_seconds.is_none()
+            && entry.answer_seconds.is_none()
+    }));
+    assert!(major.groups[1].entries[0].guidance_text.is_some());
     assert_eq!(
         major.groups[1].entries[0].answers,
         ["What problem may you have with your plan?"]
@@ -475,7 +497,13 @@ fn info_answer_questions_keep_alternatives_in_one_field() -> Result<()> {
         paragraph(5, "录音稿：W: It took me one hour."),
     ];
     let mut group = ReviewGroup::default();
-    info_acquisition(&paragraphs, &mut group, &[], &mut Segments::default())?;
+    info_acquisition(
+        &paragraphs,
+        &mut group,
+        &[],
+        &mut Segments::default(),
+        false,
+    )?;
     assert_eq!(group.groups[0].entries.len(), 1);
     let entry = &group.groups[0].entries[0];
     assert_eq!(entry.number, Some(9));
@@ -519,7 +547,7 @@ fn rubric_appendix_binds_to_the_numbered_answer_above_each_rule() -> Result<()> 
         .collect();
     let mut group = ReviewGroup::default();
     let mut segments = Segments::default();
-    info_acquisition(&paragraphs, &mut group, &[], &mut segments)?;
+    info_acquisition(&paragraphs, &mut group, &[], &mut segments, false)?;
     let [first, second] = group.groups[0].entries.as_slice() else {
         panic!("听选信息应保留两道题");
     };
@@ -564,7 +592,7 @@ fn preserves_paper_scoring_keywords_and_wrong_answers() {
     ];
     let mut group = ReviewGroup::default();
     let mut segments = Segments::default();
-    response(&paragraphs, &mut group, &[], &mut segments, "应答").unwrap();
+    response(&paragraphs, &mut group, &[], &mut segments, "应答", false).unwrap();
     assert_eq!(group.entries.len(), 1);
     let entry = &group.entries[0];
     assert_eq!(entry.score, Some(5.0));
@@ -625,7 +653,13 @@ fn standalone_answer_key_does_not_become_a_new_question() -> Result<()> {
         paragraph(5, "答案："),
         paragraph(6, "1. B"),
     ];
-    let entries = selection(&paragraphs, "听后选择", &[], &mut Segments::default())?;
+    let entries = selection(
+        &paragraphs,
+        "听后选择",
+        &[],
+        &mut Segments::default(),
+        false,
+    )?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].number, Some(1));
     assert_eq!(entries[0].answers, ["A notebook."]);
@@ -679,6 +713,7 @@ fn synthetic(paragraphs: &[&str]) -> Docx {
         figures: Vec::new(),
         images: Vec::new(),
         drawing_owners: Default::default(),
+        drawing_textboxes: Vec::new(),
     }
 }
 
@@ -821,5 +856,329 @@ fn real_listening_choice_sample_matches_the_legacy_baseline() -> Result<()> {
             .map(Some)
             .collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+#[test]
+fn foshan_u6_final_document_separates_audio_and_platform_entry_data() -> Result<()> {
+    fn find_group<'a>(groups: &'a [ReviewGroup], title: &str) -> Option<&'a ReviewGroup> {
+        groups.iter().find_map(|group| {
+            (group.title == title)
+                .then_some(group)
+                .or_else(|| find_group(&group.groups, title))
+        })
+    }
+
+    let filename = "佛山七上U6（综合）(1).docx";
+    let (_docx, review, parsed_segments) = parse_sample(filename)?;
+    let acquisition = find_group(&review.groups, "听选信息").context("缺少听选信息")?;
+    assert_eq!(acquisition.entries.len(), 6);
+    assert_eq!(
+        acquisition.entries[0]
+            .options
+            .iter()
+            .map(|option| option.text.as_str())
+            .collect::<Vec<_>>(),
+        ["The elephant.", "The blue whale.", "The white whale."]
+    );
+    let answers = find_group(&review.groups, "回答问题").context("缺少回答问题")?;
+    assert_eq!(answers.entries.len(), 4);
+    assert_eq!(answers.entries[0].number, Some(7));
+
+    let retelling = find_group(&review.groups, "信息转述").context("缺少信息转述")?;
+    let entry = retelling.entries.first().context("缺少转述题")?;
+    assert_eq!(entry.figure_ids.len(), 2);
+    let diagram = review
+        .figures
+        .iter()
+        .find(|figure| figure.id == entry.figure_ids[0])
+        .context("思维导图没有关联到转述题")?;
+    assert!(matches!(
+        &diagram.content,
+        ReviewFigureContent::Diagram { .. }
+    ));
+    let reading_prompt = entry
+        .materials
+        .iter()
+        .filter_map(|material| {
+            parsed_segments
+                .items
+                .iter()
+                .find(|segment| segment.id == material.segment_id)
+        })
+        .find(|segment| segment.filename_stem.as_deref() == Some("信息转述阅图提示-1"))
+        .context("未识别阅读思维导图提示语")?;
+    assert_eq!(reading_prompt.text, "现在你有15秒钟的时间阅读思维导图。");
+    let reading_span = entry
+        .materials
+        .iter()
+        .find(|material| material.segment_id == reading_prompt.id)
+        .and_then(|material| material.source)
+        .context("阅图提示缺少原文位置")?;
+    let captioned_diagram = review
+        .figures
+        .iter()
+        .find(|figure| figure.id == entry.figure_ids[1])
+        .context("第一张提示图未关联到阅图提示")?;
+    assert!(captioned_diagram.source.contains(reading_span.first));
+    assert!(matches!(
+        &captioned_diagram.content,
+        ReviewFigureContent::ParagraphRange
+    ));
+
+    let asking = find_group(&review.groups, "询问信息").context("缺少询问信息")?;
+    assert_eq!(asking.entries.len(), 2);
+    assert!(asking.entries[0].guidance_text.is_none());
+    assert_eq!(asking.entries[0].preparation_seconds, Some(15));
+    assert_eq!(asking.entries[0].answer_seconds, Some(8));
+    assert_eq!(asking.entries[0].materials.len(), 2);
+    assert_eq!(asking.entries[1].materials.len(), 1);
+
+    let mut audio_manuscript = wordtts_protocol::Manuscript {
+        filename: filename.into(),
+        title: filename.into(),
+        format: SourceFormat::Docx,
+        segments: parsed_segments.items,
+        review: Some(review),
+    };
+    super::super::speakers::populate(&mut audio_manuscript);
+    let audio_source = audio_manuscript
+        .segments
+        .iter()
+        .find(|segment| segment.filename_stem.as_deref() == Some("信息转述-1"))
+        .context("音频生成解析缺少转述原文")?;
+    assert!(audio_source.text.starts_with("(W)"));
+    assert_eq!(audio_source.script[0].role, Some(VoiceRole::Female));
+    assert!(audio_source.script[0].text.starts_with("I'm Lucy."));
+    Ok(())
+}
+
+#[test]
+fn region_title_does_not_override_retelling_source_structure() -> Result<()> {
+    fn find_group<'a>(groups: &'a [ReviewGroup], title: &str) -> Option<&'a ReviewGroup> {
+        groups.iter().find_map(|group| {
+            (group.title == title)
+                .then_some(group)
+                .or_else(|| find_group(&group.groups, title))
+        })
+    }
+
+    let filename = "佛山七上U6（综合）(1).docx";
+    let docx = super::super::docx::read(&sample(filename))?;
+    for title in [
+        "佛山七上U6（综合）",
+        "外研版七上U6（综合）",
+        "江门七上U6（综合）",
+    ] {
+        let mut segments = Segments::default();
+        let review = parse(&docx, title, &mut segments)?.context("未识别试卷")?;
+        let entry = find_group(&review.groups, "信息转述")
+            .and_then(|group| group.entries.first())
+            .context("地区标题改变了信息转述识别")?;
+        assert_eq!(entry.figure_ids.len(), 2, "{title}");
+        let reading_cues = entry
+            .materials
+            .iter()
+            .filter_map(|material| {
+                segments
+                    .items
+                    .iter()
+                    .find(|segment| segment.id == material.segment_id)
+            })
+            .filter(|segment| segment.filename_stem.as_deref() == Some("信息转述阅图提示-1"))
+            .collect::<Vec<_>>();
+        assert_eq!(reading_cues.len(), 1, "{title}");
+        assert_eq!(reading_cues[0].text, "现在你有15秒钟的时间阅读思维导图。");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_demo_retelling_map_has_a_full_image() -> Result<()> {
+    fn collect_groups<'a>(groups: &'a [ReviewGroup], output: &mut Vec<&'a ReviewGroup>) {
+        for group in groups {
+            output.push(group);
+            collect_groups(&group.groups, output);
+        }
+    }
+
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
+    let dump_directory =
+        std::env::var_os("WORDTTS_DRAWING_AUDIT_DIR").map(std::path::PathBuf::from);
+    if let Some(directory) = &dump_directory {
+        std::fs::create_dir_all(directory)?;
+    }
+    let mut checked = Vec::new();
+    for file in std::fs::read_dir(&directory)? {
+        let path = file?.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("docx") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .context("示例文档文件名无效")?
+            .to_owned();
+        let docx = super::super::docx::read(&path)?;
+        let mut segments = Segments::default();
+        let Some(review) = parse(&docx, &name, &mut segments)? else {
+            continue;
+        };
+        let mut groups = Vec::new();
+        collect_groups(&review.groups, &mut groups);
+        let retelling_groups = groups
+            .into_iter()
+            .filter(|group| group.title == "信息转述")
+            .collect::<Vec<_>>();
+        let rendered = if retelling_groups.is_empty() {
+            None
+        } else {
+            Some(crate::source::parse(
+                &path,
+                name.clone(),
+                SourceFormat::Docx,
+            )?)
+        };
+        if let (Some(directory), Some(rendered)) = (&dump_directory, &rendered) {
+            if let Some(pages) = &rendered.pages {
+                for (index, page) in pages.pages.iter().enumerate() {
+                    std::fs::write(
+                        directory.join(format!("{name}-page-{}.png", index + 1)),
+                        page,
+                    )?;
+                }
+            }
+        }
+        for group in retelling_groups {
+            for entry in &group.entries {
+                let has_reading_cue = entry.materials.iter().any(|material| {
+                    segments
+                        .items
+                        .iter()
+                        .find(|segment| segment.id == material.segment_id)
+                        .and_then(|segment| segment.filename_stem.as_deref())
+                        .is_some_and(|stem| stem.starts_with("信息转述阅图提示-"))
+                });
+                let referenced = entry
+                    .figure_ids
+                    .iter()
+                    .filter_map(|id| review.figures.iter().find(|figure| figure.id == *id))
+                    .collect::<Vec<_>>();
+                let map = referenced
+                    .iter()
+                    .find(|figure| !matches!(&figure.content, ReviewFigureContent::ParagraphRange))
+                    .context("信息转述题缺少思维导图 figure")?;
+                if has_reading_cue {
+                    let prompt = referenced
+                        .iter()
+                        .find(|figure| {
+                            matches!(&figure.content, ReviewFigureContent::ParagraphRange)
+                        })
+                        .context("带阅图提示的试卷缺少提示语区域")?;
+                    anyhow::ensure!(prompt.id != map.id, "提示语和思维导图不能引用同一图块");
+                }
+                let assets = rendered
+                    .as_ref()
+                    .map(|parsed| &parsed.images)
+                    .unwrap_or(&docx.images);
+                let asset = assets
+                    .iter()
+                    .find(|image| image.id == map.id)
+                    .with_context(|| format!("{name} 的思维导图没有生成可上传图片"))?;
+                if matches!(&map.content, ReviewFigureContent::Diagram { .. }) {
+                    anyhow::ensure!(
+                        asset.format.extension() == ReviewImageFormat::Png.extension(),
+                        "{name} 的矢量思维导图应输出 PNG"
+                    );
+                }
+                let decoded = image::load_from_memory(&asset.bytes)
+                    .with_context(|| format!("{name} 的思维导图 PNG 无法解码"))?
+                    .into_rgba8();
+                if let Some(directory) = &dump_directory {
+                    std::fs::write(
+                        directory.join(format!("{name}-{}.png", map.id)),
+                        &asset.bytes,
+                    )?;
+                }
+                if matches!(&map.content, ReviewFigureContent::Diagram { .. }) {
+                    anyhow::ensure!(
+                        (1..=1800).contains(&decoded.width())
+                            && (1..=1600).contains(&decoded.height()),
+                        "{name} 的思维导图尺寸异常：{}×{}",
+                        decoded.width(),
+                        decoded.height()
+                    );
+                    let visible = decoded
+                        .pixels()
+                        .filter(|pixel| pixel.0[0] != 255 || pixel.0[1] != 255 || pixel.0[2] != 255)
+                        .count();
+                    anyhow::ensure!(visible > 100, "{name} 的思维导图截图没有可见图形或文字");
+                }
+                checked.push(name.clone());
+            }
+        }
+    }
+    assert!(
+        !checked.is_empty(),
+        "demo 文档中没有找到带阅图提示的信息转述题"
+    );
+    println!("检查了信息转述导图 demo：{}", checked.join("、"));
+    Ok(())
+}
+
+#[test]
+fn legacy_no_points_retelling_keeps_text_only_asking_guidance() -> Result<()> {
+    fn find_group<'a>(groups: &'a [ReviewGroup], title: &str) -> Option<&'a ReviewGroup> {
+        groups.iter().find_map(|group| {
+            (group.title == title)
+                .then_some(group)
+                .or_else(|| find_group(&group.groups, title))
+        })
+    }
+
+    let (_, review, segments) = parse_sample("信息转述及询问信息 7上- U1.docx")?;
+    let asking = find_group(&review.groups, "询问信息").context("缺少询问信息")?;
+    assert_eq!(asking.entries.len(), 2);
+    assert_eq!(
+        asking.entries[0].guidance_text.as_deref(),
+        Some(
+            "你希望了解更多，请根据以下提示向 Emma 提两个问题。每个问题有 15 秒钟的准备时间和 8 秒钟的提问时间。"
+        )
+    );
+    assert!(asking.entries.iter().all(|entry| {
+        entry.materials.is_empty()
+            && entry.preparation_seconds.is_none()
+            && entry.answer_seconds.is_none()
+    }));
+    let retelling = find_group(&review.groups, "信息转述")
+        .and_then(|group| group.entries.first())
+        .context("缺少信息转述题")?;
+    assert!(retelling.preparation_seconds.is_none());
+    assert!(retelling.answer_seconds.is_none());
+    assert_eq!(segments.items.len(), 3);
+    assert!(segments.items.iter().all(|segment| {
+        !segment.text.contains("请你准备第一个问题")
+            && !segment.text.contains("请你准备第二个问题")
+            && !segment.text.contains("你希望了解更多")
+            && !segment.text.contains("现在，你有 15 秒钟的时间准备")
+    }));
+    Ok(())
+}
+
+#[test]
+fn docx_extraction_removes_legacy_zero_width_characters() -> Result<()> {
+    let (_, _, segments) = parse_sample("模仿朗读-7上-U5-U6.docx")?;
+    let text = segments
+        .items
+        .iter()
+        .find(|segment| segment.text.contains("place the seed gently"))
+        .context("缺少外网朗读段落")?;
+    assert!(
+        !text
+            .text
+            .contains(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', '\u{2060}'])
+    );
+    assert!(text.text.contains("place the seed gently"));
     Ok(())
 }

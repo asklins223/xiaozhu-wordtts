@@ -1,12 +1,16 @@
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
 use super::pacing::{self, Beat};
 use super::{hash_bytes, now};
+use regex::Regex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use wordtts_protocol::{
     EntryReceipt, EntryUnit, Job, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup,
-    SystemInputConfig,
+    ReviewImageFormat, SystemInputConfig,
 };
 
 use crate::browser::{Browser, text_control};
@@ -38,7 +42,7 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
     };
     let mut browser = Browser::open(&store.root.join("browser-profile"), url)?;
     let result = (|| -> Result<()> {
-        if control.automatic {
+        if control.automatic && super::has_preflight_candidates(&state) {
             let mut page = browser.page();
             page.set_control(Some(&check));
             if !super::preflight_batch(store, job, &mut page, url, &state)? {
@@ -62,14 +66,6 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 .into_owned();
             let existing = state.units[index].observed_record_id.clone();
             let candidate = state.units[index].external_draft;
-            if control.automatic && existing.is_none() {
-                let mut page = browser.page();
-                page.set_control(Some(&check));
-                super::readback::navigate_list(&mut page, url, &[CONTENT_STEP, NEXT_TO_CONTENT])?;
-                if !super::preflight(store, job, &mut page, url, &state.plan, &unit)? {
-                    break;
-                }
-            }
             super::mark_in_flight(store, job.id, &unit.id)?;
             let entered = (|| -> Result<String> {
                 let mut page = browser.page();
@@ -328,11 +324,14 @@ fn fill_section(
         .as_ref()
         .map_or(&[][..], |review| review.figures.as_slice());
     for (index, entry) in section.entries.iter().enumerate() {
+        let keyword_weight =
+            (section.title == "回答问题").then_some(scoring::RESPONSE_QUESTION_KEYWORD_WEIGHT);
         for material in &entry.materials {
             if info_acquisition && material.is_prompt_audio() {
                 continue;
             }
             if seen_materials.insert(material.segment_id) {
+                let plays = material_plays(entry, material.segment_id, info_acquisition);
                 fill_material(
                     page,
                     store,
@@ -340,14 +339,29 @@ fn fill_section(
                     entry,
                     material.segment_id,
                     material_cursor,
+                    plays,
                 )?;
                 material_cursor += 1;
             }
         }
         let card = card_expression(kind, index);
         let number = entry.number.unwrap_or(index as u16 + 1).to_string();
-        fill_card(page, store, job, entry, kind, index, info_acquisition)
-            .with_context(|| format!("录入「{}」第{number}题", section.title))?;
+        let prompt = section_card_prompt(&section.title, entry, info_acquisition);
+        let upload_question_audio =
+            upload_question_audio_for_section(&section.title, info_acquisition);
+        fill_card(
+            page,
+            store,
+            job,
+            entry,
+            kind,
+            index,
+            info_acquisition,
+            keyword_weight,
+            &prompt,
+            upload_question_audio,
+        )
+        .with_context(|| format!("录入「{}」第{number}题", section.title))?;
         let mut figure_ids = entry.figure_ids.clone();
         if let Some(source) = repeat_source {
             // 第二节复用第一节听力原文，记录表只保存在第一节。
@@ -380,6 +394,7 @@ fn fill_material(
     entry: &ReviewEntry,
     segment_id: u32,
     occurrence: usize,
+    plays: Option<u16>,
 ) -> Result<()> {
     let segment = job
         .manuscript
@@ -387,7 +402,12 @@ fn fill_material(
         .iter()
         .find(|segment| segment.id == segment_id)
         .context("材料缺少正文")?;
-    fill_labeled_editor_occurrence(page, "听力原文", occurrence, &segment.text)?;
+    fill_labeled_editor_occurrence(
+        page,
+        "听力原文",
+        occurrence,
+        platform_text(&segment.text).as_ref(),
+    )?;
     let audio = store.clip_path(job, segment_id);
     let description = material_audio_description(entry, occurrence);
     let region = audio::page_region(&["原文音频", "音频"], occurrence);
@@ -400,12 +420,7 @@ fn fill_material(
     let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
     wait_for_expression(page, &audio::rendered(&region, &stem), audio::timeout())
         .with_context(|| format!("{description}上传后页面没有显示文件"))?;
-    if let Some(plays) = entry
-        .materials
-        .iter()
-        .find(|m| m.segment_id == segment_id)
-        .and_then(|m| m.plays)
-    {
+    if let Some(plays) = plays {
         let filled = fill_labeled_input_occurrence(
             page,
             &["原文播放次数(次)", "音频播放次数", "播放次数"],
@@ -415,6 +430,20 @@ fn fill_material(
         ensure!(filled, "{description}缺少播放次数输入框");
     }
     Ok(())
+}
+
+fn material_plays(entry: &ReviewEntry, segment_id: u32, info_acquisition: bool) -> Option<u16> {
+    if info_acquisition {
+        // The legacy info-acquisition adapter leaves all material-number
+        // inputs at the platform template defaults.
+        None
+    } else {
+        entry
+            .materials
+            .iter()
+            .find(|material| material.segment_id == segment_id)
+            .and_then(|material| material.plays)
+    }
 }
 
 fn rendered_figure(store: &Store, job: &Job, figure: &ReviewFigure) -> Result<std::path::PathBuf> {
@@ -486,17 +515,32 @@ fn fill_card(
     kind: &str,
     index: usize,
     info_acquisition: bool,
+    keyword_weight: Option<f32>,
+    prompt: &str,
+    upload_question_audio: bool,
 ) -> Result<()> {
     let card = &card_expression(kind, index);
     let number = &entry.number.unwrap_or(index as u16 + 1).to_string();
-    let prompt = card_prompt(entry, info_acquisition);
-    fill_editor_in_scope(page, card, "题干", &prompt).context("填写题干")?;
-    if info_acquisition
-        && let Some(stem) = entry
-            .materials
-            .iter()
-            .find(|material| material.is_prompt_audio())
-    {
+    fill_editor_in_scope(page, card, "题干", prompt).context("填写题干")?;
+    let stem = entry
+        .materials
+        .iter()
+        .find(|material| material.is_prompt_audio());
+    // 旧版录音题卡先清掉题干音频，再按需上传本题提示音频。即使上传控件
+    // 仍在 DOM 中，也不能跳过删除步骤而把模板中的旧文件一起保存。
+    let prompt_audio_region = audio::region(card, "题干音频");
+    audio::clear_existing(
+        page,
+        &prompt_audio_region,
+        &format!("第{number}题“题干音频”"),
+    )?;
+    let analysis_audio = audio::region(card, "答案解析音频");
+    audio::clear_existing(
+        page,
+        &analysis_audio,
+        &format!("第{number}题“答案解析音频”"),
+    )?;
+    if upload_question_audio && let Some(stem) = stem {
         let path = store.clip_path(job, stem.segment_id);
         let region = audio::region_at(card, "题干音频", 0);
         ensure!(
@@ -518,12 +562,21 @@ fn fill_card(
             let editor = option_editor_expression(card, index, entry.options.len());
             page.fill_expression(&editor, &option.text)
                 .with_context(|| format!("填写第{}个选项", index + 1))?;
+            pacing::pace(Beat::Field);
         }
         select_answer(page, card, choice_answer(entry, number)?).context("选择正确答案")?;
     } else {
         fill_answer_fields(page, entry, card, number)?;
     }
-    fill_score_fields(page, entry, card, info_acquisition)?;
+    fill_score_fields(
+        page,
+        entry,
+        card,
+        card_answer_seconds(entry, kind, info_acquisition),
+    )?;
+    if let Some(weight) = keyword_weight {
+        scoring::fill_keyword_weight(page, card, weight)?;
+    }
     pacing::pace(Beat::Item);
     Ok(())
 }
@@ -534,8 +587,12 @@ fn fill_answer_fields(
     card: &str,
     number: &str,
 ) -> Result<()> {
-    fill_answer_rows(page, card, &entry.answers)
-        .with_context(|| format!("第{number}题参考答案"))?;
+    let answers = entry
+        .answers
+        .iter()
+        .map(|answer| platform_text(answer).into_owned())
+        .collect::<Vec<_>>();
+    fill_answer_rows(page, card, &answers).with_context(|| format!("第{number}题参考答案"))?;
     scoring::fill(page, card, &entry.scoring).with_context(|| format!("第{number}题"))
 }
 
@@ -548,51 +605,236 @@ fn fill_figure_fields(
     number: &str,
 ) -> Result<()> {
     for figure_id in figure_ids {
-        let figure = job
-            .manuscript
-            .review
-            .as_ref()
-            .and_then(|review| review.figures.iter().find(|figure| figure.id == *figure_id))
-            .context("题目引用的图片不存在")?;
-        let path = match &figure.content {
-            ReviewFigureContent::Image { format } => {
-                store.review_image_path(job.id, figure.id, *format)
-            }
-            ReviewFigureContent::Table { .. }
-            | ReviewFigureContent::Diagram { .. }
-            | ReviewFigureContent::ParagraphRange => rendered_figure(store, job, figure)?,
-            ReviewFigureContent::Unavailable => {
-                anyhow::bail!("第{number}题的配图无法读取，请先修复原文核对")
-            }
-        };
-        let image = saved_image(scope);
-        let previous = page.eval(&format!("({image})?.getAttribute('src') || null"))?;
-        let previous = serde_json::to_string(&previous)?;
-        let input = figure_file_input(page, scope)?;
-        page.set_files_expression(&input, std::slice::from_ref(&path))?;
-        let rendered = format!(
-            "(() => {{ const image = ({image}); const src = image?.getAttribute('src'); return !!src && ({previous} === null || src !== {previous}); }})()"
-        );
-        wait_for_expression(
-            page,
-            &rendered,
-            Duration::from_secs(if cfg!(test) { 5 } else { 60 }),
-        )
-        .with_context(|| format!("第{number}题配图上传后没有回显新图片"))?;
+        fill_figure_field(page, store, job, *figure_id, scope, number, false)?;
     }
     Ok(())
+}
+
+pub(super) fn fill_retelling_figure_field(
+    page: &mut crate::browser::Page<'_>,
+    store: &Store,
+    job: &Job,
+    figure_id: u32,
+    prompt_map_id: Option<u32>,
+    scope: &str,
+    number: &str,
+) -> Result<()> {
+    let path = figure_path(store, job, figure_id, true, prompt_map_id)?;
+    upload_figure(page, &path, scope, number)
+}
+
+pub(super) fn prepare_retelling_figure(
+    store: &Store,
+    job: &Job,
+    figure_id: u32,
+    prompt_map_id: Option<u32>,
+) -> Result<std::path::PathBuf> {
+    figure_path(store, job, figure_id, true, prompt_map_id)
+}
+
+fn fill_figure_field(
+    page: &mut crate::browser::Page<'_>,
+    store: &Store,
+    job: &Job,
+    figure_id: u32,
+    scope: &str,
+    number: &str,
+    retelling_format: bool,
+) -> Result<()> {
+    let path = figure_path(store, job, figure_id, retelling_format, None)?;
+    upload_figure(page, &path, scope, number)
+}
+
+fn upload_figure(
+    page: &mut crate::browser::Page<'_>,
+    path: &std::path::Path,
+    scope: &str,
+    number: &str,
+) -> Result<()> {
+    let image = saved_image(scope);
+    let previous = page.eval(&format!("({image})?.getAttribute('src') || null"))?;
+    let previous = serde_json::to_string(&previous)?;
+    let input = figure_file_input(page, scope)?;
+    page.set_files_expression(&input, &[path.to_path_buf()])?;
+    let rendered = format!(
+        "(() => {{ const image = ({image}); const src = image?.getAttribute('src'); return !!src && ({previous} === null || src !== {previous}); }})()"
+    );
+    wait_for_expression(
+        page,
+        &rendered,
+        Duration::from_secs(if cfg!(test) { 5 } else { 60 }),
+    )
+    .with_context(|| format!("第{number}题配图上传后没有回显新图片"))?;
+    Ok(())
+}
+
+fn figure_path(
+    store: &Store,
+    job: &Job,
+    figure_id: u32,
+    retelling_format: bool,
+    prompt_map_id: Option<u32>,
+) -> Result<std::path::PathBuf> {
+    let figure = job
+        .manuscript
+        .review
+        .as_ref()
+        .and_then(|review| review.figures.iter().find(|figure| figure.id == figure_id))
+        .context("题目引用的图片不存在")?;
+    let path = match &figure.content {
+        ReviewFigureContent::Image { format } => {
+            store.review_image_path(job.id, figure.id, *format)
+        }
+        ReviewFigureContent::Diagram { .. } if retelling_format => {
+            let path = store.review_image_path(job.id, figure.id, ReviewImageFormat::Png);
+            ensure!(path.is_file(), "思维导图没有完整的矢量截图；已停止截图上传");
+            path
+        }
+        ReviewFigureContent::Table { .. }
+        | ReviewFigureContent::Diagram { .. }
+        | ReviewFigureContent::ParagraphRange => rendered_figure(store, job, figure)?,
+        ReviewFigureContent::Unavailable => {
+            anyhow::bail!("题目引用的配图无法读取，请先修复原文核对")
+        }
+    };
+    let path = if retelling_format && let Some(map_id) = prompt_map_id {
+        ensure!(
+            matches!(figure.content, ReviewFigureContent::ParagraphRange),
+            "首张阅图图片缺少独立的提示语区域"
+        );
+        let map = store.review_image_path(job.id, map_id, ReviewImageFormat::Png);
+        ensure!(map.is_file(), "首张阅图图片引用的思维导图不存在");
+        retelling_prompt_screenshot(store, job, figure.id, &path, &map)?
+    } else if retelling_format {
+        retelling_screenshot(store, job, figure.id, &path)?
+    } else {
+        path
+    };
+    Ok(path)
+}
+
+fn retelling_prompt_screenshot(
+    store: &Store,
+    job: &Job,
+    figure_id: u32,
+    cue_source: &std::path::Path,
+    map_source: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let cue = image::open(cue_source)
+        .with_context(|| format!("无法读取阅图提示 {}", cue_source.display()))?
+        .into_rgba8();
+    let map = image::open(map_source)
+        .with_context(|| format!("无法读取思维导图 {}", map_source.display()))?
+        .into_rgba8();
+    let canvas = retelling_prompt_image(&cue, &map)?;
+
+    let directory = store.job_dir(job.id).join("review/generated");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("retelling-{figure_id}.png"));
+    canvas
+        .save(&path)
+        .context("无法生成带阅图提示的 1800×800 信息转述首图")?;
+    Ok(path)
+}
+
+fn retelling_prompt_image(
+    cue: &image::RgbaImage,
+    map: &image::RgbaImage,
+) -> Result<image::RgbaImage> {
+    const WIDTH: u32 = 1800;
+    const HEIGHT: u32 = 800;
+    const CUE_MAX_WIDTH: u32 = 1100;
+    const CUE_MAX_HEIGHT: u32 = 76;
+    const MAP_TOP: u32 = 96;
+    const MAP_BOTTOM: u32 = 18;
+    const MAP_SIDE: u32 = 38;
+
+    ensure!(
+        cue.width() > 0 && cue.height() > 0 && map.width() > 0 && map.height() > 0,
+        "阅图提示或思维导图尺寸无效"
+    );
+    let cue_scale = (CUE_MAX_WIDTH as f32 / cue.width() as f32)
+        .min(CUE_MAX_HEIGHT as f32 / cue.height() as f32);
+    let cue_width = (cue.width() as f32 * cue_scale).round().max(1.0) as u32;
+    let cue_height = (cue.height() as f32 * cue_scale).round().max(1.0) as u32;
+    let cue = image::imageops::resize(
+        cue,
+        cue_width,
+        cue_height,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let map_width = WIDTH - MAP_SIDE * 2;
+    let map_height = HEIGHT - MAP_TOP - MAP_BOTTOM;
+    let map_scale =
+        (map_width as f32 / map.width() as f32).min(map_height as f32 / map.height() as f32);
+    let map_width = (map.width() as f32 * map_scale).round().max(1.0) as u32;
+    let map_height = (map.height() as f32 * map_scale).round().max(1.0) as u32;
+    let map = image::imageops::resize(
+        map,
+        map_width,
+        map_height,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut canvas = image::RgbaImage::from_pixel(WIDTH, HEIGHT, image::Rgba([255; 4]));
+    image::imageops::overlay(&mut canvas, &cue, i64::from((WIDTH - cue_width) / 2), 10);
+    image::imageops::overlay(
+        &mut canvas,
+        &map,
+        i64::from((WIDTH - map_width) / 2),
+        i64::from(MAP_TOP + (HEIGHT - MAP_TOP - MAP_BOTTOM - map_height) / 2),
+    );
+
+    Ok(canvas)
+}
+
+fn retelling_screenshot(
+    store: &Store,
+    job: &Job,
+    figure_id: u32,
+    source: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    const WIDTH: u32 = 1800;
+    const HEIGHT: u32 = 800;
+
+    let image = image::open(source)
+        .with_context(|| format!("无法读取信息转述配图 {}", source.display()))?
+        .into_rgba8();
+    ensure!(
+        image.width() > 0 && image.height() > 0,
+        "信息转述配图尺寸无效"
+    );
+    let scale = (WIDTH as f32 / image.width() as f32).min(HEIGHT as f32 / image.height() as f32);
+    let width = (image.width() as f32 * scale).round().max(1.0) as u32;
+    let height = (image.height() as f32 * scale).round().max(1.0) as u32;
+    let resized =
+        image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3);
+    let mut canvas = image::RgbaImage::from_pixel(WIDTH, HEIGHT, image::Rgba([255; 4]));
+    image::imageops::overlay(
+        &mut canvas,
+        &resized,
+        i64::from((WIDTH - width) / 2),
+        i64::from((HEIGHT - height) / 2),
+    );
+
+    let directory = store.job_dir(job.id).join("review/generated");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("retelling-{figure_id}.png"));
+    canvas
+        .save(&path)
+        .context("无法生成 1800×800 信息转述配图")?;
+    Ok(path)
 }
 
 fn fill_score_fields(
     page: &mut crate::browser::Page<'_>,
     entry: &ReviewEntry,
     card: &str,
-    info_acquisition: bool,
+    answer_seconds: Option<u16>,
 ) -> Result<()> {
     // 旧版 page_cards 对「分数」是 required=True：缺分值直接报错，不静默留空。
     let score = entry.score.context("题目缺少分数，无法录入")?;
     fill_input_in_scope(page, card, &["分数"], &score.to_string())?;
-    if !info_acquisition && let Some(seconds) = entry.answer_seconds {
+    if let Some(seconds) = answer_seconds {
         fill_input_in_scope(
             page,
             card,
@@ -604,13 +846,66 @@ fn fill_score_fields(
 }
 
 fn card_prompt(entry: &ReviewEntry, info_acquisition: bool) -> String {
-    let mut prompt = entry.prompt.clone();
-    if info_acquisition {
-        for option in &entry.options {
-            prompt.push_str(&format!("\n{}. {}", option.label, option.text));
+    let mut prompt = platform_text(&entry.prompt).into_owned();
+    if info_acquisition && !entry.options.is_empty() {
+        let options = entry
+            .options
+            .iter()
+            .map(|option| option.text.trim())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let suffix = format!("({options})");
+        if !prompt.ends_with(&suffix) {
+            if !prompt.is_empty() {
+                prompt.push(' ');
+            }
+            prompt.push_str(&suffix);
         }
     }
     prompt
+}
+
+pub(super) fn section_card_prompt(
+    section_title: &str,
+    entry: &ReviewEntry,
+    info_acquisition: bool,
+) -> String {
+    // 旧版模仿朗读与听后记录填空卡都把提示保留在题型导航或材料区，
+    // 录音题卡上的题干留空。
+    if matches!(section_title, "模仿朗读" | "第一节 · 听后记录") {
+        String::new()
+    } else {
+        card_prompt(entry, info_acquisition)
+    }
+}
+
+fn card_answer_seconds(entry: &ReviewEntry, kind: &str, info_acquisition: bool) -> Option<u16> {
+    if info_acquisition || kind == "填空题" {
+        None
+    } else if kind == "选择题" {
+        // The legacy page adapter maps the reading countdown to its
+        // “答题时长(秒)” field for listening-selection cards.
+        entry.preparation_seconds
+    } else {
+        entry.answer_seconds
+    }
+}
+
+fn upload_question_audio_for_section(section_title: &str, info_acquisition: bool) -> bool {
+    // 模仿朗读材料仍在上方原文区处理，题卡自己的题干音频不上传。
+    info_acquisition && section_title != "模仿朗读"
+}
+
+/// Removes speaker tags from text fields while leaving the source segment used
+/// for voice assignment and audio generation unchanged.
+pub(super) fn platform_text(text: &str) -> Cow<'_, str> {
+    static SPEAKER_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?im)^[\t ]*(?:\([\t ]*[WwMmＷｗＭｍ][\t ]*\)|（[\t ]*[WwMmＷｗＭｍ][\t ]*）)(?:[\t ]*[:：])?[\t ]*",
+        )
+        .unwrap()
+    });
+    SPEAKER_MARKER.replace_all(text, "")
 }
 
 fn choice_answer<'a>(entry: &'a ReviewEntry, number: &str) -> Result<&'a str> {
@@ -701,16 +996,6 @@ fn fill_answer_rows(
     };
     let input_at = |index| format!("({rows})[{index}]?.input || null");
     let mut current = count(page)?;
-    if expected == 0 {
-        for index in 0..current {
-            let expression = input_at(index);
-            let value = page.eval(&format!("({expression})?.value || ''"))?;
-            if value.as_str().is_some_and(|value| !value.is_empty()) {
-                page.fill_expression(&expression, "")?;
-            }
-        }
-        return Ok(());
-    }
     while current > expected {
         let index = current - 1;
         let delete = format!(
@@ -725,18 +1010,43 @@ fn fill_answer_rows(
         );
         page.click_expression(&delete)
             .context("无法删除多余的答案行")?;
-        let next = count(page)?;
+        let started = Instant::now();
+        let next = loop {
+            let next = count(page)?;
+            if next < current {
+                break next;
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(10),
+                "删除多余答案行后页面没有更新"
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
         ensure!(next == index, "删除后答案行数未按预期减少");
         current = next;
+        pacing::pace(Beat::Field);
     }
     while current < expected {
         page.click_expression(&button_in_scope(scope, "添加答案"))?;
-        let next = count(page)?;
+        let started = Instant::now();
+        let next = loop {
+            let next = count(page)?;
+            if next > current {
+                break next;
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(10),
+                "点击添加答案后输入行数未按预期增加"
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
         ensure!(next == current + 1, "点击添加答案后输入行数未按预期增加");
         current = next;
+        pacing::pace(Beat::Field);
     }
     for (index, value) in values.iter().enumerate() {
         page.fill_expression(&input_at(index), value)?;
+        pacing::pace(Beat::Field);
     }
     Ok(())
 }
@@ -750,7 +1060,7 @@ fn answer_rows_expression(scope: &str) -> String {
                 && getComputedStyle(el).visibility !== 'hidden';
             const result = [];
             for (const label of scope.querySelectorAll('*')) {{
-                if (label.children.length || !visible(label) || !/^答案\s*[0-9０-９]*$/.test(label.textContent.trim())) continue;
+                if (label.children.length || !visible(label) || !/^答案\s*\p{{Decimal_Number}}+$/u.test(label.textContent.trim())) continue;
                 for (let row = label.parentElement; row && row !== scope; row = row.parentElement) {{
                     const inputs = Array.from(row.querySelectorAll('input:not([type="file"])')).filter(visible);
                     if (inputs.length === 1 && !result.some(answer => answer.input === inputs[0])) {{
@@ -793,13 +1103,6 @@ fn labeled_input_in_scope(scope: &str, labels: &[&str]) -> String {
 pub(super) fn field_component(label: &str) -> String {
     format!(
         "(() => {{ const label = {label:?}; return Array.from(document.querySelectorAll('.selectContent,.inputContent,.scoreInputContent,.resolveInputContent')).find(el => el.getBoundingClientRect().width > 0 && el.innerText.includes(label)) || null; }})()"
-    )
-}
-
-fn labeled_file_in_scope(scope: &str, labels: &[&str]) -> String {
-    let labels = serde_json::to_string(labels).unwrap();
-    format!(
-        "(() => {{ const scope = ({scope}); if (!scope) return null; for (const label of {labels}) {{ const nodes = Array.from(scope.querySelectorAll('*')).filter(el => el.children.length === 0 && el.textContent.trim() === label); for (const labelEl of nodes) {{ let node = labelEl; for (let i = 0; i < 7 && node && node !== scope; i++, node = node.parentElement) {{ const input = node.querySelector?.('input[type=\"file\"]'); if (input) return input; }} }} }} return null; }})()"
     )
 }
 

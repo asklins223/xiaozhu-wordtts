@@ -349,6 +349,22 @@ fn input_state(status: InputRunStatus, unit_status: InputUnitStatus) -> SystemIn
 }
 
 #[test]
+fn only_retried_or_known_draft_units_trigger_name_preflight() {
+    let mut state = input_state(InputRunStatus::Ready, InputUnitStatus::Pending);
+    assert!(!has_preflight_candidates(&state));
+
+    state.units[0].attempts = 1;
+    assert!(has_preflight_candidates(&state));
+
+    state.units[0].attempts = 0;
+    state.units[0].external_draft = true;
+    assert!(has_preflight_candidates(&state));
+
+    state.units[0].observed_record_id = Some("record-1".into());
+    assert!(!has_preflight_candidates(&state));
+}
+
+#[test]
 fn reconciles_interrupted_submission_without_marking_it_retryable() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join(STATE_FILE);

@@ -1,4 +1,4 @@
-//! Windows 浏览器窗口外圈光效辅助进程。
+//! Windows 浏览器控制状态标识辅助进程。
 //!
 //! 由正式后端以 `--overlay-glow <browser-pid>` 启动，跟随 DWM 给出的完整窗口边界。
 //! EOF 退出，默认隐藏。只跟踪该 PID 的唯一真实可见顶层窗口；找不到、被最小化、
@@ -9,8 +9,6 @@ use std::time::Duration;
 
 #[cfg(windows)]
 const WINDOW_TICK: Duration = Duration::from_millis(80);
-#[cfg(windows)]
-const ANIMATION_TICK: Duration = Duration::from_millis(33);
 
 const BASE_MARGIN: f32 = 14.0;
 const MAX_SIDE: i32 = 16_384;
@@ -61,7 +59,7 @@ enum Placement {
     Top,
 }
 
-/// `above` 是目标窗口在 Z 序中紧邻其上的窗口；把光效插到它与目标之间，
+/// `above` 是目标窗口在 Z 序中紧邻其上的窗口；把状态标识插到它与目标之间，
 /// 保持同一层级。上方若是 TOPMOST 窗口则回到非置顶层顶部，避免被动置顶。
 fn placement(above: Option<usize>, above_topmost: bool, overlay: usize) -> Placement {
     match above {
@@ -101,7 +99,6 @@ mod platform {
     use std::mem::size_of;
     use std::ptr;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
-    use std::time::Instant;
 
     use anyhow::{Context, Result, bail, ensure};
     use windows_sys::Win32::Foundation::{
@@ -126,23 +123,19 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GW_HWNDPREV,
         GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-        HTTRANSPARENT, HWND_TOP, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE, MSG,
-        PM_REMOVE, PeekMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
-        UnregisterClassW, UpdateLayeredWindowIndirect, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        HTTRANSPARENT, HWND_TOP, IsIconic, IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+        UPDATELAYEREDWINDOWINFO, UnregisterClassW, UpdateLayeredWindowIndirect, WM_MOUSEACTIVATE,
+        WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     use super::{
-        ANIMATION_TICK, Placement, WINDOW_TICK, WindowFacts, glow_margin, overlay_size, placement,
-        select_target,
+        Placement, WINDOW_TICK, WindowFacts, glow_margin, overlay_size, placement, select_target,
     };
     use crate::browser::glow::CommandLine;
     use crate::browser::glow::badge;
-    use crate::browser::glow::raster::{Frame, Region};
-    use crate::browser::glow::style::{STILL, breath_opacity};
 
     pub(super) fn run(pid: u32, receiver: Receiver<CommandLine>) -> Result<()> {
         ensure!(pid != 0, "浏览器 PID 无效");
@@ -158,41 +151,18 @@ mod platform {
         }
         let mut overlay = Overlay::create()?;
         let mut showing = false;
-        let mut animation = None;
         let mut reported = false;
         loop {
-            let tick = if animation.is_some() {
-                ANIMATION_TICK
-            } else {
-                WINDOW_TICK
-            };
-            match receiver.recv_timeout(tick) {
-                Ok(CommandLine::Show { animated }) => {
-                    showing = true;
-                    let mut enabled = 1_i32;
-                    unsafe {
-                        SystemParametersInfoW(
-                            SPI_GETCLIENTAREAANIMATION,
-                            0,
-                            (&mut enabled as *mut i32).cast(),
-                            0,
-                        )
-                    };
-                    animation = (animated && enabled != 0).then(Instant::now);
-                }
+            match receiver.recv_timeout(WINDOW_TICK) {
+                Ok(CommandLine::Show) => showing = true,
                 Ok(CommandLine::Hide) => {
                     showing = false;
-                    animation = None;
                 }
                 Ok(CommandLine::Quit) => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            overlay.tick(
-                pid,
-                showing,
-                animation.map(|start| start.elapsed().as_secs_f64()),
-            )?;
+            overlay.tick(pid, showing)?;
             if overlay.shown != reported {
                 reported = overlay.shown;
                 super::super::report_visibility(reported)?;
@@ -204,6 +174,14 @@ mod platform {
     struct Target {
         hwnd: HWND,
         bounds: RECT,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Region {
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
     }
 
     struct Candidate {
@@ -309,9 +287,8 @@ mod platform {
         class: Vec<u16>,
         instance: HINSTANCE,
         surface: Option<Surface>,
-        frame: Option<((u32, u32, u32, bool), Frame)>,
+        layout: Option<(u32, u32, u32)>,
         badge: Option<StatusBadge>,
-        opacity: u8,
         position: Option<(i32, i32)>,
         shown: bool,
     }
@@ -336,7 +313,7 @@ mod platform {
             };
             ensure!(
                 unsafe { RegisterClassW(&window_class) } != 0,
-                "无法注册光效窗口类"
+                "无法注册控制状态标识窗口类"
             );
             // 分层 + 命中透明保证鼠标穿透；NOACTIVATE/TOOLWINDOW 不抢焦点、不进任务栏。
             let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -358,22 +335,21 @@ mod platform {
             };
             if hwnd.is_null() {
                 unsafe { UnregisterClassW(class.as_ptr(), instance) };
-                bail!("无法创建光效窗口");
+                bail!("无法创建控制状态标识窗口");
             }
             Ok(Self {
                 hwnd,
                 class,
                 instance,
                 surface: None,
-                frame: None,
+                layout: None,
                 badge: None,
-                opacity: 0,
                 position: None,
                 shown: false,
             })
         }
 
-        fn tick(&mut self, pid: u32, want_show: bool, elapsed: Option<f64>) -> Result<()> {
+        fn tick(&mut self, pid: u32, want_show: bool) -> Result<()> {
             self.pump();
             if !want_show {
                 self.hide();
@@ -391,39 +367,34 @@ mod platform {
                 self.hide();
                 return Ok(());
             };
-            let maximized = unsafe { IsZoomed(target.hwnd) } != 0;
-            let key = (width as u32, height as u32, dpi, maximized);
-            let rebuild = self.frame.as_ref().is_none_or(|(cached, _)| *cached != key);
-            if rebuild {
-                self.frame = Some((
-                    key,
-                    Frame::new(width as u32, height as u32, margin as u32, dpi, maximized),
-                ));
-                self.badge = StatusBadge::render(total_width, total_height, margin as u32, dpi)?;
-                if self.surface.as_ref().is_none_or(|surface| {
+            let key = (width as u32, height as u32, dpi);
+            let rebuild = self.layout != Some(key)
+                || self.surface.as_ref().is_none_or(|surface| {
                     surface.width != total_width || surface.height != total_height
-                }) {
-                    self.surface = Some(Surface::new(total_width, total_height)?);
-                }
+                });
+            if rebuild {
+                self.layout = Some(key);
+                self.badge = StatusBadge::render(total_width, total_height, margin as u32, dpi)?;
+                self.surface = Some(Surface::new(total_width, total_height)?);
             }
-            let (_, frame) = self.frame.as_ref().context("缺少窗口光幕几何信息")?;
-            let opacity = (elapsed.map_or(STILL, breath_opacity) * 255.0).round() as u8;
-            let changed = rebuild || self.opacity != opacity;
-            let surface = self.surface.as_mut().context("光效表面未建立")?;
-            if changed {
+            if self.badge.is_none() {
+                self.hide();
+                return Ok(());
+            }
+            let surface = self.surface.as_mut().context("控制状态标识画布未建立")?;
+            if rebuild {
                 let pixels = surface.pixels();
-                if rebuild {
-                    pixels.fill(0);
-                }
-                frame.draw(pixels, opacity);
+                pixels.fill(0);
                 if let Some(badge) = &self.badge {
                     badge.paint(pixels, total_width);
                 }
-                self.opacity = opacity;
             }
             let position = (target.bounds.left - margin, target.bounds.top - margin);
-            if changed || self.position != Some(position) {
-                self.update(position, self.surface.as_ref().context("光效表面未建立")?)?;
+            if rebuild || self.position != Some(position) {
+                self.update(
+                    position,
+                    self.surface.as_ref().context("控制状态标识画布未建立")?,
+                )?;
                 self.position = Some(position);
             }
             if !self.shown {
@@ -486,7 +457,7 @@ mod platform {
             // 预乘 BGRA 由 ULW_ALPHA 直接合成；从不调用 SetForegroundWindow。
             ensure!(
                 unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) } != 0,
-                "无法更新光效窗口"
+                "无法更新控制状态标识窗口"
             );
             Ok(())
         }
@@ -665,7 +636,7 @@ mod platform {
             ensure!(!screen.is_null(), "无法获取屏幕画布");
             let dc = unsafe { CreateCompatibleDC(screen) };
             unsafe { ReleaseDC(ptr::null_mut(), screen) };
-            ensure!(!dc.is_null(), "无法创建光效画布");
+            ensure!(!dc.is_null(), "无法创建控制状态标识画布");
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -693,7 +664,7 @@ mod platform {
                     }
                     DeleteDC(dc);
                 }
-                bail!("无法创建光效位图");
+                bail!("无法创建控制状态标识位图");
             }
             let previous = unsafe { SelectObject(dc, bitmap) };
             Ok(Self {

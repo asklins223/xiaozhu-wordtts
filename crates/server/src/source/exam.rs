@@ -15,12 +15,14 @@ use super::{Segments, language};
 mod answers;
 mod headings;
 mod information;
+mod record_retelling;
 
 use answers::{
     answer_lines, numbered_answers, reference_answers, scoring_annotation, scoring_fields,
 };
 use headings::{headings, is_major_boundary, section, split_markers};
 use information::{info_acquisition, info_retelling_ask};
+use record_retelling::record_retelling;
 
 static UNIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^U(?:nit\s*)?\s*[0-9]+\s*[:：]?$").unwrap());
@@ -50,6 +52,12 @@ static ITEM_SCORE: LazyLock<Regex> = LazyLock::new(|| {
         r"每\s*(?:小题|道题|题)\s*[:：]?\s*([0-9０-９]+(?:[.．][0-9０-９]+)?)\s*分",
         r"|([0-9０-９]+(?:[.．][0-9０-９]+)?)\s*分\s*[×xX*＊]\s*[0-9０-９]+",
     ))
+    .unwrap()
+});
+static BUNDLE_SCORE_SIGNAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:共\s*[：:]?\s*[0-9０-９零〇一二两三四五六七八九十百]+\s*(?:小\s*题|道\s*题|题|分)|满分\s*[：:]?\s*[0-9０-９零〇一二两三四五六七八九十百]+\s*分)",
+    )
     .unwrap()
 });
 static GRADE: LazyLock<Regex> =
@@ -86,6 +94,7 @@ pub(super) fn parse(
     let mut previous = 0;
     let mut figures = docx.figures.clone();
     let grade = grade_prefix(title, &docx.paragraphs);
+    let exam_audio_naming = legacy_exam_audio_naming(&docx.paragraphs);
     for (ordinal, heading) in headings.iter().enumerate() {
         let (start, kind, label) = (heading.start, heading.kind, heading.label);
         if kind == Major::Other {
@@ -117,14 +126,29 @@ pub(super) fn parse(
         let mut group = ReviewGroup::named(label, source);
         group.paper_section = Some(kind);
         match kind {
-            Major::Selection => group.entries = selection(content, label, &figures, segments)?,
-            Major::Response => response(content, &mut group, &figures, segments, &grade)?,
-            Major::Imitation => group.entries = imitation(content, label, &figures, segments)?,
+            Major::Selection => {
+                group.entries = selection(content, label, &figures, segments, exam_audio_naming)?
+            }
+            Major::Response => response(
+                content,
+                &mut group,
+                &figures,
+                segments,
+                &grade,
+                exam_audio_naming,
+            )?,
+            Major::Imitation => {
+                group.entries = imitation(content, &figures, segments, exam_audio_naming)?
+            }
             Major::Retelling => group
                 .entries
                 .push(retelling(content, label, &figures, segments, None)?),
-            Major::RecordRetelling => record_retelling(content, &mut group, &figures, segments)?,
-            Major::InfoAcquisition => info_acquisition(content, &mut group, &figures, segments)?,
+            Major::RecordRetelling => {
+                record_retelling(content, &mut group, &figures, segments, exam_audio_naming)?
+            }
+            Major::InfoAcquisition => {
+                info_acquisition(content, &mut group, &figures, segments, exam_audio_naming)?
+            }
             Major::InfoRetellingAsk => {
                 let mut extra = Vec::new();
                 info_retelling_ask(content, &mut group, &figures, &mut extra, segments)?;
@@ -148,7 +172,14 @@ pub(super) fn parse(
                 let mut scored = Vec::new();
                 collect_entries(&mut group, &mut scored);
                 for (entry, _) in scored {
-                    entry.score.get_or_insert(score);
+                    if kind == Major::Imitation && entries == 1 {
+                        // A one-question imitation section's heading score is
+                        // the item score. Do not retain a score accidentally
+                        // read from the next section's first instruction.
+                        entry.score = Some(score);
+                    } else {
+                        entry.score.get_or_insert(score);
+                    }
                 }
             }
         }
@@ -325,11 +356,32 @@ struct ReadingCue<'a> {
     score: Option<f32>,
 }
 
+fn legacy_exam_audio_naming(paragraphs: &[Paragraph]) -> bool {
+    const MODERN: [&str; 4] = ["听后选择", "听后应答", "听后记录并转述信息", "模仿朗读"];
+    const LEGACY: [&str; 3] = ["信息获取", "信息转述及询问", "短文复述及提问"];
+    let text = paragraphs
+        .iter()
+        .map(|paragraph| paragraph.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if MODERN.iter().all(|marker| text.contains(marker)) {
+        return true;
+    }
+    let type_count = MODERN
+        .iter()
+        .chain(LEGACY.iter())
+        .filter(|marker| text.contains(**marker))
+        .count();
+    let score_signals = BUNDLE_SCORE_SIGNAL.find_iter(&text).count();
+    type_count >= 3 && score_signals >= 2
+}
+
 fn selection(
     paragraphs: &[Paragraph],
     label: &str,
     figures: &[ReviewFigure],
     segments: &mut Segments,
+    exam_audio_naming: bool,
 ) -> Result<Vec<ReviewEntry>> {
     let mut track = 0;
     let mut result = Vec::new();
@@ -364,6 +416,7 @@ fn selection(
                 &mut track,
                 figures,
                 segments,
+                exam_audio_naming,
             )?;
             cue.reading_seconds = parse_group_number(&SECONDS, text);
             cue.score = item_score_in_text(text);
@@ -379,6 +432,7 @@ fn selection(
                     &mut track,
                     figures,
                     segments,
+                    exam_audio_naming,
                 )?;
             }
             cue.recording = true;
@@ -396,6 +450,7 @@ fn selection(
                     &mut track,
                     figures,
                     segments,
+                    exam_audio_naming,
                 )?;
             }
             cue.entries.push(ReviewEntry {
@@ -436,6 +491,7 @@ fn selection(
         &mut track,
         figures,
         segments,
+        exam_audio_naming,
     )?;
     for entry in &mut result {
         if let Some(&(answer, source)) = entry.number.and_then(|number| answer_keys.get(&number)) {
@@ -457,15 +513,18 @@ fn finish_selection(
     track: &mut usize,
     figures: &[ReviewFigure],
     segments: &mut Segments,
+    exam_audio_naming: bool,
 ) -> Result<()> {
     let mut finished = std::mem::take(cue);
     if finished.entries.is_empty() {
         return Ok(());
     }
     *track += 1;
-    let material = finished
-        .script
-        .finish(segments, format!("{label}-{track}"), plays)?;
+    let requested = exam_audio_naming.then(|| format!("{label}-{track}"));
+    let material =
+        finished
+            .script
+            .finish_legacy(segments, "听后选择录音稿", requested.as_deref(), plays)?;
     let seconds = finished
         .reading_seconds
         .map(|value| value / finished.entries.len() as u16);
@@ -485,6 +544,7 @@ fn response(
     figures: &[ReviewFigure],
     segments: &mut Segments,
     grade: &str,
+    exam_audio_naming: bool,
 ) -> Result<()> {
     let mut sections = Vec::new();
     let mut start = 0;
@@ -594,9 +654,15 @@ fn response(
                         answer_seconds: entry.answer_seconds,
                         ..Default::default()
                     };
-                    separate.materials.extend(line.finish(
+                    let requested = if exam_audio_naming {
+                        format!("听后应答-{track}")
+                    } else {
+                        format!("{grade}-应答-{track}")
+                    };
+                    separate.materials.extend(line.finish_legacy(
                         segments,
-                        format!("{grade}-应答-{track}"),
+                        "听后应答录音稿",
+                        Some(&requested),
                         default_plays,
                     )?);
                     entries.push(separate);
@@ -625,9 +691,15 @@ fn response(
             entry.figure_ids = figures_in(figures, entry.source, false);
             if !entry.prompt.is_empty() || !entry.options.is_empty() || !script.lines.is_empty() {
                 track += 1;
-                entry.materials.extend(script.finish(
+                let requested = if exam_audio_naming {
+                    format!("听后应答-{track}")
+                } else {
+                    format!("{grade}-应答-{track}")
+                };
+                entry.materials.extend(script.finish_legacy(
                     segments,
-                    format!("{grade}-应答-{track}"),
+                    "听后应答录音稿",
+                    Some(&requested),
                     default_plays,
                 )?);
                 entries.push(entry);
@@ -696,9 +768,9 @@ fn infer_response_numbers(entries: &mut [ReviewEntry]) {
 
 fn imitation(
     paragraphs: &[Paragraph],
-    label: &str,
     figures: &[ReviewFigure],
     segments: &mut Segments,
+    exam_audio_naming: bool,
 ) -> Result<Vec<ReviewEntry>> {
     let markers: Vec<_> = paragraphs
         .iter()
@@ -712,7 +784,7 @@ fn imitation(
     if markers.is_empty() {
         let numbered = imitation_questions(paragraphs);
         if numbered.len() > 1 {
-            return numbered_imitation(paragraphs, &numbered, label, figures, segments);
+            return numbered_imitation(paragraphs, &numbered, figures, segments, exam_audio_naming);
         }
         let instructions = paragraphs
             .iter()
@@ -749,9 +821,12 @@ fn imitation(
             figure_ids: figures_in(figures, source, false),
             ..Default::default()
         };
-        entry.materials.extend(script.finish(
+        let category = imitation_audio_category(paragraphs);
+        let requested = exam_audio_naming.then(|| format!("模仿朗读-1"));
+        entry.materials.extend(script.finish_legacy(
             segments,
-            format!("{label}-1"),
+            category,
+            requested.as_deref(),
             plays_in(paragraphs),
         )?);
         return Ok(vec![entry]);
@@ -777,14 +852,24 @@ fn imitation(
             score: score_in(&paragraphs[..markers[0].0]),
             ..Default::default()
         };
-        entry.materials.extend(script.finish(
+        let requested = exam_audio_naming.then(|| format!("模仿朗读-{}", entries.len() + 1));
+        entry.materials.extend(script.finish_legacy(
             segments,
-            format!("{label}-{kind}{count}"),
+            "模仿朗读-录音稿",
+            requested.as_deref(),
             plays_in(&paragraphs[..markers[0].0]),
         )?);
         entries.push(entry);
     }
     Ok(entries)
+}
+
+fn imitation_audio_category(paragraphs: &[Paragraph]) -> &'static str {
+    if paragraphs.iter().any(|paragraph| paragraph.table) {
+        "模仿朗读-框内英文"
+    } else {
+        "模仿朗读-试卷正文"
+    }
 }
 
 fn imitation_questions(paragraphs: &[Paragraph]) -> Vec<(usize, u16)> {
@@ -805,11 +890,12 @@ fn imitation_questions(paragraphs: &[Paragraph]) -> Vec<(usize, u16)> {
 fn numbered_imitation(
     paragraphs: &[Paragraph],
     numbered: &[(usize, u16)],
-    label: &str,
     figures: &[ReviewFigure],
     segments: &mut Segments,
+    exam_audio_naming: bool,
 ) -> Result<Vec<ReviewEntry>> {
     let mut entries = Vec::new();
+    let category = imitation_audio_category(paragraphs);
     for (ordinal, &(start, number)) in numbered.iter().enumerate() {
         let end = numbered
             .get(ordinal + 1)
@@ -833,9 +919,11 @@ fn numbered_imitation(
         }
         let source = paragraph_span(block);
         let answers = reference_answers(block);
-        let Some(material) = script.finish(
+        let requested = exam_audio_naming.then(|| format!("模仿朗读-{}", ordinal + 1));
+        let Some(material) = script.finish_legacy(
             segments,
-            format!("{label}-{number}"),
+            category,
+            requested.as_deref(),
             plays_in(block).or_else(|| plays_in(paragraphs)),
         )?
         else {
@@ -937,147 +1025,6 @@ fn retelling(
     Ok(entry)
 }
 
-fn record_retelling(
-    paragraphs: &[Paragraph],
-    group: &mut ReviewGroup,
-    figures: &[ReviewFigure],
-    segments: &mut Segments,
-) -> Result<()> {
-    let boundary = paragraphs
-        .iter()
-        .position(|p| {
-            section(&p.text).is_some_and(|(number, _)| matches!(number, "二" | "2" | "２"))
-        })
-        .unwrap_or(paragraphs.len());
-    // 旧版 RE_SECTION_END：第二节标题与第一条“参考答案/答题区域”都结束第一节正文。
-    let record_end = paragraphs
-        .iter()
-        .position(|p| answer_label(&p.text).is_some())
-        .unwrap_or(paragraphs.len())
-        .min(boundary);
-    let record = &paragraphs[..record_end];
-    let repeat = &paragraphs[boundary..];
-    // 本节答案只读到第二节或下一大题标题，不把后续题号算进来。
-    let answers_end = paragraphs[record_end..]
-        .iter()
-        .position(|p| is_major_boundary(&p.text))
-        .map_or(paragraphs.len(), |offset| record_end + offset)
-        .min(boundary);
-    let answer_area = &paragraphs[..answers_end];
-    let source = paragraph_span(record);
-    let mut recorded = ReviewGroup::named("第一节 · 听后记录", source);
-    let tables: Vec<_> = figures
-        .iter()
-        .filter(|figure| {
-            source.is_some_and(|source| source.contains(figure.source.first))
-                && matches!(figure.content, ReviewFigureContent::Table { .. })
-        })
-        .take(1)
-        .map(|figure| figure.id)
-        .collect();
-    let mut script = Script::default();
-    let mut collecting = false;
-    let mut plain_pending = false;
-    // 旧版只在录音稿标记、“听短文N遍”或说话人标记后收集正文，中文控制行即停。
-    for p in record {
-        if p.table {
-            continue;
-        }
-        if record_answer_end(&p.text) {
-            collecting = false;
-            plain_pending = false;
-            continue;
-        }
-        let text = &p.text;
-        if collecting {
-            if let Some(payload) = payload_before_control(text) {
-                let payload = payload.trim();
-                if !payload.is_empty() && !is_chinese(payload) {
-                    script.push(p, payload);
-                }
-                collecting = false;
-                plain_pending = false;
-                continue;
-            }
-            if is_chinese(text) || control_line(text) {
-                collecting = false;
-                continue;
-            }
-            script.push(p, text);
-            continue;
-        }
-        if let Some(inline) = script_label(text) {
-            collecting = true;
-            plain_pending = false;
-            script.push(p, inline);
-        } else if PLAIN_SCRIPT_TRIGGER.is_match(text) {
-            plain_pending = true;
-        } else if plain_pending {
-            // 正文与控制提示挤在同一段时，只截取控制前的英文前缀；
-            // 纯控制行不消耗触发状态（旧版同样先收尾再等正文）。
-            if let Some(payload) = payload_before_control(text) {
-                if !payload.is_empty() && !is_chinese(payload) {
-                    collecting = true;
-                    plain_pending = false;
-                    script.push(p, payload);
-                }
-            } else if !is_chinese(text) && !control_line(text) {
-                collecting = true;
-                plain_pending = false;
-                script.push(p, text);
-            }
-        } else if SPEAKER_MARKER.is_match(text) {
-            collecting = true;
-            script.push(p, text);
-        }
-    }
-    let material = script.finish(
-        segments,
-        format!("{}-第一节听后记录-1", group.title),
-        plays_in(record),
-    )?;
-    let record_score = item_score_in(record).or(Some(1.0));
-    for (number, answers) in numbered_answers(&body_only(answer_area)) {
-        let entry = ReviewEntry {
-            number: Some(number),
-            prompt: String::from("填写信息记录表"),
-            source: tables
-                .first()
-                .and_then(|id| figures.iter().find(|figure| figure.id == *id))
-                .map(|figure| figure.source),
-            answers: answers.references.values,
-            answer_source: answers.references.source,
-            scoring: answers.scoring,
-            materials: material.iter().cloned().collect(),
-            answer_seconds: seconds_in(record, &ANSWER_TIME),
-            score: record_score,
-            figure_ids: tables.clone(),
-            ..Default::default()
-        };
-        recorded.entries.push(entry);
-    }
-    if recorded.entries.is_empty()
-        && let Some(material) = &material
-    {
-        recorded.entries.push(ReviewEntry {
-            prompt: "听后记录".into(),
-            source,
-            materials: vec![material.clone()],
-            figure_ids: tables.clone(),
-            ..Default::default()
-        });
-    }
-    group.groups.push(recorded);
-    if !repeat.is_empty() {
-        let mut repeated = ReviewGroup::named("第二节 · 信息转述", paragraph_span(repeat));
-        let mut entry = retelling(repeat, &group.title, figures, segments, material)?;
-        entry.figure_ids.extend(tables);
-        repeated.entries.push(entry);
-        group.groups.push(repeated);
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 struct Script<'a> {
     lines: Vec<(u32, &'a str)>,
@@ -1104,8 +1051,28 @@ impl<'a> Script<'a> {
         stem: String,
         plays: Option<u16>,
     ) -> Result<Option<ReviewMaterial>> {
-        let (Some((first, _)), Some((last, _))) = (self.lines.first(), self.lines.last()) else {
+        let Some((text, source)) = self.audio_content() else {
             return Ok(None);
+        };
+        segments.material(&text, source, stem, plays)
+    }
+
+    fn finish_legacy(
+        &self,
+        segments: &mut Segments,
+        category: &str,
+        requested: Option<&str>,
+        plays: Option<u16>,
+    ) -> Result<Option<ReviewMaterial>> {
+        let Some((text, source)) = self.audio_content() else {
+            return Ok(None);
+        };
+        segments.legacy_material(&text, source, category, requested, plays)
+    }
+
+    fn audio_content(&self) -> Option<(String, SourceSpan)> {
+        let (Some((first, _)), Some((last, _))) = (self.lines.first(), self.lines.last()) else {
+            return None;
         };
         let text = self
             .lines
@@ -1113,15 +1080,13 @@ impl<'a> Script<'a> {
             .map(|(_, text)| text.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>()
             .join("\n");
-        segments.material(
-            &text,
+        Some((
+            text,
             SourceSpan {
                 first: *first,
                 last: *last,
             },
-            stem,
-            plays,
-        )
+        ))
     }
 }
 

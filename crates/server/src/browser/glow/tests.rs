@@ -26,14 +26,8 @@ fn assert_frame(frame: CGRect, x: f64, y: f64, width: f64, height: f64) {
 
 #[test]
 fn commands_match_parent_protocol() {
-    assert_eq!(
-        CommandLine::parse("show"),
-        Some(CommandLine::Show { animated: true })
-    );
-    assert_eq!(
-        CommandLine::parse("show-static"),
-        Some(CommandLine::Show { animated: false })
-    );
+    assert_eq!(CommandLine::parse("show"), Some(CommandLine::Show));
+    assert_eq!(CommandLine::parse("show-static"), Some(CommandLine::Show));
     assert_eq!(CommandLine::parse(" hide\r"), Some(CommandLine::Hide));
     assert_eq!(CommandLine::parse("quit\n"), Some(CommandLine::Quit));
     assert_eq!(CommandLine::parse("SHOW"), None);

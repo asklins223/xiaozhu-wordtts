@@ -4,8 +4,9 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     Job, ReviewEntry, ReviewGroup, answer_rows_expression, answer_selected_expression, audio,
-    card_expression, card_prompt, choice_answer, labeled_editor, labeled_editor_in_scope,
-    labeled_input_in_scope, option_editor_expression, response, retelling, scoring, visit_sections,
+    card_expression, choice_answer, labeled_editor, labeled_editor_in_scope,
+    labeled_input_in_scope, option_editor_expression, platform_text, response, retelling, scoring,
+    section_card_prompt, visit_sections,
 };
 use crate::browser::Page;
 
@@ -31,9 +32,16 @@ pub(in crate::system_input) fn verify_saved_groups(
                     kind,
                     info_acquisition,
                     &number,
-                    &card_prompt(entry, info_acquisition),
+                    &section_card_prompt(&section.title, entry, info_acquisition),
                 )
                 .with_context(|| format!("第 {number} 题"))?;
+                if section.title == "回答问题" {
+                    scoring::verify_keyword_weight(
+                        page,
+                        &card_expression(kind, index),
+                        scoring::RESPONSE_QUESTION_KEYWORD_WEIGHT,
+                    )?;
+                }
                 for material in &entry.materials {
                     if info_acquisition && material.is_prompt_audio() {
                         continue;
@@ -49,7 +57,7 @@ pub(in crate::system_input) fn verify_saved_groups(
                         expect_text(
                             page,
                             &labeled_editor("听力原文", occurrence),
-                            &segment.text,
+                            platform_text(&segment.text).as_ref(),
                             "听力原文",
                         )
                         .with_context(|| format!("第 {number} 题"))?;
@@ -87,7 +95,7 @@ pub(super) fn verify_card(
     expect_text(
         page,
         &labeled_editor_in_scope(&card, "题干"),
-        prompt,
+        platform_text(prompt).as_ref(),
         "题干",
     )?;
     if kind == "选择题" {
@@ -111,8 +119,13 @@ pub(super) fn verify_card(
         let actual: Vec<String> = serde_json::from_value(
             page.eval(&format!("({expression}).map(row => row.input.value)"))?,
         )?;
+        let expected = entry
+            .answers
+            .iter()
+            .map(|answer| platform_text(answer).into_owned())
+            .collect::<Vec<_>>();
         ensure!(
-            same_rows(&actual, &entry.answers),
+            same_rows(&actual, &expected),
             "保存后的「答案」与文稿不一致"
         );
         scoring::verify(page, &card, &entry.scoring)?;

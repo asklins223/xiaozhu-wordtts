@@ -64,7 +64,7 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
     let mut browser = Browser::open(&store.root.join("browser-profile"), url)?;
     let mut verified_roles: HashMap<[String; 4], HashSet<String>> = HashMap::new();
     let result = (|| -> Result<()> {
-        if control.automatic {
+        if control.automatic && super::has_preflight_candidates(&state) {
             let mut page = browser.page();
             page.set_control(Some(&check));
             if !super::preflight_batch(store, job, &mut page, url, &state)? {
@@ -86,14 +86,6 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                 .unwrap_or(&config.classification);
             let existing = state.units[index].observed_record_id.clone();
             let candidate = state.units[index].external_draft;
-            if control.automatic && existing.is_none() {
-                let mut page = browser.page();
-                page.set_control(Some(&check));
-                super::readback::navigate_list(&mut page, url, EDITOR_STEPS)?;
-                if !super::preflight(store, job, &mut page, url, &state.plan, &unit)? {
-                    break;
-                }
-            }
             super::mark_in_flight(store, job.id, &unit.id)?;
             let timeout = if cfg!(test) {
                 Duration::from_secs(5)
@@ -647,13 +639,14 @@ fn unit_paragraphs(store: &Store, job: &Job, unit: &EntryUnit) -> Result<Vec<Par
             });
         }
         if !items.is_empty() {
+            let entry_heading = entry
+                .reading
+                .as_ref()
+                .and_then(|reading| reading.heading.as_deref())
+                .filter(|heading| !heading.trim().eq_ignore_ascii_case(group.title.trim()))
+                .map(str::to_owned);
             paragraphs.push(Paragraph {
-                title: entry
-                    .reading
-                    .as_ref()
-                    .and_then(|reading| reading.heading.clone())
-                    .or(paragraph_heading)
-                    .unwrap_or_default(),
+                title: entry_heading.or(paragraph_heading).unwrap_or_default(),
                 items,
             });
         }

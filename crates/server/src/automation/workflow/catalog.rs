@@ -31,11 +31,12 @@ pub(super) fn suggest(
             decider,
         ),
         EntryKind::Textbook => {
+            let titles_need_sync = textbook_catalog::titles_need_sync(store);
             let bilingual = textbook_catalog::titles::load(&store.root)
                 .inspect_err(|error| eprintln!("乐学课名缓存：{error:#}"))
                 .ok()
                 .flatten();
-            input::textbook(
+            let mut suggestion = input::textbook(
                 job,
                 draft,
                 textbook_catalog::load(store)
@@ -43,20 +44,29 @@ pub(super) fn suggest(
                     .as_ref(),
                 bilingual.as_ref(),
             )
-            .map_err(ServiceError::internal)
+            .map_err(ServiceError::internal)?;
+            suggestion.refresh_catalog |= titles_need_sync;
+            Ok(suggestion)
         }
     }
 }
 
 pub(super) fn suggest_with_refresh(
     suggest: impl Fn() -> Result<InputSuggestion, ServiceError>,
-    refresh: impl FnOnce() -> Result<(), ServiceError>,
+    refresh: impl FnMut() -> Result<(), ServiceError>,
 ) -> Result<InputSuggestion, ServiceError> {
     let mut input = suggest()?;
-    if input.refresh_catalog {
+    let mut refresh = refresh;
+    for _ in 0..2 {
+        if !input.refresh_catalog {
+            break;
+        }
         match refresh() {
-            Ok(()) => return suggest(),
-            Err(error) => input.waiting = Some(error.message),
+            Ok(()) => input = suggest()?,
+            Err(error) => {
+                input.waiting = Some(error.message);
+                break;
+            }
         }
     }
     Ok(input)
@@ -134,25 +144,45 @@ mod tests {
     }
 
     #[test]
-    fn retries_the_same_selection_once_after_catalog_refresh() -> Result<(), ServiceError> {
+    fn retries_the_same_selection_after_two_catalog_refreshes() -> Result<(), ServiceError> {
         let proposals = Cell::new(0);
         let refreshes = Cell::new(0);
         let input = suggest_with_refresh(
             || {
                 proposals.set(proposals.get() + 1);
-                Ok(proposal(refreshes.get() == 0))
+                Ok(proposal(refreshes.get() < 2))
             },
             || {
                 refreshes.set(refreshes.get() + 1);
                 Ok(())
             },
         )?;
-        assert_eq!((proposals.get(), refreshes.get()), (2, 1));
+        assert_eq!((proposals.get(), refreshes.get()), (3, 2));
         assert!(input.waiting.is_none());
         let SystemInputConfig::Textbook(config) = input.config else {
             panic!("expected a textbook draft");
         };
         assert_eq!(config.units[0].name_zh, "已手动确认的名称");
+        Ok(())
+    }
+
+    #[test]
+    fn stops_after_two_refreshes_when_the_catalog_still_lacks_the_entry() -> Result<(), ServiceError>
+    {
+        let proposals = Cell::new(0);
+        let refreshes = Cell::new(0);
+        let input = suggest_with_refresh(
+            || {
+                proposals.set(proposals.get() + 1);
+                Ok(proposal(true))
+            },
+            || {
+                refreshes.set(refreshes.get() + 1);
+                Ok(())
+            },
+        )?;
+        assert_eq!((proposals.get(), refreshes.get()), (3, 2));
+        assert_eq!(input.waiting.as_deref(), Some("教材目录缺少此条目"));
         Ok(())
     }
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, ensure};
+use image::imageops::FilterType;
 use oxml_layout::{Rect, Transform, walk};
 use rdocx_layout::{PositionedElement, SourceNodeId, WordLayoutResult, WordStory};
 use roxmltree::Document as XmlDocument;
@@ -16,6 +17,7 @@ use wordtts_protocol::{
 };
 use zip::{ZipArchive, result::ZipError};
 
+use super::drawing::{TextAlign, TextBoxLayout};
 use super::{ExtractedImage, MAX_XML_BYTES};
 
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -65,11 +67,12 @@ impl Fragment {
     }
 }
 
-pub fn render(
+pub(super) fn render(
     path: &Path,
     review: &mut ManuscriptReview,
-    extracted: &[ExtractedImage],
+    extracted: &mut Vec<ExtractedImage>,
     drawing_owners: &HashMap<Vec<usize>, u32>,
+    drawing_textboxes: &[TextBoxLayout],
 ) -> Result<Option<ReviewPageAsset>> {
     let document = rdocx::Document::open(path)?;
     let (fonts, aliases) = caller_fonts(path)?;
@@ -83,15 +86,34 @@ pub fn render(
         .collect::<Vec<_>>();
     let layout =
         document.layout_with_fonts_aliases_and_bundled_fallback(&font_refs, &alias_refs)?;
-    let images = oxml_pdf::render_all_pages(&layout.layout, 144.0);
+    let page_images = oxml_pdf::render_all_pages(&layout.layout, 144.0);
     ensure!(
-        images.len() == layout.layout.pages.len(),
+        page_images.len() == layout.layout.pages.len(),
         "原文页面渲染数量不一致"
     );
-    let pages = render_pages(review, &layout, extracted, drawing_owners);
+    let (pages, diagram_images) = render_pages(
+        review,
+        &layout,
+        extracted,
+        drawing_owners,
+        drawing_textboxes,
+        &page_images,
+    );
+    for (id, bytes) in diagram_images {
+        if let Some(image) = extracted.iter_mut().find(|image| image.id == id) {
+            image.format = wordtts_protocol::ReviewImageFormat::Png;
+            image.bytes = bytes;
+        } else {
+            extracted.push(ExtractedImage {
+                id,
+                format: wordtts_protocol::ReviewImageFormat::Png,
+                bytes,
+            });
+        }
+    }
     ensure!(!pages.is_empty(), "原文渲染没有生成页面");
     review.render = Some(ReviewDocumentRender { pages });
-    Ok(Some(ReviewPageAsset { pages: images }))
+    Ok(Some(ReviewPageAsset { pages: page_images }))
 }
 
 fn caller_fonts(path: &Path) -> Result<CallerFonts> {
@@ -324,7 +346,9 @@ fn render_pages(
     layout: &WordLayoutResult,
     extracted: &[ExtractedImage],
     drawing_owners: &HashMap<Vec<usize>, u32>,
-) -> Vec<ReviewDocumentPage> {
+    drawing_textboxes: &[TextBoxLayout],
+    page_images: &[Vec<u8>],
+) -> (Vec<ReviewDocumentPage>, HashMap<u32, Vec<u8>>) {
     let mut nodes: BTreeMap<SourceNodeId, NodeLayout> = BTreeMap::new();
     let mut drawn_images: HashMap<Vec<u8>, Vec<(usize, Rect)>> = HashMap::new();
     for (page, frame) in layout.layout.pages.iter().enumerate() {
@@ -350,12 +374,26 @@ fn render_pages(
         .map(|paragraph| (paragraph.source_path.as_slice(), paragraph.number))
         .collect();
     let mut unmatched = HashMap::<String, Option<&NodeLayout>>::new();
+    let mut mapped_paragraphs = BTreeSet::new();
     let diagrams: Vec<_> = review
         .figures
         .iter()
         .filter(|figure| matches!(figure.content, ReviewFigureContent::Diagram { .. }))
         .collect();
+    let separated_diagrams = diagrams
+        .iter()
+        .filter(|diagram| {
+            drawing_owners
+                .values()
+                .filter(|number| diagram.source.contains(**number))
+                .count()
+                > 1
+        })
+        .map(|diagram| diagram.id)
+        .collect::<BTreeSet<_>>();
     let mut diagram_bounds = BTreeMap::<(usize, u32, u32), Fragment>::new();
+    let mut diagram_boxes = BTreeMap::<(usize, u32), Vec<Fragment>>::new();
+    let mut text_fragments = BTreeMap::<(usize, u32, u32, usize), Fragment>::new();
     for (id, node) in &nodes {
         let Some(path) = layout.source_node(*id) else {
             continue;
@@ -372,17 +410,42 @@ fn render_pages(
                 .iter()
                 .find(|diagram| diagram.source.contains(owner))
         {
+            if !separated_diagrams.contains(&diagram.id) {
+                for (&page, fragment) in &node.fragments {
+                    diagram_bounds
+                        .entry((page, diagram.source.first, diagram.id))
+                        .or_default()
+                        .include(fragment.x, fragment.y, fragment.width, fragment.height);
+                }
+                continue;
+            }
+            let textbox = drawing_textboxes.iter().enumerate().find(|(_, textbox)| {
+                textbox.owner == owner && text_matches(&textbox.text, &node.text)
+            });
             for (&page, fragment) in &node.fragments {
-                diagram_bounds
-                    .entry((page, diagram.source.first, diagram.id))
-                    .or_default()
-                    .include(fragment.x, fragment.y, fragment.width, fragment.height);
+                if let Some((textbox_index, _)) = textbox {
+                    text_fragments
+                        .entry((page, diagram.id, owner, textbox_index))
+                        .or_default()
+                        .include(fragment.x, fragment.y, fragment.width, fragment.height);
+                } else {
+                    let rect = padded_text_rect(fragment);
+                    diagram_bounds
+                        .entry((page, diagram.source.first, diagram.id))
+                        .or_default()
+                        .include(rect.x, rect.y, rect.width, rect.height);
+                    diagram_boxes
+                        .entry((page, diagram.id))
+                        .or_default()
+                        .push(rect);
+                }
             }
         }
         if path.story != WordStory::Document {
             continue;
         }
         if let Some(&paragraph) = path_to_paragraph.get(path.children.as_slice()) {
+            mapped_paragraphs.insert(paragraph);
             for (&page, fragment) in &node.fragments {
                 push_block(
                     &mut blocks[page],
@@ -405,7 +468,7 @@ fn render_pages(
     for paragraph in review
         .paragraphs
         .iter()
-        .filter(|p| p.source_path.is_empty() && !p.text.is_empty())
+        .filter(|p| !mapped_paragraphs.contains(&p.number) && !p.text.is_empty())
     {
         candidates
             .entry(normalize(&paragraph.text))
@@ -424,6 +487,19 @@ fn render_pages(
                 );
             }
         }
+    }
+    for ((page, id, _owner, textbox_index), fragment) in text_fragments {
+        let Some(textbox) = drawing_textboxes.get(textbox_index) else {
+            continue;
+        };
+        let rect = textbox_rect(textbox, &fragment);
+        if let Some(diagram) = diagrams.iter().find(|diagram| diagram.id == id) {
+            diagram_bounds
+                .entry((page, diagram.source.first, id))
+                .or_default()
+                .include(rect.x, rect.y, rect.width, rect.height);
+        }
+        diagram_boxes.entry((page, id)).or_default().push(rect);
     }
     let mut original_images = HashMap::<Vec<u8>, Vec<(u32, u32)>>::new();
     for image in extracted {
@@ -463,6 +539,14 @@ fn render_pages(
             );
         }
     }
+    let diagram_images = render_separated_diagram_images(
+        layout,
+        page_images,
+        &diagrams,
+        drawing_owners,
+        &diagram_boxes,
+        &diagram_bounds,
+    );
     for ((page, paragraph, id), fragment) in diagram_bounds {
         push_block(
             &mut blocks[page],
@@ -507,7 +591,7 @@ fn render_pages(
             );
         }
     }
-    layout
+    let pages = layout
         .layout
         .pages
         .iter()
@@ -520,7 +604,266 @@ fn render_pages(
                 blocks: std::mem::take(&mut blocks[index]),
             }
         })
-        .collect()
+        .collect();
+    (pages, diagram_images)
+}
+
+fn render_separated_diagram_images(
+    layout: &WordLayoutResult,
+    page_images: &[Vec<u8>],
+    diagrams: &[&wordtts_protocol::ReviewFigure],
+    drawing_owners: &HashMap<Vec<usize>, u32>,
+    diagram_boxes: &BTreeMap<(usize, u32), Vec<Fragment>>,
+    bounds: &BTreeMap<(usize, u32, u32), Fragment>,
+) -> HashMap<u32, Vec<u8>> {
+    const OUTPUT_WIDTH: u32 = 1800;
+    const MAX_OUTPUT_HEIGHT: u32 = 1600;
+    const PADDING_POINTS: f32 = 10.0;
+
+    let mut output = HashMap::new();
+    for diagram in diagrams {
+        let anchor_count = drawing_owners
+            .values()
+            .filter(|number| diagram.source.contains(**number))
+            .count();
+        if anchor_count <= 1 {
+            continue;
+        }
+        let fragments = bounds
+            .iter()
+            .filter(|((_, _, id), _)| *id == diagram.id)
+            .collect::<Vec<_>>();
+        if fragments.len() != 1 {
+            // A map spread across pages cannot be safely reduced to one image.
+            continue;
+        }
+        let ((page_index, _, _), fragment) = fragments[0];
+        let (Some(page), Some(bytes)) = (
+            layout.layout.pages.get(*page_index),
+            page_images.get(*page_index),
+        ) else {
+            continue;
+        };
+        let Ok(image) = image::load_from_memory(bytes).map(|image| image.into_rgba8()) else {
+            continue;
+        };
+        let page_width = page.width as f32;
+        let page_height = page.height as f32;
+        if page_width <= 0.0 || page_height <= 0.0 {
+            continue;
+        }
+        let scale_x = image.width() as f32 / page_width;
+        let scale_y = image.height() as f32 / page_height;
+        let left = (fragment.x - PADDING_POINTS).max(0.0);
+        let top = (fragment.y - PADDING_POINTS).max(0.0);
+        let right = (fragment.x + fragment.width + PADDING_POINTS).min(page_width);
+        let bottom = (fragment.y + fragment.height + PADDING_POINTS).min(page_height);
+        if right <= left || bottom <= top {
+            continue;
+        }
+        let x = (left * scale_x).floor().max(0.0) as u32;
+        let y = (top * scale_y).floor().max(0.0) as u32;
+        let right = (right * scale_x).ceil().min(image.width() as f32) as u32;
+        let bottom = (bottom * scale_y).ceil().min(image.height() as f32) as u32;
+        let width = right.saturating_sub(x);
+        let height = bottom.saturating_sub(y);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let mut crop = image::imageops::crop_imm(&image, x, y, width, height).to_image();
+        let boxes = diagram_boxes
+            .get(&(*page_index, diagram.id))
+            .map(|boxes| unique_rectangles(boxes))
+            .unwrap_or_default();
+        draw_map_connectors(&mut crop, &boxes, left, top, scale_x, scale_y);
+        for rect in &boxes {
+            let rect_x = ((rect.x - left) * scale_x).round() as i32;
+            let rect_y = ((rect.y - top) * scale_y).round() as i32;
+            let rect_width = (rect.width * scale_x).round().max(1.0) as u32;
+            let rect_height = (rect.height * scale_y).round().max(1.0) as u32;
+            draw_rectangle_outline(&mut crop, rect_x, rect_y, rect_width, rect_height);
+        }
+        let scale =
+            (OUTPUT_WIDTH as f32 / width as f32).min(MAX_OUTPUT_HEIGHT as f32 / height as f32);
+        let output_width = (width as f32 * scale).round().max(1.0) as u32;
+        let output_height = (height as f32 * scale).round().max(1.0) as u32;
+        let resized =
+            image::imageops::resize(&crop, output_width, output_height, FilterType::Lanczos3);
+        let mut canvas = image::RgbaImage::from_pixel(
+            output_width,
+            output_height,
+            image::Rgba([255, 255, 255, 255]),
+        );
+        image::imageops::overlay(&mut canvas, &resized, 0, 0);
+        if let Ok(png) = canvas_to_png(&canvas) {
+            output.insert(diagram.id, png);
+        }
+    }
+    output
+}
+
+fn text_matches(source: &str, rendered: &str) -> bool {
+    let source = normalize(source);
+    let rendered = normalize(rendered);
+    source == rendered
+        || (rendered.chars().count() >= 8 && source.contains(&rendered))
+        || (source.chars().count() >= 8 && rendered.contains(&source))
+}
+
+fn textbox_rect(textbox: &TextBoxLayout, fragment: &Fragment) -> Fragment {
+    const EMU_PER_POINT: f32 = 12_700.0;
+    let width = textbox.width / EMU_PER_POINT;
+    let height = textbox.height / EMU_PER_POINT;
+    let left_inset = textbox.left_inset / EMU_PER_POINT;
+    let top_inset = textbox.top_inset / EMU_PER_POINT;
+    let x = match textbox.align {
+        TextAlign::Start => fragment.x - left_inset,
+        TextAlign::Center => fragment.x + fragment.width / 2.0 - width / 2.0,
+        TextAlign::End => fragment.x + fragment.width - width + left_inset,
+    };
+    let y = if textbox.vertical_center {
+        fragment.y + fragment.height / 2.0 - height / 2.0
+    } else {
+        fragment.y - top_inset
+    };
+    Fragment {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn padded_text_rect(fragment: &Fragment) -> Fragment {
+    const PADDING: f32 = 4.0;
+    Fragment {
+        x: fragment.x - PADDING,
+        y: fragment.y - PADDING,
+        width: fragment.width + PADDING * 2.0,
+        height: fragment.height + PADDING * 2.0,
+    }
+}
+
+fn unique_rectangles(rectangles: &[Fragment]) -> Vec<Fragment> {
+    let mut output = Vec::<Fragment>::new();
+    for rect in rectangles {
+        if output.iter().any(|existing| {
+            (existing.x - rect.x).abs() < 0.2
+                && (existing.y - rect.y).abs() < 0.2
+                && (existing.width - rect.width).abs() < 0.2
+                && (existing.height - rect.height).abs() < 0.2
+        }) {
+            continue;
+        }
+        output.push(Fragment {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        });
+    }
+    output
+}
+
+fn draw_map_connectors(
+    image: &mut image::RgbaImage,
+    rectangles: &[Fragment],
+    crop_left: f32,
+    crop_top: f32,
+    scale_x: f32,
+    scale_y: f32,
+) {
+    let root = rectangles
+        .iter()
+        .min_by(|left, right| left.width.total_cmp(&right.width));
+    let Some(root) = root else { return };
+    let rows = rectangles
+        .iter()
+        .filter(|rect| rect.width > root.width * 1.5)
+        .collect::<Vec<_>>();
+    if rows.len() < 2 {
+        return;
+    }
+    let row_left = rows.iter().map(|rect| rect.x).fold(f32::INFINITY, f32::min);
+    let root_right = root.x + root.width;
+    if row_left <= root_right {
+        return;
+    }
+    let mut centers = rows
+        .iter()
+        .map(|rect| (rect.y + rect.height / 2.0, rect.x))
+        .collect::<Vec<_>>();
+    centers.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let bracket = root_right + (row_left - root_right) * 0.55;
+    let map = |x: f32, y: f32| {
+        (
+            ((x - crop_left) * scale_x).round() as i32,
+            ((y - crop_top) * scale_y).round() as i32,
+        )
+    };
+    let root_center = root.y + root.height / 2.0;
+    let (x1, y1) = map(root_right, root_center);
+    let (x2, y2) = map(bracket, root_center);
+    draw_line(image, x1, y1, x2, y2);
+    let (x1, y1) = map(bracket, centers[0].0);
+    let (x2, y2) = map(bracket, centers[centers.len() - 1].0);
+    draw_line(image, x1, y1, x2, y2);
+    for (center, x) in centers {
+        let (x1, y1) = map(bracket, center);
+        let (x2, y2) = map(x, center);
+        draw_line(image, x1, y1, x2, y2);
+    }
+}
+
+fn draw_rectangle_outline(image: &mut image::RgbaImage, x: i32, y: i32, width: u32, height: u32) {
+    let right = x + width as i32 - 1;
+    let bottom = y + height as i32 - 1;
+    for offset in 0..2 {
+        let offset = offset as i32;
+        draw_line(image, x + offset, y + offset, right - offset, y + offset);
+        draw_line(
+            image,
+            x + offset,
+            bottom - offset,
+            right - offset,
+            bottom - offset,
+        );
+        draw_line(image, x + offset, y + offset, x + offset, bottom - offset);
+        draw_line(
+            image,
+            right - offset,
+            y + offset,
+            right - offset,
+            bottom - offset,
+        );
+    }
+}
+
+fn draw_line(image: &mut image::RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let color = image::Rgba([25, 25, 25, 255]);
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let steps = dx.max(dy).max(1);
+    for step in 0..=steps {
+        let ratio = step as f32 / steps as f32;
+        let x = (x0 as f32 + (x1 - x0) as f32 * ratio).round() as i32;
+        let y = (y0 as f32 + (y1 - y0) as f32 * ratio).round() as i32;
+        for offset_y in -1..=1 {
+            for offset_x in -1..=1 {
+                let px = x + offset_x;
+                let py = y + offset_y;
+                if px >= 0 && py >= 0 && px < image.width() as i32 && py < image.height() as i32 {
+                    image.put_pixel(px as u32, py as u32, color);
+                }
+            }
+        }
+    }
+}
+
+fn canvas_to_png(image: &image::RgbaImage) -> Result<Vec<u8>> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image.clone()).write_to(&mut bytes, image::ImageFormat::Png)?;
+    Ok(bytes.into_inner())
 }
 
 fn push_block(
@@ -576,6 +919,7 @@ fn normalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     #[test]
     fn maps_declared_chinese_fonts_to_one_bounded_fallback() {
@@ -657,6 +1001,50 @@ mod tests {
         assert!(names.iter().any(|name| name == "Times New Roman"));
         assert!(names.iter().any(|name| name == "宋体"));
         assert!(names.iter().any(|name| name == "微软雅黑"));
+        Ok(())
+    }
+
+    #[test]
+    fn maps_table_text_when_bookmark_markers_shift_source_paths() -> Result<()> {
+        let filename = "七上Starter Unit 1 听说测试题（2026新题型）.docx";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/documents")
+            .join(filename);
+        let parsed = super::super::parse(
+            &path,
+            filename.to_owned(),
+            wordtts_protocol::SourceFormat::Docx,
+        )?;
+        let review = parsed.manuscript.review.context("试卷未生成核对数据")?;
+        let table = review
+            .figures
+            .iter()
+            .find(|figure| {
+                figure.source.first == 125
+                    && matches!(figure.content, ReviewFigureContent::Table { .. })
+            })
+            .context("未找到 Peter 信息记录表")?;
+        let render = review.render.as_ref().context("缺少页面布局")?;
+        let blocks = render
+            .pages
+            .iter()
+            .flat_map(|page| &page.blocks)
+            .filter(|block| table.source.contains(block.paragraph))
+            .collect::<Vec<_>>();
+        let paragraphs = blocks
+            .iter()
+            .map(|block| block.paragraph)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(paragraphs, (125..=132).collect());
+        let top = blocks
+            .iter()
+            .map(|block| block.y)
+            .fold(f32::INFINITY, f32::min);
+        let bottom = blocks
+            .iter()
+            .map(|block| block.y + block.height)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(bottom - top >= 140., "表格裁图高度不足：{}pt", bottom - top);
         Ok(())
     }
 }

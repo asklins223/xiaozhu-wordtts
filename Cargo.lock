@@ -8848,9 +8848,10 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wordtts-desktop"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
+ "chrono",
  "directories",
  "gpui-ce",
  "gpui_ce_platform",
@@ -8878,7 +8879,7 @@ dependencies = [
 
 [[package]]
 name = "wordtts-protocol"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "directories",
  "serde",
@@ -8888,13 +8889,14 @@ dependencies = [
 
 [[package]]
 name = "wordtts-server"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "block2 0.6.2",
  "calamine",
+ "chrono",
  "flate2",
  "futures-util",
  "hound",
@@ -8915,6 +8917,7 @@ dependencies = [
  "rdocx",
  "rdocx-layout",
  "regex",
+ "resvg",
  "rmcp",
  "roxmltree 0.20.0",
  "rusty_mp3",
@@ -8940,7 +8943,7 @@ dependencies = [
 
 [[package]]
 name = "wordtts-setup"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "gpui-ce",

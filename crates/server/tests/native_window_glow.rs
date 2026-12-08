@@ -1,5 +1,5 @@
 #![cfg(target_os = "macos")]
-//! macOS 原生窗口光效验收（默认 ignored，真实 GUI）。
+//! macOS 原生窗口状态标识验收（默认 ignored，真实 GUI）。
 //!
 //! 前置：`--overlay-glow` 已接线；浏览器是正常带标签栏窗口；本地 `file://`
 //! 页面，运行不联网。运行：
@@ -34,8 +34,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use objc2::{msg_send, runtime::Bool};
-use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
@@ -242,7 +240,7 @@ fn browser_executable() -> Result<PathBuf> {
     }
 }
 
-// ---- 光效子进程：stdin 协议 + stdout 状态 ----
+// ---- 状态标识子进程：stdin 协议 + stdout 状态 ----
 
 struct Overlay {
     child: Child,
@@ -263,8 +261,8 @@ impl Overlay {
             .stderr(Stdio::inherit())
             .spawn()
             .context("无法启动 --overlay-glow 子进程")?;
-        let stdin = child.stdin.take().context("光效子进程缺少 stdin")?;
-        let stdout = child.stdout.take().context("光效子进程缺少 stdout")?;
+        let stdin = child.stdin.take().context("状态标识子进程缺少 stdin")?;
+        let stdout = child.stdout.take().context("状态标识子进程缺少 stdout")?;
         let (sender, markers) = channel();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -273,7 +271,7 @@ impl Overlay {
                     "visible" => "visible",
                     "hidden" => "hidden",
                     other => {
-                        eprintln!("光效子进程输出了未知状态行：{other:?}");
+                        eprintln!("状态标识子进程输出了未知状态行：{other:?}");
                         continue;
                     }
                 };
@@ -294,7 +292,7 @@ impl Overlay {
     }
 
     fn send(&mut self, line: &str) -> Result<()> {
-        let stdin = self.stdin.as_mut().context("光效子进程 stdin 已关闭")?;
+        let stdin = self.stdin.as_mut().context("状态标识子进程 stdin 已关闭")?;
         writeln!(stdin, "{line}")?;
         stdin.flush()?;
         Ok(())
@@ -309,7 +307,7 @@ impl Overlay {
                 Err(TryRecvError::Empty) if Instant::now() < deadline => thread::sleep(POLL),
                 Err(TryRecvError::Empty) => bail!("等待 stdout {expected} 超时"),
                 Err(TryRecvError::Disconnected) => bail!(
-                    "光效子进程提前退出：未收到 {expected}；\
+                    "状态标识子进程提前退出：未收到 {expected}；\
                      确认 --overlay-glow 已接线并在 tokio 之前的主线程运行"
                 ),
             }
@@ -322,7 +320,9 @@ impl Overlay {
 
     fn wait_exit(&mut self, timeout: Duration) -> Result<ExitStatus> {
         let child = &mut self.child;
-        wait_until("光效子进程退出", timeout, || Ok(child.try_wait()?))
+        wait_until("状态标识子进程退出", timeout, || {
+            Ok(child.try_wait()?)
+        })
     }
 }
 
@@ -359,7 +359,7 @@ fn wait_browser(pid: i64) -> Result<Target> {
         match windows.len() {
             0 => Ok(None),
             1 => Ok(windows.into_iter().next()),
-            count => bail!("浏览器有 {count} 个可见主窗口，光效按设计降级；测试需要单窗口"),
+            count => bail!("浏览器有 {count} 个可见主窗口，状态标识按设计降级；测试需要单窗口"),
         }
     })
 }
@@ -367,7 +367,7 @@ fn wait_browser(pid: i64) -> Result<Target> {
 fn show_and_wait(overlay: &mut Overlay, browser: &Target) -> Result<Target> {
     overlay.send("show")?;
     let overlay_pid = overlay.pid();
-    let panel = wait_until("光效面板出现", GLOW_TIMEOUT, || {
+    let panel = wait_until("状态标识面板出现", GLOW_TIMEOUT, || {
         let Some(panel) = panel_of(overlay_pid)? else {
             return Ok(None);
         };
@@ -379,13 +379,13 @@ fn show_and_wait(overlay: &mut Overlay, browser: &Target) -> Result<Target> {
 }
 
 fn wait_hidden(overlay_pid: i64) -> Result<()> {
-    wait_until("光效隐藏", Duration::from_secs(5), || {
+    wait_until("状态标识隐藏", Duration::from_secs(5), || {
         Ok(panel_of(overlay_pid)?.is_none().then_some(()))
     })
 }
 
 fn wait_glow_above(panel: &Target, browser: &Target) -> Result<()> {
-    wait_until("光效贴靠层序", Duration::from_secs(3), || {
+    wait_until("状态标识贴靠层序", Duration::from_secs(3), || {
         let windows = layer0_windows()?;
         let panel_index = windows
             .iter()
@@ -416,7 +416,7 @@ fn assert_no_side_effects(front: &str, mouse: CGPoint, stage: &str) -> Result<()
     Ok(())
 }
 
-fn capture_curtain(browser: &Target, panel: &Target, directory: &Path) -> Result<()> {
+fn capture_control_badge(browser: &Target, panel: &Target, directory: &Path) -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let capture = |window: &Target, filename: &str| -> Result<image::RgbaImage> {
         let path = temporary.path().join(filename);
@@ -433,72 +433,40 @@ fn capture_curtain(browser: &Target, panel: &Target, directory: &Path) -> Result
     };
 
     let browser_image = capture(browser, "browser.png")?;
-    let curtain = capture(panel, "curtain.png")?;
+    let overlay = capture(panel, "control-badge.png")?;
     ensure!(
-        curtain.width() > browser_image.width() && curtain.height() > browser_image.height(),
-        "光幕应包住整个浏览器窗口"
+        overlay.width() > browser_image.width() && overlay.height() > browser_image.height(),
+        "状态标识窗口应覆盖浏览器边界并留出对齐余量"
     );
-    let inset_x = (curtain.width() - browser_image.width()) / 2;
-    let inset_y = (curtain.height() - browser_image.height()) / 2;
-    let across_toolbar = (inset_y as f64 * 64.0 / GLOW_MARGIN).round() as u32;
-    let across_side = (inset_x as f64 * 64.0 / GLOW_MARGIN).round() as u32;
-    let (center_x, center_y) = (curtain.width() / 2, curtain.height() / 2);
-    let edges = [
-        (center_x, inset_y + across_toolbar),
-        (center_x, curtain.height() - inset_y - across_toolbar),
-        (inset_x + across_side, center_y),
-        (curtain.width() - inset_x - across_side, center_y),
+    let inset_x = (overlay.width() - browser_image.width()) / 2;
+    let inset_y = (overlay.height() - browser_image.height()) / 2;
+    let (center_x, center_y) = (overlay.width() / 2, overlay.height() / 2);
+    let transparent = [
+        (0, 0),
+        (overlay.width() - 1, 0),
+        (0, overlay.height() - 1),
+        (overlay.width() - 1, overlay.height() - 1),
+        (center_x, center_y),
+        (center_x, inset_y),
+        (inset_x, center_y),
+        (overlay.width() - inset_x - 1, center_y),
     ];
-    for (x, y) in edges {
+    for (x, y) in transparent {
         ensure!(
-            curtain.get_pixel(x, y).0[3] >= 16,
-            "光幕没有覆盖到边缘内侧 ({x}, {y})"
+            overlay.get_pixel(x, y).0[3] <= 4,
+            "控制状态标识窗口不应在标识外绘制内容 ({x}, {y})"
         );
     }
-    ensure!(
-        curtain.get_pixel(center_x, center_y).0[3] <= 4,
-        "窗口中央应保持透明"
-    );
     let scale = f64::from(inset_y) / GLOW_MARGIN;
-    let badge_y = curtain.height() - inset_y - (36.0 * scale).round() as u32;
+    let badge_y = overlay.height() - inset_y - (36.0 * scale).round() as u32;
     let badge_x = center_x - (55.0 * scale).round() as u32;
-    let badge_background = curtain.get_pixel(badge_x, badge_y);
+    let badge_background = overlay.get_pixel(badge_x, badge_y);
     ensure!(
         badge_background.0[3] >= 225 && badge_background.0[0] < 100,
         "浏览器底部中央应显示深色控制状态条"
     );
 
-    let reduced: Bool = unsafe {
-        msg_send![
-            &*NSWorkspace::sharedWorkspace(),
-            accessibilityDisplayShouldReduceMotion
-        ]
-    };
-    let peak = if !reduced.as_bool() {
-        thread::sleep(Duration::from_millis(1450));
-        let peak = capture(panel, "peak.png")?;
-        thread::sleep(Duration::from_millis(2450));
-        let faded = capture(panel, "faded.png")?;
-        let brightness = |frame: &image::RgbaImage| edges.map(|(x, y)| frame.get_pixel(x, y).0[3]);
-        let start = brightness(&curtain);
-        let high = brightness(&peak);
-        let finish = brightness(&faded);
-        ensure!(
-            (0..4).all(|edge| high[edge] >= start[edge] + 12 && high[edge] >= finish[edge] + 12),
-            "四边应该一起亮起再暗下：{start:?} → {high:?} → {finish:?}"
-        );
-        let badge_alpha = |frame: &image::RgbaImage| frame.get_pixel(badge_x, badge_y).0[3];
-        ensure!(
-            badge_alpha(&peak).abs_diff(badge_alpha(&curtain)) <= 5,
-            "状态条不随光幕呼吸"
-        );
-        eprintln!("四边同步呼吸：{start:?} → {high:?} → {finish:?}");
-        Some(peak)
-    } else {
-        None
-    };
-
-    let mut preview = image::RgbaImage::new(curtain.width(), curtain.height());
+    let mut preview = image::RgbaImage::new(overlay.width(), overlay.height());
     image::imageops::overlay(
         &mut preview,
         &browser_image,
@@ -506,13 +474,8 @@ fn capture_curtain(browser: &Target, panel: &Target, directory: &Path) -> Result
         i64::from(inset_y),
     );
     fs::create_dir_all(directory)?;
-    for (frame, name) in std::iter::once((curtain, "browser-window-curtain.png"))
-        .chain(peak.map(|peak| (peak, "browser-window-curtain-bright.png")))
-    {
-        let mut composed = preview.clone();
-        image::imageops::overlay(&mut composed, &frame, 0, 0);
-        composed.save(directory.join(name))?;
-    }
+    image::imageops::overlay(&mut preview, &overlay, 0, 0);
+    preview.save(directory.join("browser-window-control-badge.png"))?;
     Ok(())
 }
 
@@ -549,12 +512,12 @@ fn native_window_glow_lifecycle() -> Result<()> {
     thread::sleep(Duration::from_millis(300));
     ensure!(
         panel_of(overlay_pid)?.is_none(),
-        "光效子进程在 show 之前就出现了窗口"
+        "状态标识子进程在 show 之前就出现了窗口"
     );
     match overlay.markers.try_recv() {
         Err(TryRecvError::Empty) => {}
         Ok(marker) => bail!("默认隐藏却收到状态 {marker}"),
-        Err(TryRecvError::Disconnected) => bail!("光效子进程 stdout 提前关闭"),
+        Err(TryRecvError::Disconnected) => bail!("状态标识子进程 stdout 提前关闭"),
     }
 
     // show：stdout visible 与元数据同时成立。
@@ -563,7 +526,7 @@ fn native_window_glow_lifecycle() -> Result<()> {
     thread::sleep(Duration::from_millis(300));
     assert_no_side_effects(&front_before, mouse_before, "show 后")?;
     if let Some(directory) = std::env::var_os("WORDTTS_GLOW_CAPTURE_DIR") {
-        capture_curtain(&browser, &panel, Path::new(&directory))?;
+        capture_control_badge(&browser, &panel, Path::new(&directory))?;
     }
 
     // hide：stdout hidden + 面板消失 + 浏览器仍在。
@@ -585,7 +548,10 @@ fn native_window_glow_lifecycle() -> Result<()> {
     // quit：子进程 0 退出、窗口消失。
     overlay.send("quit")?;
     let status = overlay.wait_exit(EXIT_TIMEOUT)?;
-    ensure!(status.success(), "quit 后光效子进程退出码异常：{status}");
+    ensure!(
+        status.success(),
+        "quit 后状态标识子进程退出码异常：{status}"
+    );
     wait_hidden(overlay_pid)?;
     assert_no_side_effects(&front_before, mouse_before, "quit 后")?;
 
@@ -595,7 +561,7 @@ fn native_window_glow_lifecycle() -> Result<()> {
     show_and_wait(&mut eof_overlay, &browser)?;
     eof_overlay.close_stdin();
     let status = eof_overlay.wait_exit(EXIT_TIMEOUT)?;
-    ensure!(status.success(), "EOF 后光效子进程退出码异常：{status}");
+    ensure!(status.success(), "EOF 后状态标识子进程退出码异常：{status}");
     wait_hidden(eof_pid)?;
     assert_no_side_effects(&front_before, mouse_before, "EOF 后")?;
 

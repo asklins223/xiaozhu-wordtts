@@ -9,11 +9,12 @@ use anyhow::{Context, Result, bail, ensure};
 use wordtts_protocol::{Job, ReviewEntry, ReviewGroup};
 
 use super::super::audio::{
-    ensure_input as audio_ensure_input, region_at as audio_region_at, rendered as audio_rendered,
+    clear_existing as audio_clear_existing, ensure_input as audio_ensure_input,
+    region as audio_region, region_at as audio_region_at, rendered as audio_rendered,
 };
 use super::super::{
     card_expression, fill_answer_fields, fill_editor_in_scope, fill_labeled_editor_occurrence,
-    fill_score_fields, labeled_editor, labeled_input, wait_for_expression,
+    fill_score_fields, labeled_editor, labeled_input, platform_text, wait_for_expression,
 };
 use super::{
     KIND, Target, audio_timeout, card_stem, ensure_section_cards, expect_number, expect_text,
@@ -143,9 +144,13 @@ fn fill_question(
         "第{number}题缺少录音题卡片"
     );
     fill_listening(page, store, job, entry, index, &number)?;
+    for label in ["题干音频", "答案解析音频"] {
+        let region = audio_region(&card, label);
+        audio_clear_existing(page, &region, &format!("第{number}题“{label}”"))?;
+    }
     fill_editor_in_scope(page, &card, "题干", &card_stem(entry, false))?;
     fill_answer_fields(page, entry, &card, &number)?;
-    fill_score_fields(page, entry, &card, false)
+    fill_score_fields(page, entry, &card, entry.answer_seconds)
 }
 
 fn fill_listening(
@@ -170,7 +175,12 @@ fn fill_listening(
         .iter()
         .find(|segment| segment.id == material.segment_id)
         .context("听力材料缺少正文")?;
-    fill_labeled_editor_occurrence(page, "听力原文", index, &segment.text)?;
+    fill_labeled_editor_occurrence(
+        page,
+        "听力原文",
+        index,
+        platform_text(&segment.text).as_ref(),
+    )?;
     let audio = store.clip_path(job, material.segment_id);
     let region = audio_region_at("document", "原文音频", index);
     ensure!(
@@ -223,7 +233,7 @@ fn verify_question(
         expect_text(
             page,
             &labeled_editor("听力原文", index),
-            &segment.text,
+            platform_text(&segment.text).as_ref(),
             "听力原文",
         )?;
         // 与武汉分节一致：保存后只核对文稿能指定的值，音频文件名不做断言。

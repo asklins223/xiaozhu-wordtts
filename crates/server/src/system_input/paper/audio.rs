@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::thread;
 
 use crate::browser::Page;
@@ -21,6 +21,26 @@ pub(super) fn timeout() -> Duration {
     } else {
         Duration::from_secs(20)
     }
+}
+
+/// Clear an existing optional audio using the control owned by that field.
+/// The legacy page adapter always removed stale question and answer-analysis
+/// audio before saving, even when the current document did not provide audio
+/// for those fields.
+pub(super) fn clear_existing(page: &mut Page<'_>, region: &str, description: &str) -> Result<()> {
+    let delete = format!(
+        r#"(() => {{ const region = ({region}); if (!region) return null; const visible = el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; }}; return Array.from(region.querySelectorAll('.deleteBtn img')).find(visible) || null; }})()"#
+    );
+    if page.eval(&format!("!!({delete})"))?.as_bool() != Some(true) {
+        return Ok(());
+    }
+    page.click_expression(&delete)
+        .with_context(|| format!("{description}清除已有音频失败"))?;
+    let cleared = format!(
+        r#"(() => {{ const region = ({region}); if (!region) return true; const visible = el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; }}; return !Array.from(region.querySelectorAll('.deleteBtn img')).some(visible); }})()"#
+    );
+    super::wait_for_expression(page, &cleared, Duration::from_secs(15))
+        .with_context(|| format!("{description}清除已有音频后页面仍显示旧文件"))
 }
 
 /// 指定作用域内第一个标签对应的音频区域；找不到时为 null。

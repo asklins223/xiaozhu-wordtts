@@ -14,13 +14,14 @@ use serde_json::Value;
 use wordtts_protocol::{Job, ReviewEntry, ReviewGroup};
 
 use super::audio::{
-    ensure_input as audio_ensure_input, region as audio_region, rendered as audio_rendered,
+    clear_existing as audio_clear_existing, ensure_input as audio_ensure_input,
+    region as audio_region, rendered as audio_rendered,
 };
 use super::verify::{expect_number, expect_text, verify_card};
 use super::{
     card_expression, fill_answer_fields, fill_editor_in_scope, fill_figure_fields,
-    fill_score_fields, labeled_editor_in_scope, labeled_file_in_scope, labeled_input_in_scope,
-    saved_image, wait_for_expression,
+    fill_score_fields, labeled_editor_in_scope, labeled_input_in_scope, platform_text, saved_image,
+    wait_for_expression,
 };
 use crate::browser::Page;
 use crate::store::Store;
@@ -161,8 +162,13 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                     .iter()
                     .find(|segment| segment.id == material.segment_id)
                     .context("听力材料缺少正文")?;
-                expect_text(page, &editor, &segment.text, "听力原文")
-                    .with_context(|| format!("第 {number} 题"))?;
+                expect_text(
+                    page,
+                    &editor,
+                    platform_text(&segment.text).as_ref(),
+                    "听力原文",
+                )
+                .with_context(|| format!("第 {number} 题"))?;
                 // 旧版保存后没有内容回读；重新打开时只核对文稿能指定的值。
                 // 音频文件名/预览没有可靠的持久化证据，不做断言。
                 if let Some(plays) = material.plays {
@@ -574,13 +580,17 @@ fn fill_question(
         "第{number}题无法定位题目页"
     );
     fill_listening(page, store, job, entry, &scope, &number)?;
+    for label in ["题干音频", "答案解析音频"] {
+        let region = audio_region(&card, label);
+        audio_clear_existing(page, &region, &format!("第{number}题“{label}”"))?;
+    }
     if second {
         fill_screen_question(page, entry, &scope, &number)?;
     }
     fill_editor_in_scope(page, &card, "题干", &card_stem(entry, second))?;
     fill_answer_fields(page, entry, &card, &number)?;
     fill_figure_fields(page, store, job, &entry.figure_ids, &scope, &number)?;
-    fill_score_fields(page, entry, &card, false)
+    fill_score_fields(page, entry, &card, entry.answer_seconds)
 }
 
 fn fill_listening(
@@ -608,7 +618,7 @@ fn fill_listening(
         .iter()
         .find(|segment| segment.id == material.segment_id)
         .context("听力材料缺少正文")?;
-    page.fill_expression(&editor, &segment.text)?;
+    page.fill_expression(&editor, platform_text(&segment.text).as_ref())?;
     let audio = store.clip_path(job, material.segment_id);
     // 旧版只承认本题“原文音频”字段自己的 .examAudioContent：上传后必须
     // 在该字段的 .showNameContent 看到本次文件名；没有文件名显示时才接受
@@ -672,11 +682,8 @@ fn fill_screen_question(
         "题目指导文字",
         &screen_question(&entry.prompt),
     )?;
-    let audio = labeled_file_in_scope(&guidance, &["题目指导文字音频"]);
-    if page.eval(&format!("!!({audio})"))?.as_bool() == Some(true) {
-        page.set_files_expression(&audio, &[])?;
-    }
-    Ok(())
+    let audio = audio_region(&guidance, "题目指导文字音频");
+    audio_clear_existing(page, &audio, &format!("第{number}题“题目指导文字音频”"))
 }
 
 fn screen_question_scope(page: &mut Page<'_>, scope: &str) -> Result<Option<String>> {
@@ -726,18 +733,23 @@ fn card_stem(entry: &ReviewEntry, second: bool) -> String {
         let joined = entry
             .options
             .iter()
-            .map(|option| option.text.trim())
+            // The legacy parser kept the ★ delimiter at the start of every
+            // response choice when it joined the choices into the card stem.
+            // The Rust source parser removes that delimiter while building
+            // ReviewOption, so restore it here for the platform field only.
+            .map(|option| format!("★ {}", option.text.trim()))
             .collect::<Vec<_>>()
             .join(" ");
         if !joined.is_empty() {
             return joined;
         }
     }
-    entry.prompt.clone()
+    platform_text(&entry.prompt).into_owned()
 }
 
 fn screen_question(prompt: &str) -> String {
-    let trimmed = prompt.trim();
+    let cleaned = platform_text(prompt);
+    let trimmed = cleaned.trim();
     let clean = ['：', ':']
         .iter()
         .filter_map(|colon| trimmed.split_once(*colon))
@@ -898,7 +910,7 @@ mod tests {
         };
         assert_eq!(
             card_stem(&entry, false),
-            "Yes, I do. No problem. That's right."
+            "★ Yes, I do. ★ No problem. ★ That's right."
         );
         assert_eq!(card_stem(&entry, true), "");
     }

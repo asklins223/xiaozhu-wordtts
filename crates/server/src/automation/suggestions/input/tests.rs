@@ -137,7 +137,43 @@ fn whole_paper_duration_requires_explicit_evidence_or_a_saved_value() -> Result<
     let SystemInputConfig::Paper(config) = result.config else {
         panic!("expected paper");
     };
-    assert_eq!(config.answer_time_minutes, 0);
+    assert_eq!(config.answer_time_minutes, 30);
+    Ok(())
+}
+
+#[test]
+fn paper_defaults_and_document_facts_fill_uncertain_fields() -> Result<()> {
+    let groups = [
+        ("模仿朗读", PaperSection::Imitation),
+        ("信息获取", PaperSection::InfoAcquisition),
+    ]
+    .into_iter()
+    .map(|(title, section)| ReviewGroup {
+        paper_section: Some(section),
+        entries: vec![ReviewEntry::default()],
+        ..ReviewGroup::named(title, None)
+    })
+    .collect();
+    let source = job(
+        "佛山七上U6（综合）",
+        ReviewKind::Paper,
+        vec![ReviewGroup {
+            groups,
+            ..ReviewGroup::named("整卷", None)
+        }],
+    );
+    let result = paper(&source, None, false, paper_options::options()?, None, None)?;
+    let SystemInputConfig::Paper(config) = result.config else {
+        panic!("expected paper");
+    };
+    assert_eq!(config.category, PaperCategory::ListeningExam);
+    assert_eq!(config.year, current_year());
+    assert_eq!(config.answer_time_minutes, 30);
+    assert_eq!(config.province_label, "广东省");
+    assert_eq!(config.city_label, "佛山市");
+    assert_eq!(config.grade_label, "七年级");
+    assert_eq!(config.paper_type_label.as_deref(), Some("单元测试题"));
+    assert_ne!(result.waiting.as_deref(), Some("请确认试卷分类后继续"));
     Ok(())
 }
 

@@ -126,11 +126,73 @@ fn control_expression(labels: &[&str], scope: Option<&str>) -> Result<String> {
             const scopeRoot = ({scope});
             if (!scopeRoot) return null;
             const wanted = new Set({labels}.map(norm));
+            const unavailable = el => el.disabled || el.closest(':disabled,[aria-disabled="true"],[data-disabled="true"]');
             const controls = Array.from(scopeRoot.querySelectorAll('button,[role="button"],[data-speaker-id],.cursor-pointer')).filter(visible);
-            return controls.find(el => !el.closest('.ssml-editor') && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+            return controls.find(el => !el.closest('.ssml-editor') && !unavailable(el)
                 && [el.innerText, el.getAttribute('aria-label'), el.title].some(label => wanted.has(norm(label)))) || null;
         }})()"#
     ))
+}
+
+fn generate_button_expression() -> &'static str {
+    r#"(() => {
+        const visible = el => {
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+        };
+        const norm = value => String(value || '').replace(/\s+/g, '').toLowerCase();
+        const buttons = Array.from(document.querySelectorAll('button')).filter(visible);
+        return buttons.find(button => [button.innerText, button.getAttribute('aria-label'), button.title]
+            .some(label => norm(label).includes('生成音频')))
+            || buttons.find(button => button.classList.contains('bg-blue-600'))
+            || null;
+    })()"#
+}
+
+fn generate_button_state_expression(button: &str) -> String {
+    format!(
+        r#"(() => {{
+            const el = ({button});
+            const style = el ? getComputedStyle(el) : null;
+            const rect = el?.getBoundingClientRect();
+            const blocker = el?.closest(':disabled,[aria-disabled="true"],[data-disabled="true"]');
+            return {{
+                found: !!el,
+                ready: !!el && el.isConnected && rect.width > 0 && rect.height > 0
+                    && style.visibility !== 'hidden' && !el.disabled && !blocker,
+                text: el?.innerText || '',
+                disabled: !!el?.disabled,
+                ariaDisabled: el?.getAttribute('aria-disabled') || '',
+                dataDisabled: el?.getAttribute('data-disabled') || '',
+                classes: String(el?.className || ''),
+                blocker: blocker ? `${{blocker.tagName.toLowerCase()}}.${{String(blocker.className || '').replace(/\s+/g, '.')}}` : '',
+                visibility: style?.visibility || '',
+                pointerEvents: style?.pointerEvents || ''
+            }};
+        }})()"#
+    )
+}
+
+fn wait_for_generate_button(
+    page: &mut Page<'_>,
+    active: &dyn Fn() -> Result<bool>,
+) -> Result<String> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const INTERVAL: Duration = Duration::from_millis(100);
+    let button = generate_button_expression();
+    let state = generate_button_state_expression(button);
+    let started = Instant::now();
+    loop {
+        ensure!(active()?, "已停止生成");
+        let current = page.eval(&state)?;
+        if current["ready"].as_bool() == Some(true) {
+            return Ok(button.to_owned());
+        }
+        if started.elapsed() >= TIMEOUT {
+            bail!("讯飞生成音频按钮等待超时，页面状态：{current}");
+        }
+        thread::sleep(INTERVAL);
+    }
 }
 
 fn selection_expression(first: usize, last: usize, caret_at_end: bool) -> String {
@@ -664,13 +726,8 @@ pub(crate) fn prepare_and_submit(
         );
     }
     ensure!(active()?, "已停止生成");
-    let generate = control_expression(&["生成音频"], None)?;
-    wait_until(
-        || Ok(page.eval(&format!("!!({generate})"))?.as_bool() == Some(true)),
-        Duration::from_secs(5),
-        Duration::from_millis(100),
-        "讯飞生成音频按钮尚未就绪",
-    )?;
+    progress(0.71, "正在等待讯飞生成按钮可用".into());
+    let generate = wait_for_generate_button(page, active)?;
     page.click_with_boundary(&generate, |page| {
         ensure!(active()?, "已停止生成");
         page.clear_events();

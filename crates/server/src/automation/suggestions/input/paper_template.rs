@@ -5,14 +5,17 @@ use wordtts_protocol::{
     PaperTemplateCatalog, PaperTemplateReview, ReviewKind, lexue_label_key,
 };
 
+use super::{Answer, Decider, Task};
+use crate::error::ServiceError;
 use crate::source::paper_template_section;
 
 pub(super) struct TemplateChoices<'a> {
     pub(super) choices: Vec<&'a PaperChoice>,
     pub(super) outcome: TemplateMatch<'a>,
-    confirmed_structure: bool,
+    pub(super) confirmed_structure: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum TemplateMatch<'a> {
     Verified(&'a PaperChoice),
     Review(&'static str),
@@ -94,19 +97,67 @@ pub(in crate::automation) fn review(
     job: &Job,
     catalog: &PaperTemplateCatalog,
     config: &PaperConfig,
-) -> PaperTemplateReview {
+    decider: Option<&dyn Decider>,
+) -> Result<PaperTemplateReview, ServiceError> {
     let selection = for_manuscript(job, catalog, config);
-    PaperTemplateReview {
+    let recommended = match selection.outcome {
+        TemplateMatch::Verified(choice) => Some(choice.clone()),
+        TemplateMatch::Review(_) if selection.confirmed_structure => {
+            resolve_ambiguous(job, config, &selection.choices, decider)?.cloned()
+        }
+        _ => None,
+    };
+    Ok(PaperTemplateReview {
         catalog_synced_at: catalog.synced_at,
         matching: if selection.confirmed_structure {
             selection.choices.into_iter().cloned().collect()
         } else {
             Vec::new()
         },
-        recommended: match selection.outcome {
-            TemplateMatch::Verified(choice) => Some(choice.clone()),
-            _ => None,
-        },
+        recommended,
+    })
+}
+
+pub(super) fn resolve_ambiguous<'a>(
+    job: &Job,
+    config: &PaperConfig,
+    candidates: &[&'a PaperChoice],
+    decider: Option<&dyn Decider>,
+) -> Result<Option<&'a PaperChoice>, ServiceError> {
+    let Some(decider) = decider.filter(|_| (2..=8).contains(&candidates.len())) else {
+        return Ok(None);
+    };
+    let labels = candidates
+        .iter()
+        .map(|choice| choice.label.as_str())
+        .collect::<Vec<_>>();
+    let sections = job
+        .manuscript
+        .review
+        .iter()
+        .flat_map(|review| &review.groups)
+        .flat_map(|suite| &suite.groups)
+        .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
+        .map(|group| group.title.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    let evidence = format!(
+        "文稿标题：{}；文件名：{}；地区：{} {}；年级：{} {}；识别题型：{}",
+        job.manuscript.title,
+        job.manuscript.filename,
+        config.province_label,
+        config.city_label,
+        config.stage_label,
+        config.grade_label,
+        sections
+    );
+    match decider.choose(Task::PaperTemplate, &evidence, &labels, false) {
+        Ok(Answer::Option(index)) => Ok(candidates.get(index).copied()),
+        Ok(Answer::Unsure | Answer::Sync) => Ok(None),
+        Err(error) => {
+            eprintln!("本机模型未能选择乐学模板，保留模板候选：{error}");
+            Ok(None)
+        }
     }
 }
 

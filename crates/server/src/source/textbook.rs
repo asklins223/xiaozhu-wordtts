@@ -5,7 +5,7 @@ use anyhow::Result;
 use regex::Regex;
 use wordtts_protocol::{
     GROUP_DISCOURSE_READING, GROUP_SENTENCE_READING, ManuscriptReview, ReviewEntry, ReviewGroup,
-    ReviewKind, ReviewReading, SourceSpan, speaker_key, textbook_lesson_key,
+    ReviewKind, ReviewReading, SourceSpan, VoiceRole, speaker_key, textbook_lesson_key,
 };
 
 use super::Segments;
@@ -73,27 +73,30 @@ pub(super) fn parse(
     if !paragraphs.iter().any(|p| reading(&p.text).is_some()) {
         return Ok(None);
     }
-    let mut sections: Vec<(String, &[Paragraph])> = Vec::new();
+    let mut sections: Vec<(String, &[Paragraph], Option<Reading>)> = Vec::new();
     let mut first = usize::from(paragraphs.first().is_some_and(|p| {
         p.text == title && !is_section(p) && !is_unit_heading(p) && reading(&p.text).is_none()
     }));
     let mut name = "课文".to_owned();
     let mut current_unit: Option<&str> = None;
     let mut last_reading: Option<Reading> = None;
+    let mut inherited_reading: Option<Reading> = None;
     let mut seen_section_ab = false;
     for (index, p) in paragraphs.iter().enumerate().skip(first) {
         if let Some(kind) = reading(&p.text) {
             last_reading = Some(kind);
+            inherited_reading = None;
         }
         if is_unit_heading(p) {
             if index > first {
-                sections.push((name.clone(), &paragraphs[first..index]));
+                sections.push((name.clone(), &paragraphs[first..index], inherited_reading));
             }
             current_unit = Some(&p.text);
             last_reading = None;
             seen_section_ab = false;
             name = format!("{} / 课文", p.text);
             first = index + 1;
+            inherited_reading = None;
             continue;
         }
         // A section label inside an article can be the article's own title.
@@ -112,30 +115,41 @@ pub(super) fn parse(
                 has_payload |= translation(&next.text).is_none()
                     && next.text.chars().any(|c| c.is_ascii_alphabetic());
             }
+            // The legacy parser keeps the current non-discourse reading type
+            // across a formatted numbered Section heading. These headings
+            // split textbook records even when the new section omits another
+            // 「段落跟读」/「句子跟读」 marker.
+            let carry_reading = !has_reading
+                && has_payload
+                && p.heading_format
+                && NUMBERED_SECTION.is_match(p.text.trim())
+                && last_reading.is_some_and(|kind| kind != Reading::Discourse);
             // 旧版 Reading Plus 两种位置都算章节边界：后面紧跟新的跟读小标题，
             // 或跟在语篇跟读文章之后、自己直接带英文正文（不再重复小标题）。
             let boundary = has_reading
+                || carry_reading
                 || (is_reading_plus(p)
                     && seen_section_ab
                     && has_payload
                     && last_reading == Some(Reading::Discourse));
             if boundary {
                 if index > first {
-                    sections.push((name.clone(), &paragraphs[first..index]));
+                    sections.push((name.clone(), &paragraphs[first..index], inherited_reading));
                 }
                 name = match current_unit {
                     Some(unit) => format!("{unit} / {}", p.text),
                     None => p.text.clone(),
                 };
-                first = index;
-                last_reading = None;
+                first = index + usize::from(carry_reading);
+                inherited_reading = if carry_reading { last_reading } else { None };
+                last_reading = inherited_reading;
             }
         }
     }
-    sections.push((name, &paragraphs[first..]));
+    sections.push((name, &paragraphs[first..], inherited_reading));
     let mut chapters = Vec::new();
     let mut next_id = 0;
-    for (name, content) in sections {
+    for (name, content, inherited_kind) in sections {
         let Some(source) = span(content) else {
             continue;
         };
@@ -150,21 +164,30 @@ pub(super) fn parse(
             "readingplus" => "RP",
             _ => chapter_name,
         };
-        let mut sections: Vec<_> = content
+        let mut reading_sections: Vec<_> = content
             .iter()
             .enumerate()
-            .filter_map(|(index, p)| Some((index, reading(&p.text)?)))
+            .filter_map(|(index, p)| Some((index, reading(&p.text)?, true)))
             .collect();
-        // Reading Plus 章没有自己的跟读小标题时，整章按旧版规则归入语篇跟读。
-        if sections.is_empty() && prefix == "RP" && content.first().is_some_and(is_reading_plus) {
-            sections.push((0, Reading::Discourse));
+        if reading_sections.is_empty()
+            && let Some(kind) = inherited_kind
+        {
+            reading_sections.push((0, kind, false));
         }
-        for (index, (start, kind)) in sections.iter().copied().enumerate() {
-            let end = sections
+        // Reading Plus 章没有自己的跟读小标题时，整章按旧版规则归入语篇跟读。
+        if reading_sections.is_empty()
+            && prefix == "RP"
+            && content.first().is_some_and(is_reading_plus)
+        {
+            reading_sections.push((0, Reading::Discourse, true));
+        }
+        for (index, (start, kind, has_marker)) in reading_sections.iter().copied().enumerate() {
+            let end = reading_sections
                 .get(index + 1)
-                .map_or(content.len(), |(index, _)| *index);
-            let mut group = ReviewGroup::named(kind.title(), span(&content[start..end]));
-            let block = &content[start + 1..end];
+                .map_or(content.len(), |(index, _, _)| *index);
+            let block_start = start + usize::from(has_marker);
+            let mut group = ReviewGroup::named(kind.title(), span(&content[block_start..end]));
+            let block = &content[block_start..end];
             if matches!(kind, Reading::Discourse | Reading::Dialogue)
                 || block
                     .iter()
@@ -312,6 +335,33 @@ fn reading(text: &str) -> Option<Reading> {
     }
 }
 
+fn legacy_audio_prefix(prefix: &str) -> Option<String> {
+    match prefix {
+        "U" | "R" | "SA" | "SB" | "RP" => Some(prefix.to_owned()),
+        _ => {
+            let normalized = prefix.to_ascii_lowercase();
+            if normalized.contains("understanding") {
+                Some(String::from("U"))
+            } else if normalized.contains("reading plus") {
+                Some(String::from("RP"))
+            } else if normalized.contains("reading") {
+                Some(String::from("R"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn legacy_voice_role(prefix: &str, kind: Reading, article: usize) -> Option<VoiceRole> {
+    match (legacy_audio_prefix(prefix)?.as_str(), kind) {
+        ("U" | "R", Reading::Sentence | Reading::Paragraph) => Some(VoiceRole::Male),
+        ("U", Reading::Discourse) if article <= 1 => Some(VoiceRole::Male),
+        ("U" | "R", Reading::Discourse) => Some(VoiceRole::Female),
+        _ => None,
+    }
+}
+
 fn is_unit_heading(paragraph: &Paragraph) -> bool {
     let text = paragraph.text.trim();
     (UNIT_HEADING.is_match(text) || CHINESE_UNIT_HEADING.is_match(text))
@@ -441,6 +491,7 @@ fn entries(
     }
     let whole_turns = kind == Reading::Dialogue || CONVERSATION.is_match(scope);
     let section_format = matches!(prefix, "SA" | "SB" | "RP");
+    let legacy_prefix = legacy_audio_prefix(prefix);
     let named_turns = whole_turns
         || content
             .iter()
@@ -490,7 +541,7 @@ fn entries(
             // Conversation 的语篇按「SB语篇-C1-1」逐对话从 1 计数；
             // Understanding Idea/Reading for writing 才按篇章分组（U-语篇1-1）。
             let stem = if section_format {
-                match (kind, conversation) {
+                Some(match (kind, conversation) {
                     (Reading::Discourse, Some(number)) => {
                         conversation_track += 1;
                         format!("{prefix}语篇-C{number}-{conversation_track}")
@@ -503,16 +554,33 @@ fn entries(
                         *base += 1;
                         format!("{prefix}{}{base}", kind.label())
                     }
-                }
+                })
             } else {
                 let suffix = if article > 0 {
                     format!("{}{article}-{track}", kind.label())
                 } else {
                     format!("{}{}", kind.label(), item.number.map_or(track, usize::from))
                 };
-                format!("{prefix}-{suffix}")
+                legacy_prefix
+                    .as_ref()
+                    .map(|prefix| format!("{prefix}-{suffix}"))
             };
-            if let Some(mut material) = segments.material(&text, item.source, stem, None)? {
+            let category = match kind {
+                Reading::Sentence => "句子跟读",
+                Reading::Paragraph | Reading::Dialogue => "段落跟读",
+                Reading::Discourse => "语篇跟读",
+            };
+            if let Some(mut material) =
+                segments.legacy_material(&text, item.source, category, stem.as_deref(), None)?
+            {
+                if let Some(voice_role) = legacy_voice_role(prefix, kind, article)
+                    && let Some(segment) = segments
+                        .items
+                        .iter_mut()
+                        .find(|segment| segment.id == material.segment_id)
+                {
+                    segment.voice_role = Some(voice_role);
+                }
                 material.role = role;
                 materials.push(material);
             }
@@ -746,6 +814,7 @@ mod tests {
         let mut segments = Segments {
             items: Vec::new(),
             chars: 0,
+            ..Segments::default()
         };
         let review = parse(&paragraphs, "课文跟读-7上U5-U6", &mut segments)?.unwrap();
         assert_eq!(
@@ -777,6 +846,7 @@ mod tests {
         let mut segments = Segments {
             items: Vec::new(),
             chars: 0,
+            ..Segments::default()
         };
         let review = parse(&paragraphs, "课文跟读-7上U5-U6", &mut segments)?.unwrap();
         assert_eq!(review.groups[0].title, "Unit 5 / Understanding Idea");
