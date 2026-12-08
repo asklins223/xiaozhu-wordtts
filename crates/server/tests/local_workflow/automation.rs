@@ -46,6 +46,21 @@ fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
     let run = waiting.run.context("workflow was not saved")?;
     assert_eq!(run.blocker, Some(AutomationBlocker::Voices));
     assert!(run.message.unwrap().contains("确认音色"));
+
+    let choice = AutomationVoiceChoiceRequest {
+        id: Uuid::new_v4(),
+        field: "role.mr yan".into(),
+        before: None,
+        after: Some(XUNFEI_AMANDA.into()),
+    };
+    assert_eq!(
+        server
+            .post(&format!("{base}/voice-choice"), &choice)?
+            .status(),
+        StatusCode::OK
+    );
+    let cleared: AutomationState = json(server.get(&base)?)?;
+    assert_eq!(cleared.run.unwrap().blocker, None);
     Ok(())
 }
 
@@ -169,7 +184,9 @@ fn automation_resumes_verified_import_and_exports_choices_once() -> Result<()> {
             .is_some_and(|run| run.status == AutomationStatus::Waiting)
             .then_some(state))
     })?;
-    assert!(waiting.run.unwrap().message.unwrap().contains("教材分类"));
+    let waiting_run = waiting.run.clone().context("workflow was not saved")?;
+    assert_eq!(waiting_run.blocker, Some(AutomationBlocker::Input));
+    assert!(waiting_run.message.unwrap().contains("教材分类"));
     let SystemInputConfig::Textbook(mut config) = waiting.draft.context("missing draft")? else {
         bail!("expected a textbook draft");
     };
@@ -190,6 +207,8 @@ fn automation_resumes_verified_import_and_exports_choices_once() -> Result<()> {
                 .send_json(&manual)?,
         )?;
     }
+    let cleared: AutomationState = json(server.get(&base)?)?;
+    assert_eq!(cleared.run.unwrap().blocker, None);
     server.restart()?;
     let state: AutomationState = json(server.get(&base)?)?;
     assert_eq!(state.run.unwrap().id, run.id);

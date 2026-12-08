@@ -90,6 +90,7 @@ impl Desktop {
         let has_entry = self.document_entry_kind().is_some();
         let can_start = self.busy.is_none();
         let voice_blocked = self.workflow_voice_blocked();
+        let input_blocked = self.workflow_input_blocked();
         if self.workflow_review_available() {
             panel = panel.child(self.workflow_action(
                 "automation-review",
@@ -132,7 +133,11 @@ impl Desktop {
                 "automation-import-model",
                 "导入本机模型",
                 Icon::Gear,
-                palette.blue,
+                if input_blocked {
+                    palette.muted
+                } else {
+                    palette.blue
+                },
                 can_start,
                 palette,
                 cx,
@@ -142,7 +147,7 @@ impl Desktop {
                 },
             ));
         }
-        if needs_reconcile || can_configure {
+        if needs_reconcile || can_configure || input_blocked {
             panel = panel.child(self.workflow_action(
                 "automation-edit-input",
                 if needs_reconcile {
@@ -157,6 +162,8 @@ impl Desktop {
                 },
                 if needs_reconcile {
                     palette.warning
+                } else if input_blocked {
+                    palette.blue
                 } else {
                     palette.muted
                 },
@@ -196,7 +203,7 @@ impl Desktop {
                 "确认现有音频",
                 Icon::Waveform,
                 palette.muted,
-                can_start,
+                can_start && !self.workflow.command,
                 palette,
                 cx,
                 |this, _, cx| this.confirm_workflow_audio(cx),
@@ -213,7 +220,7 @@ impl Desktop {
                     "生成音频并录入乐学"
                 },
                 Icon::Arrow,
-                if voice_blocked {
+                if voice_blocked || input_blocked {
                     palette.muted
                 } else {
                     palette.blue

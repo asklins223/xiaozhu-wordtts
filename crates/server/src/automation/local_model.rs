@@ -140,14 +140,16 @@ pub(crate) fn translate(
     language: Language,
 ) -> Result<String, ServiceError> {
     let session = LocalModel::start(root)?;
-    let language = match language {
-        Language::Chinese => "简体中文",
-        Language::English => "英文",
+    // 两种指令在 74 组乐学真实课名上实测各占优一个方向：中译英用旧版指令
+    // （完全命中 16 对 13），英译中用续训指令（16 对 11）。
+    let prompt = match language {
+        Language::English => format!(
+            "把这条英语教材的课名译成英文。保留作品名和作者信息，只输出课名。\n课名：{source}"
+        ),
+        Language::Chinese => format!(
+            "把教材或读物课名翻译成简体中文。保留人物、数字和标点语气，只写译文。\n课名：{source}"
+        ),
     };
-    // 与模型训练时的课名翻译指令一致；改写措辞会改变译名取舍。
-    let prompt = format!(
-        "把这条英语教材的课名译成{language}。保留作品名和作者信息，只输出课名。\n课名：{source}"
-    );
     session
         .infer(&prompt, 72, None)
         .map(|content| {

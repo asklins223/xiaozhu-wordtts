@@ -534,10 +534,13 @@ impl Desktop {
             cx,
             move || client.accept(id, version),
             move |this, result, cx| {
+                // 切换任务会重置录入状态，这次确认不再写回，但必须释放自己占用的忙碌位。
+                if this.busy == Some("正在确认音频") {
+                    this.busy = None;
+                }
                 if this.system_input.revision != revision {
                     return;
                 }
-                this.busy = None;
                 match result {
                     Ok(job) => this.adopt(job, cx),
                     Err(error) => this.system_input.error = Some(error.to_string()),

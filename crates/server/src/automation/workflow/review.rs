@@ -7,14 +7,15 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use wordtts_protocol::{
-    AutomationApplyReview, AutomationReview, AutomationReviewCandidate, AutomationReviewKind,
-    AutomationReviewRequest, AutomationReviewRow, AutomationState, AutomationVoiceDraft,
-    GenerateRequest, Job, PaperChoice, SegmentEdit, Stage, SystemInputConfig, Voice, VoiceSettings,
+    AutomationApplyReview, AutomationBlocker, AutomationReview, AutomationReviewCandidate,
+    AutomationReviewKind, AutomationReviewRequest, AutomationReviewRow, AutomationState,
+    AutomationVoiceDraft, GenerateRequest, Job, PaperChoice, SegmentEdit, Stage, SystemInputConfig,
+    Voice, VoiceSettings,
 };
 
 use super::{
-    Action, Journal, catalog, catalog_context, journal, load, manual, record_decisions, save,
-    voice_context,
+    Action, Journal, catalog, catalog_context, clear_blocker, journal, load, manual,
+    record_decisions, save, voice_context,
 };
 use crate::automation::{local_model, model, suggestions};
 use crate::error::ServiceError;
@@ -296,6 +297,13 @@ async fn apply(
                 catalog: reference,
                 feedback,
                 shown_templates,
+            },
+        );
+        clear_blocker(
+            &mut journal,
+            match request.request.kind {
+                AutomationReviewKind::Voices => AutomationBlocker::Voices,
+                AutomationReviewKind::Input => AutomationBlocker::Input,
             },
         );
         save(store, id, &journal)?;

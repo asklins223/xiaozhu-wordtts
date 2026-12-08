@@ -341,10 +341,13 @@ impl Desktop {
             cx,
             move || client.accept(id, version),
             move |this, result, cx| {
+                // 切换任务后这次确认不再写回，但必须释放自己占用的忙碌位。
+                if this.busy == Some("正在确认音频") {
+                    this.busy = None;
+                }
                 if this.job.as_ref().is_none_or(|job| job.id != id) {
                     return;
                 }
-                this.busy = None;
                 match result {
                     Ok(job) => this.adopt(job, cx),
                     Err(error) => this.workflow.error = Some(error.to_string()),
@@ -571,6 +574,10 @@ impl Desktop {
                 match result {
                     Ok(_) => {
                         this.workflow.choices.pop_front();
+                        if this.workflow.choices.is_empty() {
+                            // 手动选择会在服务端解除对应的阻塞原因，重新读一次运行状态。
+                            this.observe_workflow(Duration::ZERO, cx);
+                        }
                         this.persist_choices(cx);
                     }
                     Err(error) => {

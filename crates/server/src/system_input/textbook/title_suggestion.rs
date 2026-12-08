@@ -113,6 +113,7 @@ fn resolve(
         || !valid_text(&title)
         || !has_language(translation, language)
         || numbers(body) != numbers(translation)
+        || degenerate(translation)
     {
         return Err(ServiceError::conflict(
             "无法保留课名中的文字或编号，请手动填写译名",
@@ -194,6 +195,26 @@ fn valid_text(text: &str) -> bool {
     !text.is_empty() && text.chars().count() <= 256 && !text.chars().any(char::is_control)
 }
 
+/// 小模型偶尔会把同一个字或词连续重复到失控，这类译稿不能当作参考。
+fn degenerate(text: &str) -> bool {
+    let mut run = 1;
+    for pair in text.chars().collect::<Vec<_>>().windows(2) {
+        run = if pair[0] == pair[1] { run + 1 } else { 1 };
+        if run > 8 {
+            return true;
+        }
+    }
+    let words: Vec<_> = text.split_whitespace().collect();
+    let mut run = 1;
+    for pair in words.windows(2) {
+        run = if pair[0] == pair[1] { run + 1 } else { 1 };
+        if run > 3 {
+            return true;
+        }
+    }
+    false
+}
+
 fn numbers(title: &str) -> Vec<String> {
     static NUMBER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[0-9]+(?:[:./-][0-9]+)*").unwrap());
@@ -208,4 +229,19 @@ fn numbers(title: &str) -> Vec<String> {
         .find_iter(&text)
         .map(|part| part.as_str().to_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_runaway_repetition_in_translations() {
+        assert!(!degenerate("The second Sunday of the pig"));
+        assert!(!degenerate("从“不可能”到“我能行”"));
+        assert!(degenerate(
+            "The brave returner (adapted from Ernest S. S. S. S. S.)"
+        ));
+        assert!(degenerate("啊啊啊啊啊啊啊啊啊啊"));
+    }
 }

@@ -27,6 +27,11 @@ impl Desktop {
             .is_some_and(|run| run.blocker == Some(AutomationBlocker::Voices))
     }
 
+    pub(super) fn workflow_input_blocked(&self) -> bool {
+        self.current_workflow_run()
+            .is_some_and(|run| run.blocker == Some(AutomationBlocker::Input))
+    }
+
     pub(super) fn workflow_mood(&self) -> OrbMood {
         let Some(job) = self.job.as_ref() else {
             return OrbMood::Standby;

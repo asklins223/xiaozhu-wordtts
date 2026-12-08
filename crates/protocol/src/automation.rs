@@ -55,6 +55,7 @@ impl AutomationStatus {
 #[serde(rename_all = "snake_case")]
 pub enum AutomationBlocker {
     Voices,
+    Input,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

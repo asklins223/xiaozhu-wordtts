@@ -427,6 +427,8 @@ async fn extensions_import_automation_model(
     tokio::fs::create_dir_all(&directory)
         .await
         .map_err(|error| ServiceError::internal(error.to_string()))?;
+    // 上次进程中断可能留下未完成的整份上传，一小时前的临时文件可以安全清理。
+    clean_stale_model_uploads(&directory).await;
     let staged = directory.join(format!("upload-{}.gguf", Uuid::new_v4().simple()));
     if let Err(error) = receive_model(request, &staged).await {
         let _ = tokio::fs::remove_file(&staged).await;
@@ -441,6 +443,28 @@ async fn extensions_import_automation_model(
         Ok(Json(extensions::status(&state.store)))
     })
     .await
+}
+
+async fn clean_stale_model_uploads(directory: &std::path::Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("upload-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .is_some_and(|modified| modified < cutoff);
+        if stale {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 async fn receive_model(request: Request, staged: &std::path::Path) -> Result<(), ServiceError> {

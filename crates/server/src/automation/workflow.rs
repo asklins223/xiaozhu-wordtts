@@ -81,6 +81,24 @@ fn save(store: &Store, id: Uuid, journal: &Journal) -> Result<(), ServiceError> 
     journal.save(store, id).map_err(ServiceError::internal)
 }
 
+/// 记录本次自动执行停在用户必须处理的那一步，桌面端据此给出直接动作。
+fn mark_blocker(store: &Store, id: Uuid, blocker: AutomationBlocker) -> Result<(), ServiceError> {
+    let _lock = store.automation_write.lock().unwrap();
+    let mut journal = load(store, id)?;
+    if let Some(run) = journal.state.run.as_mut() {
+        run.blocker = Some(blocker);
+    }
+    save(store, id, &journal)
+}
+
+fn clear_blocker(journal: &mut Journal, blocker: AutomationBlocker) {
+    if let Some(run) = journal.state.run.as_mut()
+        && run.blocker == Some(blocker)
+    {
+        run.blocker = None;
+    }
+}
+
 async fn start(
     State(state): State<StateData>,
     Path(id): Path<Uuid>,
@@ -266,6 +284,7 @@ async fn draft(
                 journal.state.paper_category_confirmed = true;
             }
             journal.state.draft = Some(request.config);
+            clear_blocker(&mut journal, AutomationBlocker::Input);
             journal.record(
                 request.id,
                 &job,
@@ -345,6 +364,7 @@ async fn voice_choice(
                     shown_templates: Vec::new(),
                 },
             );
+            clear_blocker(&mut journal, AutomationBlocker::Voices);
             save(store, id, &journal)?;
         }
         Ok(Json(()))
@@ -757,10 +777,14 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
             input
         }
         false => {
-            let config = draft.ok_or_else(|| {
-                ServiceError::conflict("请填写录入配置，或在设置的「扩展资源」中导入本机模型")
-            })?;
+            let Some(config) = draft else {
+                mark_blocker(store, id, AutomationBlocker::Input)?;
+                return Err(ServiceError::conflict(
+                    "请填写录入配置，或在设置的「扩展资源」中导入本机模型",
+                ));
+            };
             if matches!(&config, SystemInputConfig::Paper(_)) && !manual_category {
+                mark_blocker(store, id, AutomationBlocker::Input)?;
                 return Err(ServiceError::conflict("请确认试卷分类后继续录入"));
             }
             suggestions::input::InputSuggestion {
@@ -781,10 +805,16 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
         journal.state.draft = Some(input.config.clone());
         save(store, id, &journal)?;
         if let Some(waiting) = input.waiting {
+            journal.state.run.as_mut().unwrap().blocker = Some(AutomationBlocker::Input);
+            save(store, id, &journal)?;
             return Err(ServiceError::conflict(waiting));
         }
-        if let SystemInputConfig::Paper(config) = &input.config {
-            system_input::paper_options::validate_target(store, config)?;
+        if let SystemInputConfig::Paper(config) = &input.config
+            && let Err(error) = system_input::paper_options::validate_target(store, config)
+        {
+            journal.state.run.as_mut().unwrap().blocker = Some(AutomationBlocker::Input);
+            save(store, id, &journal)?;
+            return Err(error);
         }
         let configured = system_input::configure(
             store,
