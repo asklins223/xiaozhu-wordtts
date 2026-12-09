@@ -148,7 +148,12 @@ jobs:
       - name: Cache release dependencies
         uses: actions/cache@v4
         with:
-          path: target/release/build
+          # 依赖的编译产物和指纹一起缓存：锁文件不变时，下一次发版只重编
+          # 应用自身的 crate，不用每次从头编全部依赖。
+          path: |
+            target/release/build
+            target/release/deps
+            target/release/.fingerprint
           key: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v2-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-release-${{ runner.os }}-${{ runner.arch }}-rust-1.100-v2-
       - name: Verify release tag
@@ -212,6 +217,10 @@ jobs:
 
       - name: Build platform bundle
         shell: bash
+        env:
+          # checks job 已经跑过完整的 workspace 测试（含架构预算），打包脚本里
+          # 的同一项检查在流水线里重复一遍只会拖慢三个平台的构建。
+          WORDTTS_SKIP_BUNDLE_CHECKS: '1'
         run: ${{ matrix.script }}
 
       - name: Verify Velopack release assets
