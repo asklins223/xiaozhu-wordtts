@@ -58,7 +58,9 @@ impl Server {
             agent: Agent::config_builder()
                 .http_status_as_error(false)
                 .proxy(None)
-                .timeout_global(Some(Duration::from_secs(30)))
+                // 真实文档的解析和原文渲染在慢核 CI 机上可能超过半分钟，
+                // 这道闸只用来发现后端挂死，不限制正常的大文档导入。
+                .timeout_global(Some(Duration::from_secs(120)))
                 .build()
                 .new_agent(),
         };
