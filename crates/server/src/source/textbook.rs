@@ -826,8 +826,12 @@ mod tests {
             ["Unit 5 / Understanding Idea", "Unit 6 / Understanding Idea"]
         );
         assert_eq!(segments.items.len(), 2);
+        // 旧版导出对重名音频按 _2 递增分配，解析阶段就固定这个名字。
         assert_eq!(segments.items[0].filename_stem.as_deref(), Some("U-句子1"));
-        assert_eq!(segments.items[1].filename_stem.as_deref(), Some("U-句子1"));
+        assert_eq!(
+            segments.items[1].filename_stem.as_deref(),
+            Some("U-句子1_2")
+        );
         Ok(())
     }
 

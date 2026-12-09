@@ -643,7 +643,7 @@ mod tests {
         };
         assert_eq!(source_units["0/0"], "Unit 5");
         assert_eq!(source_units["1/0"], "Unit 6");
-        let config = draft.config;
+        let mut config = draft.config;
         assert!(config.classification.unit.is_empty());
         assert_eq!(config.classification.grade, "七年级");
         assert_eq!(config.classification.volume, "上册");
@@ -656,8 +656,13 @@ mod tests {
             "Unit 6"
         );
         assert_eq!(config.units[0].lesson, "Understanding Idea");
-        assert_eq!(config.units[0].name_zh, "句子跟读");
-        assert_eq!(config.units[0].name_en, "Understanding Idea");
+        // 旧版规则：没有文章标题时中文名取课时；英文名是「文件名书名 · 子组」，
+        // 这份文件名没有英文书名，句子跟读也没有子组，英文名留空由用户补全。
+        assert_eq!(config.units[0].name_zh, "Understanding Idea");
+        assert_eq!(config.units[0].name_en, "");
+        for unit in &mut config.units {
+            unit.name_en = unit.lesson.clone();
+        }
         assert_eq!(
             resolve(&manuscript, &review, &units, config.clone())?,
             config

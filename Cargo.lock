@@ -8848,7 +8848,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wordtts-desktop"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8879,7 +8879,7 @@ dependencies = [
 
 [[package]]
 name = "wordtts-protocol"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "directories",
  "serde",
@@ -8889,7 +8889,7 @@ dependencies = [
 
 [[package]]
 name = "wordtts-server"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "axum",
@@ -8943,7 +8943,7 @@ dependencies = [
 
 [[package]]
 name = "wordtts-setup"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "gpui-ce",

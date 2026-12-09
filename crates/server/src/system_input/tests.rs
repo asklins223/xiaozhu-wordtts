@@ -256,12 +256,13 @@ fn verify_textbook_draft(manuscript: Manuscript) -> Result<()> {
             (Paragraph, "Reading for writing", 14),
         ]
     );
-    // 中文名取原文中文子标题，英文名取原文英文标题；中文名不再拿英文课时
-    // 回填，英文名也不拼中文类型后缀。
-    assert_eq!(draft.config.units[0].name_zh, "句子跟读");
-    assert_eq!(draft.config.units[2].name_zh, "语篇 1");
-    assert_eq!(draft.config.units[0].name_en, "Understanding Idea");
-    assert_eq!(draft.config.units[4].name_en, "Reading for writing");
+    // 旧版规则：中文名依次取文章标题、段落标题、课时；英文名取文章标题，
+    // 否则是「文件名英文书名 · 子组」。这份文件名没有英文书名，句子跟读的
+    // 英文名留空，录入前由用户补全。
+    assert_eq!(draft.config.units[0].name_zh, "Understanding Idea");
+    assert_eq!(draft.config.units[2].name_zh, "Understanding Idea");
+    assert_eq!(draft.config.units[0].name_en, "");
+    assert_eq!(draft.config.units[2].name_en, "段落");
     assert!(
         draft
             .config
@@ -280,6 +281,8 @@ fn verify_textbook_draft(manuscript: Manuscript) -> Result<()> {
     config.classification.version = "人教版".into();
     for unit in &mut config.units {
         unit.name_zh = format!("课文 {}", unit.lesson);
+        // 旧版规则下句子跟读的英文名留空，平台必填，录入前由用户补全。
+        unit.name_en = unit.lesson.clone();
     }
     config.units[1].name_en = "Custom title".into();
     let mut override_book = config.classification.clone();
@@ -630,6 +633,8 @@ fn textbook_plan_keeps_source_units_and_audio_after_readback() -> Result<()> {
     config.classification.version = "人教版".into();
     for target in &mut config.units {
         target.name_zh = format!("{} 课文", target.lesson);
+        // 旧版规则下句子跟读的英文名留空，平台必填，录入前由用户补全。
+        target.name_en = target.lesson.clone();
     }
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;

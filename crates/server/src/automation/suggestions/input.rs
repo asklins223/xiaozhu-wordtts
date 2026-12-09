@@ -456,7 +456,10 @@ pub(in crate::automation) fn textbook(
         ) || ["语篇", "段落"].iter().any(|prefix| {
             name.strip_prefix(prefix)
                 .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
-        }) {
+        }) || !record.name_zh.chars().any(chinese_char)
+        {
+            // 旧版会把英文课时或文章标题直接填进中文名。中文名里没有中文时
+            // 交给乐学已发布的双语课名补全，补不到再让用户确认。
             record.name_zh.clear();
         }
         if textbook_lesson_key(&record.name_en) == textbook_lesson_key(&record.lesson) {
@@ -681,6 +684,10 @@ fn textbook_key(position: usize, value: &str) -> String {
         5 => textbook_lesson_key(value),
         _ => key(value),
     }
+}
+
+fn chinese_char(character: char) -> bool {
+    ('\u{3400}'..='\u{9fff}').contains(&character)
 }
 
 fn path_choices(path: &TextbookCatalogPath) -> PathChoices<'_> {
