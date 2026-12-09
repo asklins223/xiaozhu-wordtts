@@ -333,6 +333,7 @@ fn mcp_shares_document_audio_input_plan_and_receipt_with_the_backend() -> Result
         server.directory.path().join("textbook-catalog.json"),
         serde_json::to_vec(&json!({"synced_at":1, "paths":[catalog]}))?,
     )?;
+    seed_title_cache(server.directory.path())?;
     let platform = stdio.tool(
         "wordtts_start_workflow",
         json!({

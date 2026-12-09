@@ -174,6 +174,7 @@ fn automation_resumes_verified_import_and_exports_choices_once() -> Result<()> {
         server.directory.path().join("textbook-catalog.json"),
         serde_json::to_vec(&serde_json::json!({"synced_at": 1, "paths": paths}))?,
     )?;
+    seed_title_cache(server.directory.path())?;
     let run = request(&current, AutomationGoal::Platform);
     let _: AutomationState = json(server.post(&format!("{base}/run"), &run)?)?;
     let waiting = until(|| {

@@ -167,6 +167,19 @@ fn sample(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// 乐学双语课名缓存缺失时，录入流程会强制同步教材目录并打开真实浏览器。
+/// 集成测试写入一份刚同步过的空缓存，避免触碰外部平台。
+fn seed_title_cache(root: &Path) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    fs::write(
+        root.join("lexue-title-cache.json"),
+        serde_json::to_vec(&serde_json::json!({"pairs": [], "synced_at": now}))?,
+    )?;
+    Ok(())
+}
+
 fn seed_voice_cache(root: &Path) -> Result<()> {
     let voices = vec![
         Voice {
