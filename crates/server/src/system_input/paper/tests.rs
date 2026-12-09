@@ -862,8 +862,8 @@ fn saved_retelling_content() -> String {
         audio("0001"),
         editor("听力原文", "Recording 2."),
         audio("0002"),
-        card("填空题", 1, 1, "Fill one", 3),
-        card("填空题", 2, 2, "Fill two", 4),
+        card("填空题", 1, 1, "", 3),
+        card("填空题", 2, 2, "", 4),
     ]
     .join("");
     let repeat = editor("听力原文", "Recording 1.")
@@ -1127,7 +1127,7 @@ fn fills_response_sections_in_their_question_page_scope_and_reads_back() -> Resu
         assert_eq!(text("log").as_deref(), Some("first;second;first;second;"));
         assert_eq!(
             text("firstPrompt").as_deref(),
-            Some("Yes, I do. No problem. That's right.")
+            Some("★ Yes, I do. ★ No problem. ★ That's right.")
         );
         assert_eq!(text("firstText").as_deref(), Some("Recording 1."));
         assert_eq!(text("firstAudio").as_deref(), Some("0001.mp3"));
@@ -1450,7 +1450,8 @@ fn standalone_response_fills_real_manuscript_and_reports_readback_errors() -> Re
             let prompt = entry
                 .options
                 .iter()
-                .map(|option| option.text.trim())
+                // 旧版把参考答案合并进卡片题干时保留每项开头的 ★。
+                .map(|option| format!("★ {}", option.text.trim()))
                 .collect::<Vec<_>>()
                 .join(" ");
             assert_eq!(actual[index]["prompt"].as_str(), Some(prompt.as_str()));

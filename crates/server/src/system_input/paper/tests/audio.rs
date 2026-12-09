@@ -135,7 +135,7 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
             actual,
             json!([
                 "Recording 1.",
-                "What did you hear?\nA. A duck.",
+                "What did you hear? (A duck.)",
                 "0001.mp3",
                 "0002.mp3",
                 "0001.mp3",
