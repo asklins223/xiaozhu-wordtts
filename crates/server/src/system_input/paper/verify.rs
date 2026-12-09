@@ -18,6 +18,7 @@ pub(in crate::system_input) fn verify_saved_groups(
     visit_sections(
         page,
         group,
+        None,
         &mut |page, section, kind, info_acquisition| {
             if retelling::applies(section) {
                 return retelling::verify(page, job, section);
@@ -92,30 +93,52 @@ pub(super) fn verify_card(
     prompt: &str,
 ) -> Result<()> {
     let card = card_expression(kind, index);
-    expect_text(
+    verify_card_in_scope(
         page,
-        &labeled_editor_in_scope(&card, "题干"),
-        platform_text(prompt).as_ref(),
-        "题干",
-    )?;
+        entry,
+        &card,
+        kind,
+        info_acquisition,
+        number,
+        Some(prompt),
+    )
+}
+
+pub(super) fn verify_card_in_scope(
+    page: &mut Page<'_>,
+    entry: &ReviewEntry,
+    card: &str,
+    kind: &str,
+    info_acquisition: bool,
+    number: &str,
+    prompt: Option<&str>,
+) -> Result<()> {
+    if let Some(prompt) = prompt {
+        expect_text(
+            page,
+            &labeled_editor_in_scope(card, "题干"),
+            platform_text(prompt).as_ref(),
+            "题干",
+        )?;
+    }
     if kind == "选择题" {
         for (index, option) in entry.options.iter().enumerate() {
             expect_text(
                 page,
-                &option_editor_expression(&card, index, entry.options.len()),
+                &option_editor_expression(card, index, entry.options.len()),
                 &option.text,
                 "选项",
             )?;
         }
         let answer = choice_answer(entry, number)?;
         ensure!(
-            page.eval(&answer_selected_expression(&card, answer))?
+            page.eval(&answer_selected_expression(card, answer))?
                 .as_bool()
                 == Some(true),
             "保存后的正确选项应为 {answer}"
         );
     } else {
-        let expression = answer_rows_expression(&card);
+        let expression = answer_rows_expression(card);
         let actual: Vec<String> = serde_json::from_value(
             page.eval(&format!("({expression}).map(row => row.input.value)"))?,
         )?;
@@ -128,19 +151,19 @@ pub(super) fn verify_card(
             same_rows(&actual, &expected),
             "保存后的「答案」与文稿不一致"
         );
-        scoring::verify(page, &card, &entry.scoring)?;
+        scoring::verify(page, card, &entry.scoring)?;
     }
     if let Some(score) = entry.score {
         expect_number(
             page,
-            &labeled_input_in_scope(&card, &["分数"]),
+            &labeled_input_in_scope(card, &["分数"]),
             score,
             "分数",
         )?;
     }
     if !info_acquisition && let Some(seconds) = entry.answer_seconds {
         let input =
-            labeled_input_in_scope(&card, &["答题时长(秒)", "答题时长（秒）", "回答时间(秒)"]);
+            labeled_input_in_scope(card, &["答题时长(秒)", "答题时长（秒）", "回答时间(秒)"]);
         expect_number(page, &input, f32::from(seconds), "答题时长")?;
     }
     Ok(())

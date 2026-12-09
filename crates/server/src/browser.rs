@@ -601,7 +601,7 @@ impl<'a> Page<'a> {
     }
 
     pub fn click_expression(&mut self, expression: &str) -> Result<()> {
-        self.click_with_boundary(expression, |_| Ok(()))
+        self.click_expression_within(expression, Duration::from_secs(5), |_| Ok(()))
     }
 
     pub(crate) fn click_with_boundary(
@@ -630,8 +630,17 @@ impl<'a> Page<'a> {
                     const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
                     const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
                     if (!(right > left && bottom > top)) return null;
-                    const x = (left + right) / 2, y = (top + bottom) / 2;
-                    return el.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+                    const insetX = Math.min(8, (right - left) / 4);
+                    const insetY = Math.min(8, (bottom - top) / 4);
+                    const centerX = (left + right) / 2, centerY = (top + bottom) / 2;
+                    const points = [
+                        [centerX, centerY],
+                        [left + insetX, top + insetY], [right - insetX, top + insetY],
+                        [left + insetX, bottom - insetY], [right - insetX, bottom - insetY],
+                        [centerX, top + insetY], [centerX, bottom - insetY],
+                        [left + insetX, centerY], [right - insetX, centerY],
+                    ];
+                    return points.find(([x, y]) => el.contains(document.elementFromPoint(x, y))) || null;
                 }};
                 const initial = choosePoint();
                 if (initial) return initial;
@@ -654,7 +663,38 @@ impl<'a> Page<'a> {
                     return self.press_pointer(x, y);
                 }
             }
-            ensure!(started.elapsed() < timeout, "页面控件尚未就绪或被遮挡");
+            if started.elapsed() >= timeout {
+                let diagnostic = format!(
+                    r#"(() => {{
+                        const el = ({expression});
+                        const describe = node => node ? {{
+                            tag: node.tagName?.toLowerCase() || null,
+                            id: node.id || null,
+                            className: typeof node.className === 'string' ? node.className.slice(0, 120) : null,
+                            text: String(node.getAttribute?.('aria-label') || node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 100)
+                        }} : null;
+                        if (!el) return {{target: null}};
+                        const rect = el.getBoundingClientRect();
+                        const x = Math.max(0, Math.min(innerWidth - 1, (rect.left + rect.right) / 2));
+                        const y = Math.max(0, Math.min(innerHeight - 1, (rect.top + rect.bottom) / 2));
+                        const hit = document.elementFromPoint(x, y);
+                        return {{
+                            target: describe(el),
+                            visible: !!(rect.width && rect.height && getComputedStyle(el).visibility === 'visible'),
+                            disabled: !!(el.disabled || el.closest(':disabled,[aria-disabled="true"],[data-disabled="true"]')),
+                            hitTarget: !!hit && el.contains(hit),
+                            topElement: describe(hit)
+                        }};
+                    }})()"#
+                );
+                let snapshot = self.eval(&diagnostic).unwrap_or(Value::Null);
+                let details = serde_json::to_string(&snapshot).unwrap_or_default();
+                bail!(
+                    "页面控件尚未就绪或被遮挡（等待 {:.1}s）；诊断：{}",
+                    started.elapsed().as_secs_f64(),
+                    details
+                );
+            }
             thread::sleep(WAIT_INTERVAL);
         }
     }

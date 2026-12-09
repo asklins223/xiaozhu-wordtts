@@ -338,7 +338,8 @@ pub(super) fn open_paper(
         "找不到本次试卷的编辑入口",
     )?;
     page.clear_events();
-    page.click_expression(&edit)?;
+    page.click_expression(&edit)
+        .context("无法点击本次试卷的编辑入口")?;
     reach_paper_content(page, category, timeout)?;
     feedback::paper_content(page, url, Some(saved_id), timeout)
         .map(|(_, empty)| empty)

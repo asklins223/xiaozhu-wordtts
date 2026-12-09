@@ -21,6 +21,8 @@ static PLAYBACK_PROMPT: LazyLock<Regex> = LazyLock::new(|| {
 static ASK_DURATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([0-9]{1,4})\s*秒(?:钟)?\s*(?:的)?提问时间").unwrap());
 
+const POINTS_SENTENCE_ENDINGS: [char; 9] = ['。', '.', '！', '!', '？', '?', '；', ';', '\n'];
+
 use super::headings::section;
 use super::{
     ANSWER_TIME, EXPECTED_COUNT, PREPARATION, Paragraph, Script, Segments, answer_label,
@@ -28,6 +30,28 @@ use super::{
     number_and_text, numbered_answers, paragraph_span, plays_in, reference_answers, retelling,
     score_in_text, scoring_annotation, scoring_fields, script_label, seconds_in, without_tech,
 };
+
+fn contains_points_prompt(text: &str) -> bool {
+    text.split(POINTS_SENTENCE_ENDINGS)
+        .any(|sentence| POINTS_PROMPT.is_match(sentence.trim()))
+}
+
+fn extract_points_prompt(text: &str) -> (String, Option<String>) {
+    let mut offset = 0;
+    for sentence in text.split_inclusive(POINTS_SENTENCE_ENDINGS) {
+        if POINTS_PROMPT.is_match(sentence.trim()) {
+            let start = offset + sentence.len() - sentence.trim_start().len();
+            let end = offset + sentence.trim_end().len();
+            let remaining = format!("{}{}", &text[..start], &text[end..]);
+            return (
+                remaining.trim().to_owned(),
+                Some(sentence.trim().to_owned()),
+            );
+        }
+        offset += sentence.len();
+    }
+    (text.trim().to_owned(), None)
+}
 
 pub(super) fn info_acquisition(
     paragraphs: &[Paragraph],
@@ -305,7 +329,7 @@ pub(super) fn info_retelling_ask(
         if heading.contains("信息转述") || heading.contains("短文复述") {
             with_points = block
                 .iter()
-                .any(|paragraph| POINTS_PROMPT.is_match(paragraph.text.trim()));
+                .any(|paragraph| contains_points_prompt(&paragraph.text));
             let mut entry = retelling(block, "信息转述", figures, segments, None)?;
             let point_ranges = retelling_prompt_ranges(block);
             if let Some(ranges) = point_ranges {
@@ -332,9 +356,15 @@ pub(super) fn info_retelling_ask(
             if point_ranges.is_none()
                 && let Some(cue) = block
                     .iter()
-                    .find(|paragraph| POINTS_PROMPT.is_match(paragraph.text.trim()))
+                    .find(|paragraph| contains_points_prompt(&paragraph.text))
             {
                 add_captioned_mind_map(figures, extra_figures, &mut entry, cue.span());
+            }
+            if let Some(cue) = block
+                .iter()
+                .find(|paragraph| contains_points_prompt(&paragraph.text))
+            {
+                order_retelling_prompt_first(&mut entry, figures, extra_figures, cue.span().first);
             }
             if !with_points {
                 entry.preparation_seconds = None;
@@ -399,6 +429,7 @@ pub(super) fn info_retelling_ask(
                     && let Some(introduction) = introduction
                 {
                     if with_points {
+                        // 总提示作为首题指导语素材进入音频生成和题目指导字段。
                         add_retelling_cue(
                             &mut entry,
                             segments,
@@ -483,6 +514,30 @@ fn add_captioned_mind_map(
     entry.figure_ids.push(id);
 }
 
+fn order_retelling_prompt_first(
+    entry: &mut ReviewEntry,
+    figures: &[ReviewFigure],
+    extra_figures: &[ReviewFigure],
+    cue_paragraph: u32,
+) {
+    let find_figure = |id| {
+        figures
+            .iter()
+            .chain(extra_figures)
+            .find(|figure| figure.id == id)
+    };
+    let prompt_id = entry.figure_ids.iter().position(|id| {
+        find_figure(*id).is_some_and(|figure| {
+            matches!(&figure.content, ReviewFigureContent::ParagraphRange)
+                && figure.source.contains(cue_paragraph)
+        })
+    });
+    if let Some(index) = prompt_id.filter(|index| *index > 0) {
+        let prompt_id = entry.figure_ids.remove(index);
+        entry.figure_ids.insert(0, prompt_id);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RetellingPromptRanges {
     prompt: SourceSpan,
@@ -493,7 +548,7 @@ struct RetellingPromptRanges {
 fn retelling_prompt_ranges(paragraphs: &[Paragraph]) -> Option<RetellingPromptRanges> {
     let reading = paragraphs
         .iter()
-        .position(|paragraph| POINTS_PROMPT.is_match(paragraph.text.trim()))?;
+        .position(|paragraph| contains_points_prompt(&paragraph.text))?;
     let playback = paragraphs
         .iter()
         .skip(reading + 1)
@@ -563,15 +618,19 @@ fn add_retelling_stems(
         .and_then(|(_, text)| first_text.strip_suffix(text))
         .unwrap_or(first_text)
         .trim();
-    if !is_english(instruction) {
+    let (instruction, reading_cue) = extract_points_prompt(instruction);
+    if !instruction.is_empty() && !is_english(&instruction) {
         add_retelling_cue(
             entry,
             segments,
             first,
-            instruction,
+            &instruction,
             "信息转述题目指导文字",
             1,
         )?;
+    }
+    if let Some(reading_cue) = reading_cue {
+        add_retelling_cue(entry, segments, first, &reading_cue, "信息转述阅图提示", 1)?;
     }
     let cues = rest
         .iter()
@@ -598,7 +657,7 @@ fn add_retelling_stems(
             } else {
                 "信息转述阅图指导文字"
             }
-        } else if with_points && POINTS_PROMPT.is_match(text) {
+        } else if with_points && contains_points_prompt(text) {
             "信息转述阅图提示"
         } else if text.starts_with("下面") && text.contains("准备") && text.contains("秒") {
             "信息转述准备指导文字"
@@ -707,6 +766,66 @@ mod prompt_tests {
     fn recognizes_final_mind_map_and_key_point_reading_cues() {
         assert!(POINTS_PROMPT.is_match("现在你有15秒钟的时间阅读思维导图。"));
         assert!(POINTS_PROMPT.is_match("现在，你有15秒钟的时间阅读要点提示。"));
+        assert!(contains_points_prompt(
+            "你将听到一段故事。现在你有15秒钟的时间阅读思维导图。"
+        ));
+    }
+
+    #[test]
+    fn extracts_embedded_reading_cue_from_retelling_guidance() -> Result<()> {
+        let paragraphs = vec![
+            paragraph(1, "信息转述"),
+            paragraph(
+                2,
+                "你将听到Susan讲述她暴风雨天的经历。现在你有15秒钟的时间阅读思维导图。",
+            ),
+            paragraph(3, "Susan stayed at home with her family."),
+            paragraph(4, "下面请听录音两遍。"),
+            paragraph(5, "录音原文："),
+            paragraph(6, "(W) Susan stayed at home with her family."),
+        ];
+        let mut group = ReviewGroup::named("信息转述及询问", None);
+        let mut extra_figures = Vec::new();
+        let mut segments = Segments::default();
+
+        info_retelling_ask(
+            &paragraphs,
+            &mut group,
+            &[],
+            &mut extra_figures,
+            &mut segments,
+        )?;
+
+        let entry = group
+            .groups
+            .iter()
+            .find(|section| section.title == "信息转述")
+            .and_then(|section| section.entries.first())
+            .expect("应生成信息转述题");
+        let text_for = |stem: &str| {
+            entry
+                .materials
+                .iter()
+                .filter_map(|material| {
+                    segments
+                        .items
+                        .iter()
+                        .find(|segment| segment.id == material.segment_id)
+                })
+                .find(|segment| segment.filename_stem.as_deref() == Some(stem))
+                .map(|segment| segment.text.as_str())
+        };
+
+        assert_eq!(
+            text_for("信息转述题目指导文字-1"),
+            Some("你将听到Susan讲述她暴风雨天的经历。")
+        );
+        assert_eq!(
+            text_for("信息转述阅图提示-1"),
+            Some("现在你有15秒钟的时间阅读思维导图。")
+        );
+        assert!(entry.figure_ids.len() >= 2, "应保留提示图裁剪范围");
+        Ok(())
     }
 
     #[test]
@@ -794,6 +913,71 @@ mod prompt_tests {
             .find(|segment| segment.filename_stem.as_deref() == Some("信息转述阅图提示-1"))
             .expect("应生成江门要点提示音频材料");
         assert_eq!(cue.text, "现在，你有15秒钟的时间阅读要点提示。");
+        Ok(())
+    }
+
+    #[test]
+    fn inquiry_total_instruction_becomes_first_question_audio_material() -> Result<()> {
+        let introduction = "你希望了解更多关于Susan那天的经历，请根据以下提示向她提两个问题。每个问题有15秒钟的准备时间和8秒钟的提问时间。";
+        let paragraphs = vec![
+            paragraph(1, "信息转述"),
+            paragraph(
+                2,
+                "你将听到Susan讲述她暴风雨天的经历，录音播放两遍。请根据所听到的内容，在50秒钟内转述介绍，包含以下要点。现在你有15秒钟的时间阅读思维导图。",
+            ),
+            paragraph(3, "Mary joined the club."),
+            paragraph(4, "询问信息"),
+            paragraph(5, introduction),
+            paragraph(6, "请你准备第一个问题。"),
+            paragraph(7, "11. 你做了什么来保证安全？"),
+            paragraph(8, "请你准备第二个问题。"),
+            paragraph(9, "12. 暴风雨来的时候，你是什么心情？"),
+        ];
+        let mut group = ReviewGroup::named("信息转述及询问", None);
+        let mut extra_figures = Vec::new();
+        let mut segments = Segments::default();
+
+        info_retelling_ask(
+            &paragraphs,
+            &mut group,
+            &[],
+            &mut extra_figures,
+            &mut segments,
+        )?;
+
+        let inquiry = group
+            .groups
+            .iter()
+            .find(|section| section.title == "询问信息")
+            .expect("应生成询问信息小节");
+        let first_question = inquiry.entries.first().expect("应生成首个询问信息题");
+        let second_question = inquiry.entries.get(1).expect("应生成第二个询问信息题");
+        let material = first_question
+            .materials
+            .iter()
+            .find(|material| {
+                segments.items.iter().any(|segment| {
+                    segment.id == material.segment_id
+                        && segment.filename_stem.as_deref() == Some("询问信息题目指导文字-1")
+                        && segment.text == introduction
+                })
+            })
+            .expect("总指导语应成为首题音频素材");
+        assert!(material.is_prompt_audio());
+        assert!(first_question.guidance_text.is_none());
+        assert_eq!(first_question.preparation_seconds, Some(15));
+        assert_eq!(first_question.answer_seconds, Some(8));
+        assert_eq!(second_question.preparation_seconds, Some(15));
+        assert_eq!(second_question.answer_seconds, Some(8));
+        assert!(second_question.guidance_text.is_none());
+        let second_prep = second_question.materials.iter().any(|material| {
+            segments.items.iter().any(|segment| {
+                segment.id == material.segment_id
+                    && segment.filename_stem.as_deref() == Some("询问信息准备指导文字-12")
+                    && segment.text == "请你准备第二个问题。"
+            })
+        });
+        assert!(second_prep, "第二题准备提示应留在第二题音频素材中");
         Ok(())
     }
 }

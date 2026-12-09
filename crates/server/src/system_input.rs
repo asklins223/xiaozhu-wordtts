@@ -30,6 +30,17 @@ pub(super) fn title_routes() -> axum::Router<crate::StateData> {
     textbook::title_suggestion::routes()
 }
 
+pub(crate) fn review_figure_path(
+    store: &Store,
+    job: &Job,
+    figure_id: u32,
+) -> Result<std::path::PathBuf, ServiceError> {
+    paper::preview_figure_path(store, job, figure_id).map_err(|error| {
+        eprintln!("读取文稿配图失败：{error:#}");
+        ServiceError::invalid("这张配图暂时无法预览")
+    })
+}
+
 const STATE_FILE: &str = "system-input.json";
 
 pub(super) struct RunControl {

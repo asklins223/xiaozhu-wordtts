@@ -18,6 +18,7 @@ use wordtts_protocol::{
 mod audio;
 mod controls;
 mod images;
+mod retelling;
 
 fn test_scoring(keyword: &str, wrong_answer: Option<&str>) -> ReviewScoring {
     let field = |text: &str| ReviewScoringField {

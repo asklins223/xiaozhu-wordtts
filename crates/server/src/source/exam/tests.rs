@@ -891,12 +891,11 @@ fn foshan_u6_final_document_separates_audio_and_platform_entry_data() -> Result<
     let diagram = review
         .figures
         .iter()
-        .find(|figure| figure.id == entry.figure_ids[0])
+        .find(|figure| {
+            entry.figure_ids.contains(&figure.id)
+                && matches!(&figure.content, ReviewFigureContent::Diagram { .. })
+        })
         .context("思维导图没有关联到转述题")?;
-    assert!(matches!(
-        &diagram.content,
-        ReviewFigureContent::Diagram { .. }
-    ));
     let reading_prompt = entry
         .materials
         .iter()
@@ -918,13 +917,19 @@ fn foshan_u6_final_document_separates_audio_and_platform_entry_data() -> Result<
     let captioned_diagram = review
         .figures
         .iter()
-        .find(|figure| figure.id == entry.figure_ids[1])
+        .find(|figure| {
+            entry.figure_ids.contains(&figure.id)
+                && matches!(&figure.content, ReviewFigureContent::ParagraphRange)
+                && figure.source.contains(reading_span.first)
+        })
         .context("第一张提示图未关联到阅图提示")?;
     assert!(captioned_diagram.source.contains(reading_span.first));
     assert!(matches!(
         &captioned_diagram.content,
         ReviewFigureContent::ParagraphRange
     ));
+    assert_eq!(entry.figure_ids[0], captioned_diagram.id);
+    assert_eq!(entry.figure_ids[1], diagram.id);
 
     let asking = find_group(&review.groups, "询问信息").context("缺少询问信息")?;
     assert_eq!(asking.entries.len(), 2);

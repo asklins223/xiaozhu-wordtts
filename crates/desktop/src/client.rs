@@ -618,6 +618,28 @@ impl Client {
         cancelled: &AtomicBool,
     ) -> Result<Option<image::RgbaImage>> {
         let response = success(self.get_response(&format!("/jobs/{id}/review-images/{figure}"))?)?;
+        let codec = match format {
+            ReviewImageFormat::Png => image::ImageFormat::Png,
+            ReviewImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        };
+        Self::decode_review_asset(response, codec, cancelled)
+    }
+
+    pub fn review_figure(
+        &self,
+        id: Uuid,
+        figure: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<image::RgbaImage>> {
+        let response = success(self.get_response(&format!("/jobs/{id}/review-figures/{figure}"))?)?;
+        Self::decode_review_asset(response, image::ImageFormat::Png, cancelled)
+    }
+
+    fn decode_review_asset(
+        response: Response<ureq::Body>,
+        codec: image::ImageFormat,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<image::RgbaImage>> {
         let bytes = response
             .into_body()
             .into_with_config()
@@ -626,10 +648,6 @@ impl Client {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let codec = match format {
-            ReviewImageFormat::Png => image::ImageFormat::Png,
-            ReviewImageFormat::Jpeg => image::ImageFormat::Jpeg,
-        };
         let mut decoder = image::ImageReader::with_format(io::Cursor::new(bytes), codec);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(6_000);

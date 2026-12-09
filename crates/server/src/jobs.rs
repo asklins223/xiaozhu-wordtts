@@ -245,6 +245,13 @@ pub fn generate(store: &Store, job: &Job) {
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate_clips(store, job)))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("生成任务意外中断，可以继续生成")));
+    if store.status(job.id).is_ok_and(|(progress, generation)| {
+        progress.stage == Stage::Ready && generation == job.generation
+    }) {
+        // Keep the visible Xunfei window available through login, CAPTCHA, and synthesis.
+        // Close it only after this generation has published every selected clip.
+        speech::close_browser();
+    }
     if let Err(error) = result {
         if store.status(job.id).is_ok_and(|(progress, generation)| {
             progress.stage == Stage::Generating && generation == job.generation

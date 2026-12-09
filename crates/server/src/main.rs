@@ -237,6 +237,7 @@ async fn serve(root: PathBuf) -> Result<()> {
         .route("/jobs/{id}/accept", post(accept))
         .route("/jobs/{id}/audio/{segment}", get(audio))
         .route("/jobs/{id}/review-images/{figure}", get(review_image))
+        .route("/jobs/{id}/review-figures/{figure}", get(review_figure))
         .route("/jobs/{id}/review-pages/{page}", get(review_page))
         .route("/jobs/{id}/review-layout", get(review_layout))
         .route("/jobs/{id}/export", get(export))
@@ -1234,6 +1235,18 @@ async fn review_image(
     })
     .await?;
     send_file(found.0, found.1).await
+}
+
+async fn review_figure(
+    State(state): State<StateData>,
+    Path((id, figure)): Path<(Uuid, u32)>,
+) -> ApiResult<Response> {
+    let path = blocking(move || {
+        let job = state.store.read(id)?;
+        system_input::review_figure_path(&state.store, &job, figure)
+    })
+    .await?;
+    send_file(path, "image/png").await
 }
 
 async fn review_page(

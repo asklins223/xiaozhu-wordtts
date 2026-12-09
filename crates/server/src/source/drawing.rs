@@ -240,6 +240,32 @@ pub(super) fn render_paragraph(paragraph: Node<'_, '_>) -> Result<Option<Vec<u8>
     render_shapes(&shapes).map(Some)
 }
 
+pub(crate) fn render_cue_image(text: &str) -> Result<Vec<u8>> {
+    const WIDTH: u32 = 1500;
+    const HEIGHT: u32 = 96;
+    ensure!(!text.trim().is_empty(), "阅图提示文字为空");
+    ensure!(text.chars().count() <= 120, "阅图提示文字过长");
+
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}"><rect width="{WIDTH}" height="{HEIGHT}" fill="white"/><text x="8" y="66" font-family="Noto Sans CJK SC" font-size="48" fill="black">{}</text></svg>"#,
+        xml_escape(text.trim())
+    );
+    let mut font = Vec::new();
+    xz2::read::XzDecoder::new(FONT_XZ).read_to_end(&mut font)?;
+    let mut options = usvg::Options::default();
+    options.fontdb_mut().load_font_data(font);
+    options.font_family = "Noto Sans CJK SC".to_owned();
+    let tree = Tree::from_str(&svg, &options).context("阅图提示 SVG 解析失败")?;
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(WIDTH, HEIGHT).context("阅图提示截图缓冲区创建失败")?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::default(),
+        &mut pixmap.as_mut(),
+    );
+    pixmap.encode_png().context("阅图提示 PNG 编码失败")
+}
+
 fn render_group(
     group: Node<'_, '_>,
     origin_x: f32,

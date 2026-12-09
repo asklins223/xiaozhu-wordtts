@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use image::imageops::FilterType;
 use oxml_layout::{Rect, Transform, walk};
 use rdocx_layout::{PositionedElement, SourceNodeId, WordLayoutResult, WordStory};
@@ -22,6 +22,7 @@ use super::{ExtractedImage, MAX_XML_BYTES};
 
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const CJK: &str = "CJK";
+const EMU_PER_POINT: f32 = 12_700.0;
 // Noto Sans CJK SC, Sans2.004. License: assets/fonts/NotoSansCJK-OFL.txt.
 const FALLBACK_CJK_XZ: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf.xz");
 type CallerFonts = (
@@ -86,12 +87,12 @@ pub(super) fn render(
         .collect::<Vec<_>>();
     let layout =
         document.layout_with_fonts_aliases_and_bundled_fallback(&font_refs, &alias_refs)?;
-    let page_images = oxml_pdf::render_all_pages(&layout.layout, 144.0);
+    let mut page_images = oxml_pdf::render_all_pages(&layout.layout, 144.0);
     ensure!(
         page_images.len() == layout.layout.pages.len(),
         "原文页面渲染数量不一致"
     );
-    let (pages, diagram_images) = render_pages(
+    let (mut pages, diagram_images) = render_pages(
         review,
         &layout,
         extracted,
@@ -100,10 +101,10 @@ pub(super) fn render(
         &page_images,
     );
     for (id, bytes) in diagram_images {
-        if let Some(image) = extracted.iter_mut().find(|image| image.id == id) {
-            image.format = wordtts_protocol::ReviewImageFormat::Png;
-            image.bytes = bytes;
-        } else {
+        // DrawingML extraction retains the complete vector map. A page screenshot crop can
+        // miss shape borders or text when Word's layout engine reports incomplete bounds,
+        // so only use it when no complete extracted image exists.
+        if !extracted.iter().any(|image| image.id == id) {
             extracted.push(ExtractedImage {
                 id,
                 format: wordtts_protocol::ReviewImageFormat::Png,
@@ -111,6 +112,7 @@ pub(super) fn render(
             });
         }
     }
+    insert_inline_diagrams(review, &mut pages, &mut page_images, extracted)?;
     ensure!(!pages.is_empty(), "原文渲染没有生成页面");
     review.render = Some(ReviewDocumentRender { pages });
     Ok(Some(ReviewPageAsset { pages: page_images }))
@@ -118,6 +120,116 @@ pub(super) fn render(
 
 fn caller_fonts(path: &Path) -> Result<CallerFonts> {
     select_fonts(declared_fonts(path)?, font_path)
+}
+
+fn insert_inline_diagrams(
+    review: &ManuscriptReview,
+    pages: &mut [ReviewDocumentPage],
+    page_images: &mut [Vec<u8>],
+    extracted: &[ExtractedImage],
+) -> Result<()> {
+    let mut diagrams = review
+        .figures
+        .iter()
+        .filter(|figure| matches!(figure.content, ReviewFigureContent::Diagram { .. }))
+        .collect::<Vec<_>>();
+    diagrams.sort_by_key(|figure| figure.source.first);
+
+    for figure in diagrams {
+        let Some(image) = extracted.iter().find(|image| image.id == figure.id) else {
+            continue;
+        };
+        let Some((page_index, block)) = pages.iter().enumerate().find_map(|(index, page)| {
+            page.blocks
+                .iter()
+                .find(|block| block.figure_id == Some(figure.id))
+                .cloned()
+                .map(|block| (index, block))
+        }) else {
+            continue;
+        };
+        let Some(page_image) = page_images.get(page_index) else {
+            continue;
+        };
+        let (updated_page, added_height) = insert_diagram_at_anchor(
+            page_image,
+            pages.get(page_index).context("原文配图页面不存在")?,
+            &block,
+            &image.bytes,
+        )?;
+        page_images[page_index] = updated_page;
+        let page = &mut pages[page_index];
+        page.height += added_height;
+        for later in &mut page.blocks {
+            if later.figure_id != Some(figure.id) && later.paragraph > figure.source.last {
+                later.y += added_height;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_diagram_at_anchor(
+    page_bytes: &[u8],
+    page: &ReviewDocumentPage,
+    block: &ReviewDocumentBlock,
+    image_bytes: &[u8],
+) -> Result<(Vec<u8>, f32)> {
+    let original = image::load_from_memory(page_bytes)?.into_rgba8();
+    let diagram = image::load_from_memory(image_bytes)?.into_rgba8();
+    ensure!(
+        page.width > 0.0 && page.height > 0.0,
+        "原文配图页面尺寸无效"
+    );
+    ensure!(
+        block.width > 0.0 && block.height > 0.0,
+        "原文思维导图定位尺寸无效"
+    );
+    let scale_x = original.width() as f32 / page.width;
+    let scale_y = original.height() as f32 / page.height;
+    let top = (block.y * scale_y)
+        .round()
+        .clamp(0.0, original.height() as f32) as u32;
+    ensure!(top < original.height(), "原文思维导图位置超出页面");
+    let added_height = block.height;
+    let insert_height = (added_height * scale_y).round().max(1.0) as u32;
+    let output_height = original.height().saturating_add(insert_height);
+    let mut output = image::RgbaImage::from_pixel(
+        original.width(),
+        output_height,
+        image::Rgba([255, 255, 255, 255]),
+    );
+    let upper = image::imageops::crop_imm(&original, 0, 0, original.width(), top).to_image();
+    image::imageops::overlay(&mut output, &upper, 0, 0);
+    let lower_height = original.height() - top;
+    let lower =
+        image::imageops::crop_imm(&original, 0, top, original.width(), lower_height).to_image();
+    image::imageops::overlay(&mut output, &lower, 0, i64::from(top + insert_height));
+
+    let target_width = (block.width * scale_x).round().max(1.0) as u32;
+    let target_height = insert_height;
+    let scale = (target_width as f32 / diagram.width() as f32)
+        .min(target_height as f32 / diagram.height() as f32);
+    let width = (diagram.width() as f32 * scale).round().max(1.0) as u32;
+    let height = (diagram.height() as f32 * scale).round().max(1.0) as u32;
+    let diagram = image::imageops::resize(
+        &diagram,
+        width,
+        height,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let x = (block.x * scale_x).round().max(0.0) as u32 + target_width.saturating_sub(width) / 2;
+    let y = top + insert_height.saturating_sub(height) / 2;
+    image::imageops::overlay(&mut output, &diagram, i64::from(x), i64::from(y));
+
+    let mut encoded = Vec::new();
+    image::DynamicImage::ImageRgba8(output)
+        .write_to(
+            &mut std::io::Cursor::new(&mut encoded),
+            image::ImageFormat::Png,
+        )
+        .context("原文思维导图页面编码失败")?;
+    Ok((encoded, added_height))
 }
 
 fn select_fonts(
@@ -500,6 +612,52 @@ fn render_pages(
                 .include(rect.x, rect.y, rect.width, rect.height);
         }
         diagram_boxes.entry((page, id)).or_default().push(rect);
+    }
+    for diagram in &diagrams {
+        if diagram_bounds.keys().any(|(_, _, id)| *id == diagram.id) {
+            continue;
+        }
+        let Some(anchor) = drawing_owners
+            .iter()
+            .find(|(_, owner)| diagram.source.contains(**owner))
+            .and_then(|(path, _)| path.first())
+        else {
+            continue;
+        };
+        let Some(owner) = drawing_owners
+            .values()
+            .find(|owner| diagram.source.contains(**owner))
+        else {
+            continue;
+        };
+        let Some(textbox) = drawing_textboxes
+            .iter()
+            .find(|textbox| textbox.owner == *owner)
+        else {
+            continue;
+        };
+        let width = textbox.width / EMU_PER_POINT;
+        let height = textbox.height / EMU_PER_POINT;
+        if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+            continue;
+        }
+        for fragment in layout.body_layout_fragments(*anchor).unwrap_or_default() {
+            let Some(page) = fragment.physical_page.checked_sub(1) else {
+                continue;
+            };
+            if page >= blocks.len() {
+                continue;
+            }
+            diagram_bounds.insert(
+                (page, diagram.source.first, diagram.id),
+                Fragment {
+                    x: fragment.x as f32,
+                    y: fragment.y as f32,
+                    width,
+                    height,
+                },
+            );
+        }
     }
     let mut original_images = HashMap::<Vec<u8>, Vec<(u32, u32)>>::new();
     for image in extracted {

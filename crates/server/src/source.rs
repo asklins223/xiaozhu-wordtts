@@ -5,6 +5,7 @@ pub(crate) mod render;
 mod sheet;
 pub(crate) mod speakers;
 mod textbook;
+pub(crate) use drawing::render_cue_image;
 pub(crate) use exam::paper_template_section;
 pub(crate) use textbook::mentions_unit_range;
 

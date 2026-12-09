@@ -136,6 +136,23 @@ impl Desktop {
         );
     }
 
+    pub(crate) fn ensure_review_figure(&mut self, figure: u32, cx: &mut Context<Self>) {
+        self.review.gallery.touch(figure);
+        if self
+            .review
+            .gallery
+            .get(figure)
+            .is_some_and(|asset| !asset.can_retry())
+        {
+            return;
+        }
+        self.load_review_asset(
+            AssetKey::Figure(figure),
+            move |client, id, cancelled| client.review_figure(id, figure, cancelled),
+            cx,
+        );
+    }
+
     fn load_review_asset(
         &mut self,
         key: AssetKey,

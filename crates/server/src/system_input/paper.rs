@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use uuid::Uuid;
 use wordtts_protocol::{
     EntryReceipt, EntryUnit, Job, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup,
     ReviewImageFormat, SystemInputConfig,
@@ -21,8 +22,11 @@ mod base;
 mod response;
 mod retelling;
 mod scoring;
+mod trace;
 mod verify;
 pub(super) use audio::ensure_input as ensure_audio_input;
+pub(super) use retelling::preview_figure_path;
+use trace::run as trace_step;
 pub(super) use verify::verify_saved_groups;
 
 pub(super) const PAPER_LIST: &str = "https://admin.lexuejun.cn/#/resource/exam";
@@ -40,7 +44,10 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
     let SystemInputConfig::Paper(config) = state.plan.config.clone() else {
         anyhow::bail!("当前任务不是试卷录入");
     };
-    let mut browser = Browser::open(&store.root.join("browser-profile"), url)?;
+    let trace = Some((store, job.id));
+    let mut browser = trace_step(trace, "启动平台浏览器", || {
+        Browser::open(&store.root.join("browser-profile"), url)
+    })?;
     let result = (|| -> Result<()> {
         if control.automatic && super::has_preflight_candidates(&state) {
             let mut page = browser.page();
@@ -77,19 +84,23 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 };
                 let external_id = if let Some(existing) = existing {
                     super::mark_submitted(store, job.id, &unit.id)?;
-                    let empty = super::readback::open_paper(
-                        &mut page,
-                        url,
-                        &unit_config.name,
-                        &existing,
-                        Some(unit_config.category),
-                        timeout,
-                    )?;
+                    let empty = trace_step(trace, "打开原平台试卷记录", || {
+                        super::readback::open_paper(
+                            &mut page,
+                            url,
+                            &unit_config.name,
+                            &existing,
+                            Some(unit_config.category),
+                            timeout,
+                        )
+                    })?;
                     if candidate {
                         ensure!(empty, "平台试卷已有内容，请核对现有题目和音频后确认");
                     } else {
                         let group = super::plan::group_for_unit(job, &unit)?;
-                        match verify_saved_groups(&mut page, job, &group) {
+                        match trace_step(trace, "检查原平台试卷内容", || {
+                            verify_saved_groups(&mut page, job, &group)
+                        }) {
                             Ok(()) => return Ok(existing),
                             Err(error) => {
                                 eprintln!("既有试卷回读不一致，将重新填写并保存：{error:#}")
@@ -98,61 +109,81 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                     }
                     existing
                 } else {
-                    super::readback::navigate_list(
-                        &mut page,
-                        url,
-                        &[CONTENT_STEP, NEXT_TO_CONTENT],
-                    )?;
-                    super::auth::wait_for_page(
-                        &mut page,
-                        url,
-                        "新增试卷",
-                        super::auth::ENTRY_TIMEOUT,
-                    )?;
-                    page.click_text("新增试卷")?;
-                    // 旧版等「第一步」标题；标题文案随模板变化，等分类控件出现更稳。
-                    wait_for_expression(
-                        &mut page,
-                        &format!("!!({})", field_component("试卷分类")),
-                        timeout,
-                    )?;
-                    base::fill(&mut page, &unit_config)?;
-                    base::select_template(&mut page, &unit_config)?;
-                    base::ensure_title(&mut page, &unit_config.name)?;
-                    let next = text_control(NEXT_TO_CONTENT)?;
-                    wait_for_expression(&mut page, &next, timeout)
-                        .context("试卷基础信息或模板尚未通过平台校验")?;
-                    page.click_with_boundary(&next, |page| {
-                        super::mark_submitted(store, job.id, &unit.id)?;
-                        page.clear_events();
-                        page.set_control(None);
-                        Ok(())
+                    trace_step(trace, "打开试卷列表", || {
+                        super::readback::navigate_list(
+                            &mut page,
+                            url,
+                            &[CONTENT_STEP, NEXT_TO_CONTENT],
+                        )
                     })?;
+                    trace_step(trace, "等待新增试卷页面", || {
+                        super::auth::wait_for_page(
+                            &mut page,
+                            url,
+                            "新增试卷",
+                            super::auth::ENTRY_TIMEOUT,
+                        )
+                    })?;
+                    trace_step(trace, "打开新增试卷表单", || {
+                        page.click_text("新增试卷")
+                    })?;
+                    // 旧版等「第一步」标题；标题文案随模板变化，等分类控件出现更稳。
+                    trace_step(trace, "等待试卷分类控件", || {
+                        wait_for_expression(
+                            &mut page,
+                            &format!("!!({})", field_component("试卷分类")),
+                            timeout,
+                        )
+                    })?;
+                    trace_step(trace, "填写试卷基础信息", || {
+                        base::fill(&mut page, &unit_config)?;
+                        base::select_template(&mut page, &unit_config)?;
+                        base::ensure_title(&mut page, &unit_config.name)
+                    })?;
+                    let next = text_control(NEXT_TO_CONTENT)?;
                     let external_id =
-                        super::feedback::paper_content_id(&mut page, url, None, timeout)
-                            .context("无法确认新建试卷的编号，请在平台核对草稿")?;
+                        trace_step(trace, "创建平台试卷并进入内容页", || {
+                            wait_for_expression(&mut page, &next, timeout)
+                                .context("试卷基础信息或模板尚未通过平台校验")?;
+                            page.click_with_boundary(&next, |page| {
+                                super::mark_submitted(store, job.id, &unit.id)?;
+                                page.clear_events();
+                                page.set_control(None);
+                                Ok(())
+                            })?;
+                            super::feedback::paper_content_id(&mut page, url, None, timeout)
+                                .context("无法确认新建试卷的编号，请在平台核对草稿")
+                        })?;
                     super::observe_record(store, job.id, &unit.id, &external_id)?;
                     page.set_control(Some(&check));
                     external_id
                 };
-                page.wait_for_text_timeout(CONTENT_STEP, timeout)?;
-                page.wait_for_text_timeout("保存试卷", timeout)?;
-                fill_groups(&mut page, store, job, &unit)?;
+                trace_step(trace, "等待试卷题目内容页面", || {
+                    page.wait_for_text_timeout(CONTENT_STEP, timeout)?;
+                    page.wait_for_text_timeout("保存试卷", timeout)
+                })?;
+                trace_step(trace, "填写试卷各题型内容", || {
+                    fill_groups(&mut page, store, job, &unit)
+                })?;
                 page.clear_events();
                 page.check_control()?;
                 page.set_control(None);
-                page.click_text("保存试卷")?;
-                super::feedback::wait_saved(&mut page, url, timeout)
-                    .context("平台未确认保存试题内容")?;
-                super::readback::paper(
-                    &mut page,
-                    url,
-                    job,
-                    &unit,
-                    &unit_config.name,
-                    &external_id,
-                    timeout,
-                )?;
+                trace_step(trace, "保存试卷内容", || {
+                    page.click_text("保存试卷")?;
+                    super::feedback::wait_saved(&mut page, url, timeout)
+                        .context("平台未确认保存试题内容")
+                })?;
+                trace_step(trace, "回读已保存的试卷内容", || {
+                    super::readback::paper(
+                        &mut page,
+                        url,
+                        job,
+                        &unit,
+                        &unit_config.name,
+                        &external_id,
+                        timeout,
+                    )
+                })?;
                 pacing::pace(Beat::Step);
                 Ok(external_id)
             })();
@@ -204,6 +235,7 @@ fn fill_group(
     visit_sections(
         page,
         group,
+        Some((store, job.id)),
         &mut |page, section, kind, info_acquisition| {
             fill_section(page, store, job, section, kind, info_acquisition)
         },
@@ -216,25 +248,33 @@ fn fill_group(
 fn visit_sections(
     page: &mut crate::browser::Page<'_>,
     group: &ReviewGroup,
+    trace: Option<(&Store, Uuid)>,
     visit: &mut impl FnMut(&mut crate::browser::Page<'_>, &ReviewGroup, &str, bool) -> Result<()>,
     section: &mut impl FnMut(&mut crate::browser::Page<'_>, &ReviewGroup) -> Result<()>,
 ) -> Result<()> {
     if response::applies(group) {
-        return section(page, group);
+        return trace_step(trace, &format!("录入「{}」题型", group.title), || {
+            section(page, group)
+        });
     }
     let title = group.title.as_str();
-    if group.entries.is_empty() {
-        if title == "信息获取" {
-            let _ = click_any_text(page, &["信息获取"]);
-        }
-    } else {
-        let (kind, info_acquisition) = open_section(page, title, group.entries.len())?;
-        wait_for_cards(page, kind, group.entries.len())
-            .with_context(|| format!("核对「{title}」的模板题卡"))?;
-        visit(page, group, kind, info_acquisition)?;
+    if !group.entries.is_empty() {
+        let (kind, info_acquisition) =
+            trace_step(trace, &format!("打开「{title}」题型导航"), || {
+                open_section(page, title, group.entries.len())
+            })
+            .with_context(|| format!("打开「{title}」题型导航"))?;
+        trace_step(trace, &format!("载入「{title}」模板题卡"), || {
+            wait_for_cards(page, kind, group.entries.len())
+        })
+        .with_context(|| format!("核对「{title}」的模板题卡"))?;
+        trace_step(trace, &format!("录入「{title}」题型内容"), || {
+            visit(page, group, kind, info_acquisition)
+        })
+        .with_context(|| format!("录入「{title}」题型"))?;
     }
     for child in &group.groups {
-        visit_sections(page, child, visit, section)?;
+        visit_sections(page, child, trace, visit, section)?;
     }
     Ok(())
 }
@@ -332,15 +372,26 @@ fn fill_section(
             }
             if seen_materials.insert(material.segment_id) {
                 let plays = material_plays(entry, material.segment_id, info_acquisition);
-                fill_material(
-                    page,
-                    store,
-                    job,
-                    entry,
-                    material.segment_id,
-                    material_cursor,
-                    plays,
-                )?;
+                let number = entry.number.unwrap_or(index as u16 + 1);
+                trace_step(
+                    Some((store, job.id)),
+                    &format!(
+                        "上传「{}」第{number}题的听力原文和音频（文稿段落 {}）",
+                        section.title, material.segment_id
+                    ),
+                    || {
+                        fill_material(
+                            page,
+                            store,
+                            job,
+                            entry,
+                            material.segment_id,
+                            material_cursor,
+                            plays,
+                        )
+                    },
+                )
+                .with_context(|| format!("录入「{}」第{number}题听力原文和音频", section.title))?;
                 material_cursor += 1;
             }
         }
@@ -349,17 +400,23 @@ fn fill_section(
         let prompt = section_card_prompt(&section.title, entry, info_acquisition);
         let upload_question_audio =
             upload_question_audio_for_section(&section.title, info_acquisition);
-        fill_card(
-            page,
-            store,
-            job,
-            entry,
-            kind,
-            index,
-            info_acquisition,
-            keyword_weight,
-            &prompt,
-            upload_question_audio,
+        trace_step(
+            Some((store, job.id)),
+            &format!("填写「{}」第{number}题题卡", section.title),
+            || {
+                fill_card(
+                    page,
+                    store,
+                    job,
+                    entry,
+                    kind,
+                    index,
+                    info_acquisition,
+                    keyword_weight,
+                    &prompt,
+                    upload_question_audio,
+                )
+            },
         )
         .with_context(|| format!("录入「{}」第{number}题", section.title))?;
         let mut figure_ids = entry.figure_ids.clone();
@@ -616,10 +673,11 @@ pub(super) fn fill_retelling_figure_field(
     job: &Job,
     figure_id: u32,
     prompt_map_id: Option<u32>,
+    cue_text: Option<&str>,
     scope: &str,
     number: &str,
 ) -> Result<()> {
-    let path = figure_path(store, job, figure_id, true, prompt_map_id)?;
+    let path = figure_path(store, job, figure_id, true, prompt_map_id, cue_text)?;
     upload_figure(page, &path, scope, number)
 }
 
@@ -628,8 +686,9 @@ pub(super) fn prepare_retelling_figure(
     job: &Job,
     figure_id: u32,
     prompt_map_id: Option<u32>,
+    cue_text: Option<&str>,
 ) -> Result<std::path::PathBuf> {
-    figure_path(store, job, figure_id, true, prompt_map_id)
+    figure_path(store, job, figure_id, true, prompt_map_id, cue_text)
 }
 
 fn fill_figure_field(
@@ -641,7 +700,7 @@ fn fill_figure_field(
     number: &str,
     retelling_format: bool,
 ) -> Result<()> {
-    let path = figure_path(store, job, figure_id, retelling_format, None)?;
+    let path = figure_path(store, job, figure_id, retelling_format, None, None)?;
     upload_figure(page, &path, scope, number)
 }
 
@@ -674,6 +733,7 @@ fn figure_path(
     figure_id: u32,
     retelling_format: bool,
     prompt_map_id: Option<u32>,
+    cue_text: Option<&str>,
 ) -> Result<std::path::PathBuf> {
     let figure = job
         .manuscript
@@ -704,7 +764,13 @@ fn figure_path(
         );
         let map = store.review_image_path(job.id, map_id, ReviewImageFormat::Png);
         ensure!(map.is_file(), "首张阅图图片引用的思维导图不存在");
-        retelling_prompt_screenshot(store, job, figure.id, &path, &map)?
+        retelling_prompt_screenshot(
+            store,
+            job,
+            figure.id,
+            cue_text.context("信息转述首图缺少录音提示文字")?,
+            &map,
+        )?
     } else if retelling_format {
         retelling_screenshot(store, job, figure.id, &path)?
     } else {
@@ -717,12 +783,10 @@ fn retelling_prompt_screenshot(
     store: &Store,
     job: &Job,
     figure_id: u32,
-    cue_source: &std::path::Path,
+    cue_text: &str,
     map_source: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
-    let cue = image::open(cue_source)
-        .with_context(|| format!("无法读取阅图提示 {}", cue_source.display()))?
-        .into_rgba8();
+    let cue = image::load_from_memory(&crate::source::render_cue_image(cue_text)?)?.into_rgba8();
     let map = image::open(map_source)
         .with_context(|| format!("无法读取思维导图 {}", map_source.display()))?
         .into_rgba8();
@@ -776,7 +840,7 @@ fn retelling_prompt_image(
         image::imageops::FilterType::Lanczos3,
     );
     let mut canvas = image::RgbaImage::from_pixel(WIDTH, HEIGHT, image::Rgba([255; 4]));
-    image::imageops::overlay(&mut canvas, &cue, i64::from((WIDTH - cue_width) / 2), 10);
+    image::imageops::overlay(&mut canvas, &cue, 40, 10);
     image::imageops::overlay(
         &mut canvas,
         &map,
@@ -949,6 +1013,12 @@ fn fill_input_in_scope(
 ) -> Result<()> {
     let expression = labeled_input_in_scope(scope, labels);
     page.fill_expression(&expression, value)?;
+    let actual = page.eval(&format!("({expression})?.value ?? null"))?;
+    ensure!(
+        actual.as_str() == Some(value),
+        "填写{}后回读不一致",
+        labels[0]
+    );
     pacing::pace(Beat::Field);
     Ok(())
 }
@@ -1027,7 +1097,8 @@ fn fill_answer_rows(
         pacing::pace(Beat::Field);
     }
     while current < expected {
-        page.click_expression(&button_in_scope(scope, "添加答案"))?;
+        page.click_expression(&button_in_scope(scope, "添加答案"))
+            .with_context(|| format!("添加第{}条参考答案", current + 1))?;
         let started = Instant::now();
         let next = loop {
             let next = count(page)?;
@@ -1048,6 +1119,15 @@ fn fill_answer_rows(
         page.fill_expression(&input_at(index), value)?;
         pacing::pace(Beat::Field);
     }
+    let actual: Vec<String> =
+        serde_json::from_value(page.eval(&format!("({rows}).map(row => row.input.value)"))?)?;
+    ensure!(
+        actual
+            .iter()
+            .map(|text| text.trim())
+            .eq(values.iter().map(|text| text.trim())),
+        "参考答案填写后回读不一致"
+    );
     Ok(())
 }
 
@@ -1108,6 +1188,31 @@ pub(super) fn field_component(label: &str) -> String {
 
 fn card_expression(kind: &str, index: usize) -> String {
     format!("({})[{index}] || null", cards_expression(kind))
+}
+
+pub(super) fn card_number_expression(kind: &str, number: u16) -> String {
+    let title = format!(r"^(?:小题|第)\s*{number}\s*(?:题\s*)?[（(]\s*{kind}\s*[）)]$");
+    format!(
+        r#"(() => {{
+            const title = new RegExp({title:?});
+            const headings = Array.from(document.querySelectorAll('*')).filter(el =>
+                !el.children.length && !el.closest('.qBox') && title.test(el.textContent.trim())
+                && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0
+                && getComputedStyle(el).visibility !== 'hidden');
+            const cards = headings.map(heading => {{
+                const question = heading.closest('.optionBack');
+                if (question) return question;
+                for (let node = heading.parentElement; node && node !== document.body; node = node.parentElement) {{
+                    if (node.querySelector('.editor-content[contenteditable="true"]')
+                        && (node.querySelector('.answerNormal,.answerSelected') || node.textContent.includes('添加答案'))
+                        && node.querySelectorAll('input:not([type="file"])').length <= 24) return node;
+                }}
+                return null;
+            }});
+            const uniqueCards = [...new Set(cards.filter(Boolean))];
+            return uniqueCards.length === 1 ? uniqueCards[0] : null;
+        }})()"#
+    )
 }
 
 fn cards_expression(kind: &str) -> String {

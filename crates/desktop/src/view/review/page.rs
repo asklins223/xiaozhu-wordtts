@@ -343,6 +343,7 @@ impl Desktop {
                 let matches = model.word_block_entries(block);
                 let paragraph = block.paragraph;
                 let figure = block.figure_id;
+                let scale = page_width / page.width;
                 let current = target == Some((index, paragraph, figure));
                 let linked = matches.contains(&self.review.entry.unwrap_or_default());
                 let selected = current && (linked || self.review.entry.is_none());
@@ -381,7 +382,6 @@ impl Desktop {
                 } else {
                     0.
                 };
-                let scale = page_width / page.width;
                 let id = matches
                     .iter()
                     .copied()

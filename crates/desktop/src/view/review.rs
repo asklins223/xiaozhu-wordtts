@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, ParentElement, Pixels, Stateful, Styled, Window, div,
-    img, prelude::*, px,
+    AnyElement, Context, Div, FontWeight, ObjectFit, ParentElement, Pixels, Stateful, Styled,
+    Window, div, img, prelude::*, px,
 };
 use wordtts_protocol::{
     GROUP_DISCOURSE_READING, GROUP_SENTENCE_READING, ReviewCounts, ReviewFigure,
@@ -937,13 +938,37 @@ impl Desktop {
             ReviewFigureContent::Unavailable => {
                 caption("配图无法预览", palette.error).into_any_element()
             }
-            ReviewFigureContent::Diagram { rows } => diagram(rows, palette).into_any_element(),
+            ReviewFigureContent::Diagram { rows } => {
+                self.ensure_review_figure(figure.id, cx);
+                match self.review.gallery.get(figure.id) {
+                    Some(FigureAsset::Ready(image)) => figure_image(image.clone()),
+                    Some(FigureAsset::Missing(_)) => diagram(rows, palette).into_any_element(),
+                    _ => caption("正在读取思维导图", palette.muted).into_any_element(),
+                }
+            }
             ReviewFigureContent::Table { rows } => table(rows, palette).into_any_element(),
             ReviewFigureContent::ParagraphRange => {
-                caption("转述提示图（录入时按原文生成）", palette.muted).into_any_element()
+                self.ensure_review_figure(figure.id, cx);
+                match self.review.gallery.get(figure.id) {
+                    Some(FigureAsset::Ready(image)) => figure_image(image.clone()),
+                    Some(FigureAsset::Missing(_)) => {
+                        caption("转述提示图读取失败", palette.error).into_any_element()
+                    }
+                    _ => caption("正在读取转述提示图", palette.muted).into_any_element(),
+                }
             }
         }
     }
+}
+
+fn figure_image(image: Arc<gpui::RenderImage>) -> AnyElement {
+    img(image)
+        .w_full()
+        .max_w(px(455.))
+        .h(px(200.))
+        .object_fit(ObjectFit::Contain)
+        .rounded(px(9.))
+        .into_any_element()
 }
 
 fn is_practice(group: &ReviewGroup, counts: &ReviewCounts) -> bool {
