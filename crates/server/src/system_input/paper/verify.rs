@@ -26,6 +26,8 @@ pub(in crate::system_input) fn verify_saved_groups(
             let mut materials = HashSet::new();
             for (index, entry) in section.entries.iter().enumerate() {
                 let number = entry.number.unwrap_or(index as u16 + 1).to_string();
+                let answers =
+                    super::answers::card_answers(&section.title, entry, &job.manuscript.segments);
                 verify_card(
                     page,
                     entry,
@@ -34,6 +36,7 @@ pub(in crate::system_input) fn verify_saved_groups(
                     info_acquisition,
                     &number,
                     &section_card_prompt(&section.title, entry, info_acquisition),
+                    Some(&answers),
                 )
                 .with_context(|| format!("第 {number} 题"))?;
                 if section.title == "回答问题" {
@@ -91,6 +94,7 @@ pub(super) fn verify_card(
     info_acquisition: bool,
     number: &str,
     prompt: &str,
+    answers: Option<&[String]>,
 ) -> Result<()> {
     let card = card_expression(kind, index);
     verify_card_in_scope(
@@ -101,6 +105,7 @@ pub(super) fn verify_card(
         info_acquisition,
         number,
         Some(prompt),
+        answers,
     )
 }
 
@@ -112,6 +117,7 @@ pub(super) fn verify_card_in_scope(
     info_acquisition: bool,
     number: &str,
     prompt: Option<&str>,
+    answers: Option<&[String]>,
 ) -> Result<()> {
     if let Some(prompt) = prompt {
         expect_text(
@@ -142,11 +148,14 @@ pub(super) fn verify_card_in_scope(
         let actual: Vec<String> = serde_json::from_value(
             page.eval(&format!("({expression}).map(row => row.input.value)"))?,
         )?;
-        let expected = entry
-            .answers
-            .iter()
-            .map(|answer| platform_text(answer).into_owned())
-            .collect::<Vec<_>>();
+        let expected = match answers {
+            Some(values) => values.to_vec(),
+            None => entry
+                .answers
+                .iter()
+                .map(|answer| platform_text(answer).into_owned())
+                .collect(),
+        };
         ensure!(
             same_rows(&actual, &expected),
             "保存后的「答案」与文稿不一致"

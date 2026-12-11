@@ -220,6 +220,7 @@ fn verify_question(
         false,
         &number,
         &card_stem(entry, false),
+        None,
     )?;
     if let Some(material) = entry
         .materials

@@ -150,6 +150,7 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                 false,
                 &number,
                 &card_stem(entry, *second),
+                None,
             )
             .with_context(|| format!("第 {number} 题"))?;
             if let Some((editor, _)) = listening_fields(page, entry, &scope, &number)?

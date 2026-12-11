@@ -274,6 +274,7 @@ fn visit(
                 (!retelling)
                     .then(|| platform_text(&entry.prompt))
                     .as_deref(),
+                None,
             )?;
             if retelling && image_plans[index].is_some() {
                 for page_number in [1, 2, 3] {

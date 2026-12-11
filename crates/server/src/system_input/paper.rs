@@ -17,6 +17,7 @@ use wordtts_protocol::{
 use crate::browser::{Browser, text_control};
 use crate::store::Store;
 
+mod answers;
 mod audio;
 mod base;
 mod response;
@@ -402,6 +403,7 @@ fn fill_section(
         let card = card_expression(kind, index);
         let number = entry.number.unwrap_or(index as u16 + 1).to_string();
         let prompt = section_card_prompt(&section.title, entry, info_acquisition);
+        let answers = answers::card_answers(&section.title, entry, &job.manuscript.segments);
         let upload_question_audio =
             upload_question_audio_for_section(&section.title, info_acquisition);
         trace_step(
@@ -413,6 +415,7 @@ fn fill_section(
                     store,
                     job,
                     entry,
+                    &answers,
                     kind,
                     index,
                     info_acquisition,
@@ -573,6 +576,7 @@ fn fill_card(
     store: &Store,
     job: &Job,
     entry: &ReviewEntry,
+    answers: &[String],
     kind: &str,
     index: usize,
     info_acquisition: bool,
@@ -627,7 +631,8 @@ fn fill_card(
         }
         select_answer(page, card, choice_answer(entry, number)?).context("选择正确答案")?;
     } else {
-        fill_answer_fields(page, entry, card, number)?;
+        fill_answer_rows(page, card, answers).with_context(|| format!("第{number}题参考答案"))?;
+        scoring::fill(page, card, &entry.scoring).with_context(|| format!("第{number}题"))?;
     }
     fill_score_fields(
         page,
