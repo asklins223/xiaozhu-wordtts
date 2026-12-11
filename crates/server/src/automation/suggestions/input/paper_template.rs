@@ -1,24 +1,26 @@
 use std::collections::BTreeSet;
 
 use wordtts_protocol::{
-    Job, PaperCategory, PaperChoice, PaperConfig, PaperSection, PaperTemplate,
-    PaperTemplateCatalog, PaperTemplateReview, ReviewKind, lexue_label_key,
+    Job, PaperChoice, PaperConfig, PaperEntryMode, PaperTemplateCatalog, PaperTemplateReview,
+    lexue_label_key,
 };
 
 use super::{Answer, Decider, Task};
-use crate::error::ServiceError;
-use crate::source::paper_template_section;
+use crate::automation::{paper_fields, question_groups};
+use crate::system_input::paper_options::{
+    TemplateFit, paper_sections, review_practice_templates, template_fit,
+};
 
 pub(super) struct TemplateChoices<'a> {
     pub(super) choices: Vec<&'a PaperChoice>,
     pub(super) outcome: TemplateMatch<'a>,
-    pub(super) confirmed_structure: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum TemplateMatch<'a> {
     Verified(&'a PaperChoice),
     Review(&'static str),
+    Ambiguous,
     Missing,
 }
 
@@ -27,22 +29,16 @@ pub(super) fn for_manuscript<'a>(
     catalog: &'a PaperTemplateCatalog,
     config: &PaperConfig,
 ) -> TemplateChoices<'a> {
-    let required = sections(job);
+    let required = paper_sections(job);
     let declarations = declarations(job);
     let scoped = catalog.templates_in_scope(config);
     let mut matching = Vec::new();
     let mut unverified = Vec::new();
     for template in &scoped {
-        match (required.as_ref(), supported_sections(template)) {
-            (Some(required), Some(supported)) => {
-                if required
-                    .iter()
-                    .all(|suite| same_sections(suite, &supported))
-                {
-                    matching.push(&template.choice);
-                }
-            }
-            _ => unverified.push(&template.choice),
+        match template_fit(required.as_deref(), template) {
+            TemplateFit::Matching => matching.push(&template.choice),
+            TemplateFit::Unverified => unverified.push(&template.choice),
+            TemplateFit::Mismatch => {}
         }
     }
     if let [name] = declarations.as_slice()
@@ -53,7 +49,6 @@ pub(super) fn for_manuscript<'a>(
         return TemplateChoices {
             choices: matching,
             outcome: TemplateMatch::Missing,
-            confirmed_structure: true,
         };
     }
     if matching.is_empty() {
@@ -64,13 +59,26 @@ pub(super) fn for_manuscript<'a>(
                 TemplateMatch::Review("请确认试卷模板，当前题型信息不足")
             },
             choices: unverified,
-            confirmed_structure: false,
         };
     }
     let nominated = match declarations.as_slice() {
         [] => match matching.as_slice() {
             [item] => Some(*item),
-            _ => None,
+            _ => match named_edition(job, &matching).and_then(|choice| {
+                if choice.is_some() {
+                    Ok(choice)
+                } else {
+                    named_format(job, &matching)
+                }
+            }) {
+                Ok(choice) => choice,
+                Err(reason) => {
+                    return TemplateChoices {
+                        choices: matching,
+                        outcome: TemplateMatch::Review(reason),
+                    };
+                }
+            },
         },
         [name] => matching
             .iter()
@@ -84,12 +92,11 @@ pub(super) fn for_manuscript<'a>(
         }
         Some(_) => TemplateMatch::Review("乐学有同名模板，请核对后选择"),
         None if !declarations.is_empty() => TemplateMatch::Review("请核对文稿中的模板名称和题型"),
-        None => TemplateMatch::Review("有多套模板适用，请选择试卷模板"),
+        None => TemplateMatch::Ambiguous,
     };
     TemplateChoices {
         choices: matching,
         outcome,
-        confirmed_structure: true,
     }
 }
 
@@ -98,24 +105,76 @@ pub(in crate::automation) fn review(
     catalog: &PaperTemplateCatalog,
     config: &PaperConfig,
     decider: Option<&dyn Decider>,
-) -> Result<PaperTemplateReview, ServiceError> {
+) -> PaperTemplateReview {
+    if !config.entry_mode.is_whole() {
+        return PaperTemplateReview {
+            catalog_synced_at: catalog.synced_at,
+            choices: Vec::new(),
+            matching: Vec::new(),
+            recommended: None,
+            sections: review_practice_templates(job, catalog, config),
+        };
+    }
     let selection = for_manuscript(job, catalog, config);
     let recommended = match selection.outcome {
         TemplateMatch::Verified(choice) => Some(choice.clone()),
-        TemplateMatch::Review(_) if selection.confirmed_structure => {
-            resolve_ambiguous(job, config, &selection.choices, decider)?.cloned()
-        }
+        TemplateMatch::Ambiguous => resolve_ambiguous(job, config, &selection.choices, decider)
+            .map(|(choice, _)| choice.clone()),
         _ => None,
     };
-    Ok(PaperTemplateReview {
+    let required = paper_sections(job);
+    let mut matching = Vec::new();
+    let mut unverified = Vec::new();
+    for template in catalog.templates_for(config) {
+        match template_fit(required.as_deref(), template) {
+            TemplateFit::Matching => matching.push(template.choice.clone()),
+            TemplateFit::Unverified => unverified.push(template.choice.clone()),
+            TemplateFit::Mismatch => {}
+        }
+    }
+    let choices = matching
+        .iter()
+        .cloned()
+        .chain(unverified)
+        .collect::<Vec<_>>();
+    PaperTemplateReview {
         catalog_synced_at: catalog.synced_at,
-        matching: if selection.confirmed_structure {
-            selection.choices.into_iter().cloned().collect()
-        } else {
-            Vec::new()
-        },
-        recommended,
-    })
+        recommended: recommended.filter(|choice| matching.contains(choice)),
+        choices,
+        matching,
+        sections: Default::default(),
+    }
+}
+
+pub(super) fn fill_practice_templates(
+    job: &Job,
+    catalog: &PaperTemplateCatalog,
+    config: &mut PaperConfig,
+) -> (Option<String>, bool) {
+    let choices = review_practice_templates(job, catalog, config);
+    let PaperEntryMode::BySection { templates, .. } = &mut config.entry_mode else {
+        return (None, false);
+    };
+    let sections = job.manuscript.paper_practice_sections();
+    if sections.is_empty() {
+        return (Some("此文稿没有可拆分的套卷大题".into()), false);
+    }
+    let mut waiting = None;
+    let mut refresh = false;
+    for section in sections {
+        let available = choices.get(&section.id);
+        if let Some(current) = templates.get(&section.id) {
+            if available.is_some_and(|available| available.choices.contains(current)) {
+                continue;
+            }
+        } else if let Some(choice) = available.and_then(|available| available.recommended.clone()) {
+            templates.insert(section.id, choice);
+            continue;
+        }
+        refresh |= available.is_none_or(|available| available.choices.is_empty());
+        waiting.get_or_insert_with(|| format!("请选择「{}」的专项模板", section.title));
+    }
+    (waiting, refresh)
 }
 
 pub(super) fn resolve_ambiguous<'a>(
@@ -123,22 +182,17 @@ pub(super) fn resolve_ambiguous<'a>(
     config: &PaperConfig,
     candidates: &[&'a PaperChoice],
     decider: Option<&dyn Decider>,
-) -> Result<Option<&'a PaperChoice>, ServiceError> {
-    let Some(decider) = decider.filter(|_| (2..=8).contains(&candidates.len())) else {
-        return Ok(None);
-    };
+) -> Option<(&'a PaperChoice, u8)> {
+    let decider = decider.filter(|_| (2..=8).contains(&candidates.len()))?;
     let labels = candidates
         .iter()
         .map(|choice| choice.label.as_str())
         .collect::<Vec<_>>();
-    let sections = job
-        .manuscript
-        .review
-        .iter()
-        .flat_map(|review| &review.groups)
-        .flat_map(|suite| &suite.groups)
-        .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
+    let sections = question_groups(job)
         .map(|group| group.title.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(12)
         .collect::<Vec<_>>()
         .join("、");
     let evidence = format!(
@@ -151,12 +205,14 @@ pub(super) fn resolve_ambiguous<'a>(
         config.grade_label,
         sections
     );
-    match decider.choose(Task::PaperTemplate, &evidence, &labels, false) {
-        Ok(Answer::Option(index)) => Ok(candidates.get(index).copied()),
-        Ok(Answer::Unsure | Answer::Sync) => Ok(None),
+    match decider.choose(Task::PaperTemplate, &evidence, &labels) {
+        Ok(Answer::Selected { index, confidence }) => {
+            candidates.get(index).map(|choice| (*choice, confidence))
+        }
+        Ok(Answer::Unsure) => None,
         Err(error) => {
             eprintln!("本机模型未能选择乐学模板，保留模板候选：{error}");
-            Ok(None)
+            None
         }
     }
 }
@@ -178,47 +234,55 @@ fn declarations(job: &Job) -> Vec<String> {
         .collect()
 }
 
-fn sections(job: &Job) -> Option<Vec<Vec<PaperSection>>> {
-    let review = job.manuscript.review.as_ref()?;
-    let suites = review
-        .groups
-        .iter()
-        .map(|suite| {
-            suite
-                .groups
-                .iter()
-                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
-                .map(|group| {
-                    group
-                        .paper_section
-                        .or_else(|| paper_template_section(&group.title))
-                        .filter(|section| *section != PaperSection::Other)
-                })
-                .collect::<Option<Vec<_>>>()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let suites: Vec<_> = suites
-        .into_iter()
-        .filter(|suite| !suite.is_empty())
-        .collect();
-    (!suites.is_empty()).then_some(suites)
-}
-
-fn supported_sections(template: &PaperTemplate) -> Option<Vec<PaperSection>> {
-    match template.category {
-        PaperCategory::QuestionPractice => {
-            Some(vec![paper_template_section(&template.choice.label)?])
-        }
-        PaperCategory::ListeningExam if template.question_types.is_empty() => None,
-        PaperCategory::ListeningExam => template
-            .question_types
+fn named_edition<'a>(
+    job: &Job,
+    choices: &[&'a PaperChoice],
+) -> Result<Option<&'a PaperChoice>, &'static str> {
+    const EDITIONS: [&str; 5] = ["人教", "外研", "沪教", "译林", "仁爱"];
+    let mut editions = EDITIONS.into_iter().filter(|edition| {
+        job.manuscript.filename.contains(edition)
+            || paper_fields(job, &["教材版本", "教材版别"]).any(|value| value.contains(edition))
+    });
+    let Some(edition) = editions.next() else {
+        return Ok(None);
+    };
+    if editions.next().is_some()
+        || EDITIONS
             .iter()
-            .map(|question| paper_template_section(&question.label))
-            .collect(),
+            .any(|other| *other != edition && job.manuscript.title.contains(other))
+    {
+        return Err("文稿中的教材版本有冲突，请核对试卷模板");
     }
+    let mut matches = choices
+        .iter()
+        .copied()
+        .filter(|choice| choice.label.contains(edition));
+    let choice = matches.next();
+    Ok(choice.filter(|_| matches.next().is_none()))
 }
 
-fn same_sections(required: &[PaperSection], available: &[PaperSection]) -> bool {
-    required.iter().all(|section| available.contains(section))
-        && available.iter().all(|section| required.contains(section))
+fn named_format<'a>(
+    job: &Job,
+    choices: &[&'a PaperChoice],
+) -> Result<Option<&'a PaperChoice>, &'static str> {
+    let new_format = |label: &str| {
+        let label = lexue_label_key(label);
+        label.contains("新题型") || label.ends_with("(新)") || label.ends_with("-新")
+    };
+    let newer: Vec<_> = choices
+        .iter()
+        .copied()
+        .filter(|choice| new_format(&choice.label))
+        .collect();
+    if newer.is_empty() || newer.len() == choices.len() {
+        return Ok(None);
+    }
+    let title = job.manuscript.title.as_str();
+    if let [choice] = newer.as_slice()
+        && (job.manuscript.filename.contains("新题型")
+            || (!title.contains("模板") && new_format(title)))
+    {
+        return Ok(Some(*choice));
+    }
+    Err("新旧模板均符合题型，请核对后选择试卷模板")
 }

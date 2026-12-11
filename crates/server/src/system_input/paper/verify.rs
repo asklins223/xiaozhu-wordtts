@@ -21,7 +21,7 @@ pub(in crate::system_input) fn verify_saved_groups(
         None,
         &mut |page, section, kind, info_acquisition| {
             if retelling::applies(section) {
-                return retelling::verify(page, job, section);
+                return retelling::verify(page, job, group, section);
             }
             let mut materials = HashSet::new();
             for (index, entry) in section.entries.iter().enumerate() {

@@ -474,6 +474,20 @@ fn paper_schema(_: &mut SchemaGenerator) -> Schema {
             "year": {"type":"integer", "description":"2000 to 2100 for a complete plan."},
             "answer_time_minutes": {"type":"integer", "description":"1 to 60 minutes for a complete plan."},
             "template_id": {"type":"string"}, "template_name": {"type":"string"},
+            "entry_mode": {
+                "description": "Default whole paper, or one practice per major heading. For by_section, set category to question_practice, leave template_id and template_name empty, and supply a template for each zero-based suite/major group path.",
+                "oneOf": [
+                    {"type":"object", "required":["mode"], "properties":{"mode":{"const":"whole"}}},
+                    {"type":"object", "required":["mode","templates"], "properties":{
+                        "mode":{"const":"by_section"},
+                        "templates":{"type":"object","additionalProperties":{
+                            "type":"object","required":["id","label"],
+                            "properties":{"id":{"type":"string"},"label":{"type":"string"}}
+                        }},
+                        "names":{"type":"object","description":"Optional full record names keyed by the same suite/major path. An omitted name defaults to paper name · major heading.","additionalProperties":{"type":"string","minLength":1,"maxLength":256}}
+                    }}
+                ]
+            },
             "paper_type_id": {"type":["string", "null"], "description":"Use the catalog for a listening exam."},
             "paper_type_label": {"type":["string", "null"]}
         }

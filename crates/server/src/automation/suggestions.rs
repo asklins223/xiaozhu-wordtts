@@ -6,7 +6,7 @@ pub(super) mod input;
 pub(super) mod voice;
 
 /// 本机模型负责的训练任务。证据不足时模型会要求人工确认。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Task {
     Voice,
     City,
@@ -16,20 +16,14 @@ pub(super) enum Task {
     PaperTemplate,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Answer {
-    Option(usize),
+    Selected { index: usize, confidence: u8 },
     Unsure,
-    Sync,
 }
 
 pub(super) trait Decider {
-    fn choose(
-        &self,
-        task: Task,
-        evidence: &str,
-        options: &[&str],
-        sync: bool,
-    ) -> Result<Answer, ServiceError>;
+    fn choose(&self, task: Task, evidence: &str, options: &[&str]) -> Result<Answer, ServiceError>;
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -117,6 +111,14 @@ impl Decision {
         self.suggested.as_deref().filter(|_| self.applied)
     }
 
+    fn attribute_to_model(&mut self, confidence: Option<u8>) {
+        self.model = Some(super::model::model_id(super::model::Slot::Decision).into());
+        self.confidence = confidence;
+        if confidence.is_none() {
+            self.suggested = None;
+        }
+    }
+
     pub(super) fn title(
         unit_id: &str,
         suggestion: &wordtts_protocol::TextbookTitleSuggestion,
@@ -129,9 +131,10 @@ impl Decision {
         };
         let (model, evidence) = match suggestion.origin {
             TextbookTitleOrigin::Published => (None, "乐学已发布课名"),
-            TextbookTitleOrigin::LocalTranslation => {
-                (Some(super::model::MODEL_LABEL.into()), "本机课名译稿")
-            }
+            TextbookTitleOrigin::LocalTranslation => (
+                Some(super::model::model_id(super::model::Slot::Translation).into()),
+                "本机课名译稿",
+            ),
         };
         let title = &suggestion.title;
         Self {

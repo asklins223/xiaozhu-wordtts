@@ -101,7 +101,13 @@ impl Desktop {
                 self.system_input.close_editor();
                 self.system_input.expanded_catalog = None;
                 self.system_input.paper_picker = None;
-                "system-input"
+                if self.system_input.paper_edit_version.take().is_some() {
+                    self.system_input.error = None;
+                    self.refresh_system_input(cx);
+                    "system-input-revise"
+                } else {
+                    "system-input"
+                }
             }
             Overlay::SpeechLogin => unreachable!(),
         };
@@ -130,6 +136,9 @@ impl Desktop {
             Overlay::ReadingSettings => "朗读设置".into(),
             Overlay::Voices(target) => format!("为{}选择音色", target.label(&self.speakers())),
             Overlay::AudioImport => "导入已有音频".into(),
+            Overlay::SystemInput if self.system_input.paper_edit_version.is_some() => {
+                "修改录入配置".into()
+            }
             Overlay::SystemInput => match self.system_input.kind {
                 EntryKind::Paper => "录入试卷",
                 EntryKind::Textbook => "录入课文",
@@ -219,7 +228,8 @@ impl Desktop {
         );
         let paper_setup = overlay == Overlay::SystemInput
             && self.system_input.kind == EntryKind::Paper
-            && self.system_input.state.is_none();
+            && (self.system_input.state.is_none()
+                || self.system_input.paper_edit_version.is_some());
         let entry_catalog_missing = overlay == Overlay::SystemInput
             && self.system_input.state.is_none()
             && match self.system_input.kind {
@@ -241,6 +251,18 @@ impl Desktop {
                 208.
             }
             Overlay::SystemInput if entry_catalog_missing => 336.,
+            Overlay::SystemInput
+                if paper_setup && self.system_input.paper_revision_scope_locked() =>
+            {
+                let row_height = if width >= px(700.) { 45. } else { 64. };
+                (270. + row_height * self.system_input.paper_setup.practice_sections.len() as f32)
+                    .min(545.)
+            }
+            Overlay::SystemInput
+                if paper_setup && self.system_input.paper_setup.input_issue.is_some() =>
+            {
+                300.
+            }
             Overlay::SystemInput if paper_setup => 545.,
             Overlay::SystemInput => 520.,
             _ => 552.,

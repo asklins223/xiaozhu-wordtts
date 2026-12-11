@@ -6,9 +6,9 @@ use gpui::{
 };
 use uuid::Uuid;
 use wordtts_protocol::{
-    AutomationDraftRequest, AutomationGoal, AutomationPhase, AutomationRunRequest, AutomationState,
-    AutomationStatus, AutomationVoiceChoiceRequest, EntryKind, GenerateRequest, PaperChoice,
-    SegmentEdit, Stage, SystemInputConfig,
+    AutomationDraftRequest, AutomationGoal, AutomationModelKind, AutomationPhase,
+    AutomationRunRequest, AutomationState, AutomationStatus, AutomationVoiceChoiceRequest,
+    EntryKind, GenerateRequest, PaperChoice, SegmentEdit, Stage, SystemInputConfig,
 };
 
 use crate::components::material::{Surface, surface};
@@ -507,6 +507,9 @@ impl Desktop {
         shown_templates: Vec<PaperChoice>,
         cx: &mut Context<Self>,
     ) {
+        if self.system_input.paper_edit_version.is_some() {
+            return;
+        }
         let Some(id) = self.job.as_ref().map(|job| job.id) else {
             return;
         };
@@ -610,7 +613,11 @@ impl Desktop {
         self.open_input_configuration(cx);
     }
 
-    pub(crate) fn choose_automation_model(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn choose_automation_model(
+        &mut self,
+        slot: AutomationModelKind,
+        cx: &mut Context<Self>,
+    ) {
         if self.client.is_none() || self.settings_resource_request {
             return;
         }
@@ -620,7 +627,7 @@ impl Desktop {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择本机模型（.gguf）".into()),
+            prompt: Some(format!("选择{}（.gguf）", slot.label()).into()),
         });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
@@ -631,7 +638,7 @@ impl Desktop {
                         if let [path] = paths.as_slice() {
                             let path = path.clone();
                             this.change_extensions(cx, move |client| {
-                                client.import_automation_model(&path)
+                                client.import_automation_model(&path, slot)
                             });
                         }
                     }

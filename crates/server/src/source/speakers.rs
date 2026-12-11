@@ -6,6 +6,11 @@ use wordtts_protocol::{Manuscript, ReviewGroup, ReviewKind, ScriptLine, VoiceRol
 
 use super::language;
 
+mod textbook;
+
+pub(super) use textbook::correct_speakers as correct_textbook_speakers;
+pub(crate) use textbook::voice_roles as textbook_voice_roles;
+
 static MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[（(]\s*([WwMmＷｗＭｍ])\s*[）)]\s*[:：]?|([WwMmＷｗＭｍ])\s*[:：])\s*(.*)$")
         .unwrap()

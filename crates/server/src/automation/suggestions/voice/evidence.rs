@@ -84,7 +84,7 @@ fn identity(text: &str) -> Option<VoiceRole> {
     static ENGLISH_TAIL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?i)^(?:$|[.!,;:"”。，！；：]|['’]$|"#,
-            r"(?:at|from|in|of|on|with|who|that|called|named|reading|standing|wearing|but)\b)",
+            r"(?:at|from|in|of|on|with|who|that|called|named|reading|standing|wearing|assigned|but)\b)",
         ))
         .unwrap()
     });
@@ -132,12 +132,15 @@ fn identity(text: &str) -> Option<VoiceRole> {
 }
 
 pub(super) fn introduction(text: &str) -> impl Iterator<Item = VoiceRole> + '_ {
-    static ENGLISH: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^i(?:\s+am|['’]m)\s+(.+)$").unwrap());
+    static ENGLISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:yes|well|actually|right),\s*)?i(?:\s+am|['’]m)\s+(.+)$").unwrap()
+    });
     text.lines().filter_map(|line| {
         let line = line.trim().trim_start_matches(['"', '“', '‘', '\'']);
         let words = line
             .strip_prefix("我就是")
+            .or_else(|| line.strip_prefix("我才是"))
+            .or_else(|| line.strip_prefix("我正是"))
             .or_else(|| line.strip_prefix("我是"))
             .or_else(|| ENGLISH.captures(line)?.get(1).map(|value| value.as_str()))?;
         identity(words)
@@ -154,8 +157,13 @@ mod tests {
             "I’m her older brother. Call me Robin.",
             "I’m the boy with the red bag.",
             "我是她的弟弟。",
+            "“我才是他的哥哥。”",
         ];
-        let female = ["I am their aunt.", "我是一个女孩！"];
+        let female = [
+            "I am their aunt.",
+            "我是一个女孩！",
+            "Yes, I’m the girl who left the book here.",
+        ];
         for (texts, expected) in [
             (male.as_slice(), VoiceRole::Male),
             (female.as_slice(), VoiceRole::Female),
@@ -175,6 +183,8 @@ mod tests {
             "Alex said, ‘I am a boy.’",
             "我是来接他的妈妈的。",
             "他说他是弟弟。",
+            "Yes, I am not the sister.",
+            "Well, if I were her brother, I would call home.",
         ] {
             assert!(introduction(text).next().is_none(), "{text}");
         }

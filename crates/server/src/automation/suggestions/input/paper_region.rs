@@ -1,40 +1,27 @@
 use wordtts_protocol::{PaperChoice, PaperConfig, PaperOptions};
 
 use super::{Answer, Candidate, Catalog, Decider, Decision, Task, key};
-use crate::error::ServiceError;
 
 pub(super) fn suggest(
     config: &mut PaperConfig,
     options: &PaperOptions,
-    evidence: &str,
+    sources: &[&str],
+    infer_city: bool,
     decider: Option<&dyn Decider>,
     fill_district: bool,
-) -> Result<Vec<Decision>, ServiceError> {
+) -> Vec<Decision> {
     let mut decisions = Vec::new();
-    let normalized = key(evidence);
-    let named: Vec<_> = options
-        .provinces
-        .iter()
-        .filter(|province| normalized.contains(&key(&province.choice.label)))
-        .collect();
-    if config.province_id.is_empty() && config.city_id.is_empty() && !named.is_empty() {
-        let decision = Decision::rank(
-            "paper.province".into(),
-            Catalog::Paper,
-            named
-                .iter()
-                .map(|province| Candidate::new(&province.choice.id, &province.choice.label, 100))
-                .collect(),
-            evidence,
-        );
-        let Some(province) = decision.accepted().and_then(|id| options.province(id)) else {
-            return Ok(vec![decision]);
-        };
-        config.province_id.clone_from(&province.choice.id);
-        config.province_label.clone_from(&province.choice.label);
-        decisions.push(decision);
-    }
+    let evidence = sources.join("\n");
+    let normalized: Vec<_> = sources.iter().map(|source| key(source)).collect();
     if config.city_id.is_empty() {
+        let named: Vec<_> = options
+            .provinces
+            .iter()
+            .filter(|province| {
+                let label = key(&province.choice.label);
+                normalized.iter().any(|source| source.contains(&label))
+            })
+            .collect();
         let cities: Vec<_> = options
             .provinces
             .iter()
@@ -47,60 +34,120 @@ pub(super) fn suggest(
                     .iter()
                     .map(move |city| (province, &city.choice))
             })
+            .filter(|(province, city)| {
+                normalized
+                    .iter()
+                    .any(|source| mentioned_city(source, &province.choice, city))
+            })
             .collect();
-        let matched: Vec<usize> = cities
-            .iter()
-            .enumerate()
-            .filter(|(_, (province, city))| mentioned_city(&normalized, &province.choice, city))
-            .map(|(index, _)| index)
-            .collect();
-        let mut picked = match matched.as_slice() {
-            [index] => Some(*index),
+        let mut individually_named = normalized.iter().filter_map(|source| {
+            let mut found = cities
+                .iter()
+                .filter(|(province, city)| mentioned_city(source, &province.choice, city));
+            let (_, city) = found.next()?;
+            found.next().is_none().then_some(&city.id)
+        });
+        let conflicting_titles = individually_named
+            .next()
+            .is_some_and(|first| individually_named.any(|id| id != first));
+        let conflicting_province = named.len() > 1
+            || named.first().is_some_and(|named| {
+                !cities.is_empty()
+                    && !cities
+                        .iter()
+                        .any(|(province, _)| province.choice.id == named.choice.id)
+            });
+        let mut model_answer = None;
+        let selected = match cities.as_slice() {
+            [(province, city)] if !conflicting_province => Some((*province, *city)),
+            _ if !conflicting_titles
+                && !conflicting_province
+                && infer_city
+                && (2..=8).contains(&cities.len()) =>
+            {
+                if let Some(decider) = decider {
+                    let labels: Vec<_> =
+                        cities.iter().map(|(_, city)| city.label.as_str()).collect();
+                    match decider.choose(Task::City, &evidence, &labels) {
+                        Ok(answer) => model_answer = Some(answer),
+                        Err(error) => eprintln!("本机判定模型未能判断考区：{error}"),
+                    }
+                }
+                match model_answer {
+                    Some(Answer::Selected { index, .. }) => {
+                        cities.get(index).copied().filter(|(province, _)| {
+                            named
+                                .first()
+                                .is_none_or(|named| province.choice.id == named.choice.id)
+                        })
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         };
-        if picked.is_none()
-            && (2..=8).contains(&matched.len())
-            && let Some(decider) = decider
-        {
-            let labels: Vec<&str> = matched
-                .iter()
-                .map(|index| cities[*index].1.label.as_str())
-                .collect();
-            match decider.choose(Task::City, evidence, &labels, false) {
-                Ok(Answer::Option(index)) => picked = Some(matched[index]),
-                Ok(Answer::Unsure | Answer::Sync) => {}
-                Err(error) => eprintln!("本机模型未能判断城市，保留地区待选：{error}"),
-            }
-        }
-        let decision = Decision::rank(
-            "paper.city".into(),
-            Catalog::Paper,
-            cities
-                .iter()
-                .enumerate()
-                .map(|(index, (_, city))| {
-                    Candidate::new(
-                        &city.id,
-                        &city.label,
-                        if picked == Some(index) { 100 } else { 0 },
-                    )
-                })
-                .collect(),
-            evidence,
-        );
-        if let Some((province, city)) = picked.and_then(|index| cities.get(index).copied()) {
+        if let Some((province, city)) = selected {
             config.province_id.clone_from(&province.choice.id);
             config.province_label.clone_from(&province.choice.label);
             config.city_id.clone_from(&city.id);
             config.city_label.clone_from(&city.label);
+        } else if config.province_id.is_empty()
+            && !conflicting_province
+            && let [province] = named.as_slice()
+        {
+            config.province_id.clone_from(&province.choice.id);
+            config.province_label.clone_from(&province.choice.label);
+            decisions.push(Decision::rank(
+                "paper.province".into(),
+                Catalog::Paper,
+                vec![Candidate::new(
+                    &province.choice.id,
+                    &province.choice.label,
+                    100,
+                )],
+                &evidence,
+            ));
         }
-        decisions.push(decision);
+
+        if !cities.is_empty() {
+            let mut decision = Decision::rank(
+                "paper.city".into(),
+                Catalog::Paper,
+                cities
+                    .iter()
+                    .map(|(_, city)| {
+                        Candidate::new(
+                            &city.id,
+                            &city.label,
+                            if selected.is_some_and(|(_, selected)| selected.id == city.id) {
+                                100
+                            } else {
+                                0
+                            },
+                        )
+                    })
+                    .collect(),
+                &evidence,
+            );
+            match model_answer {
+                Some(Answer::Selected { confidence, .. }) if decision.applied => {
+                    decision.attribute_to_model(Some(confidence));
+                }
+                Some(_) => decision.attribute_to_model(None),
+                None if !decision.applied => {
+                    decision.suggested = None;
+                    decision.confidence = None;
+                }
+                None => {}
+            }
+            decisions.push(decision);
+        }
     }
     if fill_district
         && let Some(city) = options
             .province(&config.province_id)
             .and_then(|province| province.city(&config.city_id))
-        && let Some(district) = attached_district(&normalized, &city.choice, &city.districts)
+        && let Some(district) = attached_district(&key(&evidence), &city.choice, &city.districts)
     {
         config.district_ids.push(district.id.clone());
         config.district_labels.push(district.label.clone());
@@ -108,10 +155,10 @@ pub(super) fn suggest(
             "paper.districts".into(),
             Catalog::Paper,
             vec![Candidate::new(&district.id, &district.label, 100)],
-            evidence,
+            &evidence,
         ));
     }
-    Ok(decisions)
+    decisions
 }
 
 fn mentioned_city(evidence: &str, province: &PaperChoice, city: &PaperChoice) -> bool {

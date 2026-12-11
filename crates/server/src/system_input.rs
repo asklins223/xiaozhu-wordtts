@@ -81,6 +81,7 @@ pub fn start(
     configure(store, job, request, PlanUpdate::Create)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum PlanUpdate {
     Create,
     Revise { expected_input_version: u64 },
@@ -101,7 +102,7 @@ pub(super) fn configure(
     if job.stage != Stage::Accepted {
         return Err(ServiceError::conflict("请先确认音频"));
     }
-    let previous = load(store, job.id).map_err(ServiceError::internal)?;
+    let mut previous = load(store, job.id).map_err(ServiceError::internal)?;
     match (update, previous.as_ref()) {
         (PlanUpdate::Create, Some(_)) => {
             return Err(ServiceError::conflict("这批音频已有系统录入任务"));
@@ -128,6 +129,12 @@ pub(super) fn configure(
         && previous.plan.payload_hash == plan.payload_hash
     {
         return Ok(previous.clone());
+    }
+    if let Some(previous) = &mut previous
+        && plan.kind == EntryKind::Paper
+    {
+        plan::replan::align_paper_hashes(job, &plan, previous).map_err(ServiceError::internal)?;
+        plan::replan::check_paper_revision(&plan, previous)?;
     }
     let units = plan::replan::units(&plan, previous.as_ref())?;
     let state = SystemInputState {
@@ -173,6 +180,9 @@ pub(super) fn begin(
     }
     if !state.can_run() {
         return Err(ServiceError::conflict("目前没有可开始录入的单元"));
+    }
+    if let wordtts_protocol::SystemInputConfig::Paper(config) = &state.plan.config {
+        paper_options::recheck_saved_paper(store, job, config)?;
     }
     state.status = InputRunStatus::Running;
     save_update(store, job.id, &mut state).map_err(ServiceError::internal)?;

@@ -63,6 +63,7 @@ pub(super) struct SystemInput {
     pub(crate) field_scroll: UniformListScrollHandle,
     pub(crate) copied: Option<InputCopy>,
     pub(crate) config_imported: bool,
+    pub(crate) paper_edit_version: Option<u64>,
     pub(super) paper: PaperConfig,
     pub(super) kind: EntryKind,
     pub(super) editor: Option<Entity<TextEditor>>,
@@ -77,10 +78,12 @@ pub(super) enum SystemInputField {
     TextbookLesson(usize),
     TextbookClass(Option<usize>, ClassificationField),
     PaperName,
+    PaperSectionName(usize),
     Province,
     City,
     Region,
     PaperTemplate,
+    PaperSectionTemplate(usize),
     PaperStage,
     PaperGrade,
     PaperYear,
@@ -99,10 +102,22 @@ impl SystemInput {
         };
         match field {
             PaperName => "paper.name".into(),
+            PaperSectionName(index) => self
+                .paper_setup
+                .practice_sections
+                .get(index)
+                .map(|section| format!("paper.section_name.{}", section.id))
+                .unwrap_or_default(),
             Province => "paper.province".into(),
             City => "paper.city".into(),
             Region => "paper.districts".into(),
             PaperTemplate => "paper.template".into(),
+            PaperSectionTemplate(index) => self
+                .paper_setup
+                .practice_sections
+                .get(index)
+                .map(|section| format!("paper.section_template.{}", section.id))
+                .unwrap_or_default(),
             PaperStage => "paper.stage".into(),
             PaperGrade => "paper.grade".into(),
             PaperYear => "paper.year".into(),
@@ -125,9 +140,17 @@ impl SystemInput {
 
     pub(crate) fn setup_issues(&self) -> Vec<SetupIssue> {
         if self.kind == EntryKind::Paper {
+            if let Some(message) = &self.paper_setup.input_issue {
+                return vec![SetupIssue {
+                    message: message.clone(),
+                    field: None,
+                }];
+            }
             let paper = &self.paper;
             let mut issues = Vec::new();
-            if let Err(message) = paper.validate_name() {
+            if paper.entry_mode.is_whole()
+                && let Err(message) = paper.validate_name()
+            {
                 issues.push(SetupIssue {
                     message: message.into(),
                     field: Some(SystemInputField::PaperName),
@@ -177,16 +200,15 @@ impl SystemInput {
                     field: Some(SystemInputField::PaperDuration),
                 });
             }
-            if let Err(message) = paper.validate_template() {
+            if let Err((index, message)) =
+                paper.validate_practice_names(&self.paper_setup.practice_sections)
+            {
                 issues.push(SetupIssue {
-                    message: if self.paper_setup.templates.has_data() {
-                        message.into()
-                    } else {
-                        "请在「平台模板」中同步目录".into()
-                    },
-                    field: Some(SystemInputField::PaperTemplate),
+                    message,
+                    field: Some(SystemInputField::PaperSectionName(index)),
                 });
             }
+            issues.extend(self.paper_template_issues());
             return issues;
         }
         self.textbook_setup_issue().into_iter().collect()
@@ -245,10 +267,23 @@ impl SystemInput {
         let paper = &self.paper;
         match field {
             PaperName => paper.name.clone(),
+            PaperSectionName(index) => self
+                .paper_setup
+                .practice_sections
+                .get(index)
+                .map(|section| {
+                    paper
+                        .unit_name(&section.id, &section.title, true)
+                        .into_owned()
+                })
+                .unwrap_or_default(),
             Province => paper.province_label.clone(),
             City => paper.city_label.clone(),
             Region => self.region_summary(),
             PaperTemplate => paper.template_name.clone(),
+            PaperSectionTemplate(index) => self
+                .practice_template(index)
+                .map_or_else(String::new, |choice| choice.label.clone()),
             PaperStage => paper.stage_label.clone(),
             PaperGrade => paper.grade_label.clone(),
             PaperYear => paper.year.to_string(),
@@ -308,6 +343,7 @@ impl SystemInput {
                 candidate.validate_name().map_err(anyhow::Error::msg)?;
                 paper.name = candidate.name;
             }
+            PaperSectionName(index) => self.save_practice_name(index, value)?,
             PaperYear => {
                 let candidate = PaperConfig {
                     year: value.parse().unwrap_or_default(),
@@ -373,9 +409,11 @@ impl Default for SystemInput {
             field_scroll: UniformListScrollHandle::new(),
             copied: None,
             config_imported: false,
+            paper_edit_version: None,
             paper: PaperConfig {
                 name: String::new(),
                 category: PaperCategory::ListeningExam,
+                entry_mode: Default::default(),
                 province_id: String::new(),
                 province_label: String::new(),
                 city_id: String::new(),
@@ -418,6 +456,10 @@ impl Desktop {
         };
         self.system_input.kind = kind;
         self.system_input.paper.name = job.manuscript.title.clone();
+        self.system_input.paper_setup.input_issue = review
+            .paper_input_issue()
+            .map(|issue| issue.message.clone());
+        self.system_input.paper_setup.practice_sections = job.manuscript.paper_practice_sections();
     }
 
     pub(crate) fn open_input_configuration(&mut self, cx: &mut Context<Self>) {
@@ -455,6 +497,12 @@ impl Desktop {
                     self.workflow.state.input_reviewed && config.answer_time_minutes != 0;
                 let has_reviewed_year = self.workflow.state.input_reviewed && has_year;
                 self.system_input.paper.clone_from(config);
+                if !self.system_input.paper_setup.practice_sections.is_empty()
+                    && config.entry_mode.is_whole()
+                {
+                    self.system_input
+                        .apply_paper_category(PaperCategory::ListeningExam);
+                }
                 if self.system_input.paper.year == 0 {
                     self.system_input.paper.year = current_paper_year();
                 }
@@ -692,7 +740,12 @@ impl Desktop {
                                         "entry.paper_category"
                                             if !this
                                                 .system_input
-                                                .is_edited_key("paper:category") =>
+                                                .is_edited_key("paper:category")
+                                                && this
+                                                    .system_input
+                                                    .paper_setup
+                                                    .practice_sections
+                                                    .is_empty() =>
                                         {
                                             let category = match fact.value.as_str() {
                                                 "listening_exam" => PaperCategory::ListeningExam,
@@ -769,7 +822,10 @@ impl Desktop {
             .as_ref()
             .is_none_or(|current| current.status != state.status);
         self.system_input.state = Some(Arc::new(state));
-        if outcome_changed && self.overlay == Some(Overlay::SystemInput) {
+        if outcome_changed
+            && self.overlay == Some(Overlay::SystemInput)
+            && self.system_input.paper_edit_version.is_none()
+        {
             self.overlay = None;
             self.review.entry_open = true;
             self.focus_after_render = Some("review-mode-entry");
@@ -887,15 +943,10 @@ impl Desktop {
         let editor = cx.new(|_| TextEditor::new(value, focus.clone()));
         self.system_input.editor_watch = Some(cx.observe(&editor, |this, _, cx| {
             if this.system_input.paper_picker.is_some()
-                || matches!(
-                    this.system_input.expanded_catalog,
-                    Some(
-                        SystemInputField::Province
-                            | SystemInputField::City
-                            | SystemInputField::Region
-                            | SystemInputField::PaperTemplate
-                    )
-                )
+                || this
+                    .system_input
+                    .expanded_catalog
+                    .is_some_and(SystemInputField::is_paper_search)
             {
                 this.system_input
                     .field_scroll
@@ -945,13 +996,15 @@ impl Desktop {
         };
         let id = job.id;
         let revision = self.system_input.revision;
+        let input_version = self.system_input.paper_edit_version;
         self.busy = Some("正在准备录入");
         self.system_input.error = None;
         Self::request(
             cx,
             move || {
-                let plan = match client.start_system_input(id, &request) {
+                let plan = match client.configure_system_input(id, &request, input_version) {
                     Ok(plan) => plan,
+                    Err(error) if input_version.is_some() => return Err(error),
                     Err(error) => {
                         return match client.system_input(id) {
                             Ok(Some(state)) => Ok((state, Some(error.to_string()))),
@@ -959,6 +1012,9 @@ impl Desktop {
                         };
                     }
                 };
+                if !plan.can_run() {
+                    return Ok((plan, None));
+                }
                 match client.run_system_input(id, plan.version) {
                     Ok(state) => Ok((state, None)),
                     Err(error) => {
@@ -977,6 +1033,7 @@ impl Desktop {
                         let running = state.status.is_active();
                         this.review.entry_open = true;
                         this.overlay = None;
+                        this.system_input.paper_edit_version = None;
                         this.focus_after_render = Some("review-mode-entry");
                         this.receive_system_input(state, cx);
                         this.system_input.error = error;
@@ -1197,15 +1254,11 @@ impl Desktop {
             if self.system_input.inline_editor_field.is_some() {
                 self.cancel_inline_field(cx);
                 cx.stop_propagation();
-            } else if matches!(
-                self.system_input.expanded_catalog,
-                Some(
-                    SystemInputField::Province
-                        | SystemInputField::City
-                        | SystemInputField::Region
-                        | SystemInputField::PaperTemplate
-                )
-            ) {
+            } else if self
+                .system_input
+                .expanded_catalog
+                .is_some_and(SystemInputField::is_paper_search)
+            {
                 self.close_paper_search(cx);
                 cx.stop_propagation();
             } else if self.system_input.paper_picker.is_some() {
@@ -1222,17 +1275,13 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if let Some(field) = self.system_input.expanded_catalog.filter(|field| {
-            matches!(
-                field,
-                SystemInputField::Province
-                    | SystemInputField::City
-                    | SystemInputField::Region
-                    | SystemInputField::PaperTemplate
-            )
-        }) {
+        if let Some(field) = self
+            .system_input
+            .expanded_catalog
+            .filter(|field| field.is_paper_search())
+        {
             let query = self.system_input.field_text(cx).to_owned();
-            if field == SystemInputField::PaperTemplate {
+            if field.is_paper_template() {
                 let mut matches = self
                     .system_input
                     .filtered_paper_choices(field, &query)

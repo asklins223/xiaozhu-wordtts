@@ -747,6 +747,48 @@ fn record_score_note_is_not_a_major_heading() -> Result<()> {
 }
 
 #[test]
+fn a_numbered_foshan_heading_keeps_its_questions_without_score_parentheses() -> Result<()> {
+    let (mut docx, original, original_audio) = parse_sample("佛山外研八上U6（综合）.docx")?;
+    let first = docx
+        .paragraphs
+        .iter_mut()
+        .find(|paragraph| paragraph.text.starts_with("一、模仿朗读"))
+        .context("缺少模仿朗读标题")?;
+    first.text = "一、模仿朗读 共1题，满分6分".into();
+    let mut audio = Segments::default();
+    let parsed = parse(&docx, "佛山外研八上U6（综合）", &mut audio)?.context("未识别套卷")?;
+    assert!(parsed.paper_input_issue().is_none());
+    assert_eq!(parsed.counts().entries, original.counts().entries);
+    assert_eq!(parsed.groups[0].groups.len(), 3);
+    assert_eq!(parsed.groups[0].groups[0].title, "模仿朗读");
+    assert_eq!(parsed.groups[0].groups[0].entries[0].score, Some(6.0));
+    assert_eq!(audio.items.len(), 24);
+    for (old, actual) in original_audio.items.iter().zip(&audio.items) {
+        assert_eq!((old.id, &old.text), (actual.id, &actual.text));
+    }
+    Ok(())
+}
+
+#[test]
+fn locates_an_unsupported_numbered_paper_section() -> Result<()> {
+    let docx = synthetic(&[
+        "一、听后选择（共1题）",
+        "1. Where is Anna?",
+        "A. At home. B. At school.",
+        "录音稿：W: I am at school.",
+        "二、听后填空（共1题）",
+        "2. Fill in the missing word.",
+    ]);
+    let mut audio = Segments::default();
+    let review = parse(&docx, "听说测试题", &mut audio)?.context("未识别套卷")?;
+    let issue = review.paper_input_issue().context("未报出无法拆分的大题")?;
+    assert!(issue.message.contains("听后填空"));
+    assert_eq!(issue.source, Some(docx.paragraphs[4].span()));
+    assert_eq!(review.groups[0].groups.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn latin_section_heading_cuts_the_previous_question_group() -> Result<()> {
     let docx = synthetic(&[
         "听后选择：Part 1",

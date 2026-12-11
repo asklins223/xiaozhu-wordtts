@@ -1,7 +1,8 @@
 use gpui::{
-    Anchor, Context, Div, Stateful, anchored, deferred, div, point, prelude::*, px, uniform_list,
+    Anchor, Context, Div, FontWeight, Stateful, anchored, deferred, div, point, prelude::*, px,
+    uniform_list,
 };
-use wordtts_protocol::{PaperCategory, PaperChoice};
+use wordtts_protocol::{PaperCategory, PaperChoice, PaperEntryMode};
 
 use super::{field_frame, form_row, input_value_control_left};
 use crate::Desktop;
@@ -12,10 +13,32 @@ use crate::components::{Icon, Palette, Tone, caption, icon, title};
 use crate::system_input::{PaperPicker, RegionStep, SystemInputField};
 
 impl Desktop {
-    pub(super) fn paper_setup_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn paper_setup_panel(
+        &mut self,
+        roomy: bool,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         use SystemInputField::*;
         let paper = self.system_input.paper.clone();
-        let category = paper.category;
+        let practice_count = self.system_input.paper_setup.practice_sections.len();
+        if self.system_input.paper_revision_scope_locked() {
+            let scope = self.system_input.region_summary();
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .child(caption("可修改尚未提交的专项", palette.ink))
+                .child(caption(
+                    format!(
+                        "{scope} · {}{} · {} 年 · 每份 {} 分钟",
+                        paper.stage_label, paper.grade_label, paper.year, paper.answer_time_minutes
+                    ),
+                    palette.muted,
+                ))
+                .child(self.paper_practice_list(practice_count, roomy, palette, cx));
+        }
+        let whole = paper.entry_mode.is_whole();
         let options_error = self
             .system_input
             .paper_setup
@@ -54,30 +77,44 @@ impl Desktop {
         } else {
             "可选"
         };
-        let is_exam = category == PaperCategory::ListeningExam;
-        let paper_type = paper.paper_type_label.clone().unwrap_or_default();
         let known_grade = self.system_input.paper_setup.grade_from_document
             && !paper.stage_id.is_empty()
             && !paper.grade_id.is_empty();
         let known_year = self.system_input.paper_setup.year_from_document;
-        let mut identity = vec![field_frame(
-            "试卷名称",
-            self.paper_value_field(PaperName, "", palette, cx),
-            palette,
-        )];
-        if !self.system_input.paper_setup.category_from_document {
+        let mut identity = Vec::new();
+        let paper_name = whole.then(|| {
+            field_frame(
+                "试卷名称",
+                self.paper_value_field(PaperName, "", palette, cx),
+                palette,
+            )
+        });
+        if practice_count > 0 {
+            identity.push(self.paper_entry_mode_field(palette, cx));
+        } else if !self.system_input.paper_setup.category_from_document {
             identity.push(self.paper_category_field(palette, cx));
         }
-        let mut timing = Vec::new();
-        if !known_year {
-            timing.push(field_frame(
+        let year = (!known_year).then(|| {
+            field_frame(
                 "年份",
                 self.paper_value_field(PaperYear, " 年", palette, cx),
                 palette,
+            )
+        });
+        if whole && paper.category == PaperCategory::ListeningExam {
+            let paper_type = paper.paper_type_label.unwrap_or_default();
+            identity.push(field_frame(
+                "试卷类型",
+                self.paper_choice_control(PaperType, paper_type, palette, cx),
+                palette,
             ));
         }
-        timing.push(field_frame(
-            "答题时长",
+        identity.push(field_frame(
+            if whole {
+                "答题时长"
+            } else {
+                "每份专项答题时长"
+            },
             self.paper_value_field(PaperDuration, " 分钟", palette, cx),
             palette,
         ));
@@ -95,52 +132,146 @@ impl Desktop {
             ),
             palette,
         );
-        let mut second_region_row = vec![district];
-        if is_exam {
-            second_region_row.push(field_frame(
-                "试卷类型",
-                self.paper_choice_control(PaperType, paper_type, palette, cx),
+        let regions = vec![
+            field_frame(
+                "省份",
+                self.paper_region_field(
+                    RegionStep::Province,
+                    paper.province_label,
+                    province_hint,
+                    has_options,
+                    palette,
+                    cx,
+                ),
                 palette,
-            ));
-        }
-        div()
+            ),
+            field_frame(
+                "城市",
+                self.paper_region_field(
+                    RegionStep::City,
+                    paper.city_label,
+                    city_hint,
+                    !paper.province_id.is_empty() && has_options,
+                    palette,
+                    cx,
+                ),
+                palette,
+            ),
+            district,
+        ];
+        let school_year: Vec<_> = school.unwrap_or_default().into_iter().chain(year).collect();
+        let form = div()
             .flex()
             .flex_col()
             .gap(px(9.))
             .pb(px(3.))
             .children(options_error)
             .child(form_row(identity))
-            .child(form_row(vec![
-                field_frame(
-                    "省份",
-                    self.paper_region_field(
-                        RegionStep::Province,
-                        paper.province_label,
-                        province_hint,
-                        has_options,
-                        palette,
-                        cx,
-                    ),
-                    palette,
-                ),
-                field_frame(
-                    "城市",
-                    self.paper_region_field(
-                        RegionStep::City,
-                        paper.city_label,
-                        city_hint,
-                        !paper.province_id.is_empty() && has_options,
-                        palette,
-                        cx,
-                    ),
-                    palette,
-                ),
-            ]))
-            .child(form_row(second_region_row))
-            .children(school)
-            .child(form_row(timing))
-            .child(self.paper_template_control(palette, cx))
+            .children(paper_name)
+            .child(form_row(regions))
+            .children((!school_year.is_empty()).then(|| form_row(school_year)));
+        if whole {
+            return form
+                .child(self.paper_template_control(PaperTemplate, palette, cx))
+                .children(details);
+        }
+        form.child(self.paper_practice_list(practice_count, roomy, palette, cx))
             .children(details)
+    }
+
+    fn paper_practice_list(
+        &mut self,
+        count: usize,
+        roomy: bool,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let heading = |label| caption(label, palette.muted);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .border_t_1()
+            .border_color(palette.border)
+            .pt(px(7.))
+            .child(paper_practice_row(
+                roomy.then(|| heading("大题")),
+                heading("专项名称").pl(px(10.)),
+                heading("专项模板").pl(px(14.)),
+                roomy,
+            ))
+            .children((0..count).map(|index| self.paper_practice_fields(index, roomy, palette, cx)))
+    }
+
+    fn paper_practice_fields(
+        &mut self,
+        index: usize,
+        roomy: bool,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let section = self.system_input.paper_setup.practice_sections[index]
+            .title
+            .clone();
+        let field = SystemInputField::PaperSectionName(index);
+        let value = self.system_input.paper_field_value(field);
+        let template = SystemInputField::PaperSectionTemplate(index);
+        let heading = caption(section, palette.ink).font_weight(FontWeight::MEDIUM);
+        if self.system_input.paper_revision_locks_section(index) {
+            return paper_practice_row(
+                Some(heading.child(caption("已提交", palette.muted))),
+                caption(value, palette.muted).px(px(10.)),
+                caption(self.system_input.paper_field_value(template), palette.muted).px(px(14.)),
+                roomy,
+            );
+        }
+        let name = self.inline_value_field(
+            &format!("paper-section-name-{index}"),
+            field,
+            value,
+            "",
+            palette,
+            cx,
+        );
+        paper_practice_row(
+            Some(heading),
+            name,
+            self.paper_template_control(template, palette, cx),
+            roomy,
+        )
+    }
+
+    fn paper_entry_mode_field(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let rail = Segmented::new(
+            if self.system_input.paper.entry_mode.is_whole() {
+                "paper-entry-whole"
+            } else {
+                "paper-entry-by-section"
+            },
+            self.view_motion.paper_category.clone(),
+            palette,
+            !self.appearance.reduced_motion && !self.keyboard_focus,
+        );
+        let control = rail.track().w_full().children(
+            [
+                ("paper-entry-whole", "整套录入", PaperEntryMode::Whole),
+                (
+                    "paper-entry-by-section",
+                    "分开录入",
+                    PaperEntryMode::BySection {
+                        templates: Default::default(),
+                        names: Default::default(),
+                    },
+                ),
+            ]
+            .map(|(id, label, mode)| {
+                self.sheet_tab(&rail, id, label, palette, cx, move |this, _, cx| {
+                    this.set_paper_entry_mode(mode.clone(), cx);
+                })
+                .flex_1()
+            }),
+        );
+        field_frame("录入方式", control, palette)
     }
 
     fn paper_category_field(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
@@ -174,10 +305,10 @@ impl Desktop {
         field_frame("试卷分类", control, palette)
     }
 
-    fn paper_school_fields(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+    fn paper_school_fields(&mut self, palette: Palette, cx: &mut Context<Self>) -> Vec<Div> {
         let stage = self.system_input.paper.stage_label.clone();
         let grade = self.system_input.paper.grade_label.clone();
-        form_row(vec![
+        vec![
             field_frame(
                 "学段",
                 self.paper_choice_control(SystemInputField::PaperStage, stage, palette, cx),
@@ -188,7 +319,7 @@ impl Desktop {
                 self.paper_choice_control(SystemInputField::PaperGrade, grade, palette, cx),
                 palette,
             ),
-        ])
+        ]
     }
 
     fn paper_recognized_details(
@@ -198,7 +329,8 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let known_category = self.system_input.paper_setup.category_from_document;
+        let known_category = self.system_input.paper_setup.category_from_document
+            && self.system_input.paper_setup.practice_sections.is_empty();
         if !known_grade && !known_year && !known_category {
             return None;
         }
@@ -246,7 +378,7 @@ impl Desktop {
         if open || reveal.visible() {
             let mut fields = div().flex().flex_col().gap(px(8.));
             if known_grade {
-                fields = fields.child(self.paper_school_fields(palette, cx));
+                fields = fields.child(form_row(self.paper_school_fields(palette, cx)));
             }
             if known_year || known_category {
                 let mut row = Vec::new();
@@ -457,14 +589,27 @@ impl Desktop {
             .child(list)
     }
 
-    fn paper_template_control(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
-        let field = SystemInputField::PaperTemplate;
+    fn paper_template_control(
+        &mut self,
+        field: SystemInputField,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (id, label) = match field {
+            SystemInputField::PaperSectionTemplate(index) => (
+                if index == 0 {
+                    "paper-template".into()
+                } else {
+                    format!("paper-template-{index}")
+                },
+                None,
+            ),
+            _ => ("paper-template".into(), Some("平台模板")),
+        };
         let active = self.system_input.expanded_catalog == Some(field);
-        let reveal = self.menu_reveal("paper-menu-template", active);
-        let template = self.system_input.paper.template_name.clone();
-        let blocker = self
-            .system_input
-            .paper_choice_hint(SystemInputField::PaperTemplate);
+        let reveal = self.menu_reveal(format!("paper-menu-{id}"), active);
+        let template = self.system_input.paper_field_value(field);
+        let blocker = self.system_input.paper_choice_hint(field);
         let empty = template.is_empty();
         let busy = self.system_input.paper_setup.templates.busy();
         let value = if !empty {
@@ -473,18 +618,25 @@ impl Desktop {
             reason.into()
         } else if busy {
             "正在同步模板…".into()
+        } else if self.system_input.checking_paper_templates() {
+            "正在核对题型…".into()
         } else {
             "请选择模板".into()
         };
         let button = self
             .selectable_control(
-                "paper-template",
+                &id,
                 div()
                     .w_full()
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(caption("平台模板", palette.ink).flex_none())
+                    .children(label.map(|label| {
+                        caption(label, palette.ink)
+                            .max_w(px(210.))
+                            .truncate()
+                            .flex_none()
+                    }))
                     .child(input_value_control_left(
                         value,
                         empty,
@@ -507,16 +659,26 @@ impl Desktop {
             .px_0();
         let popover = (active || reveal.visible()).then(|| {
             let menu = self.paper_search_menu(field, palette, cx);
-            div().absolute().left_0().top_full().child(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopLeft)
-                        .offset(point(px(0.), px(4.)))
-                        .snap_to_window_with_margin(px(20.))
-                        .child(revealing(menu, reveal, -4.)),
+            let right_aligned = label.is_none();
+            div()
+                .absolute()
+                .top_full()
+                .when(right_aligned, |position| position.right_0())
+                .when(!right_aligned, |position| position.left_0())
+                .child(
+                    deferred(
+                        anchored()
+                            .anchor(if right_aligned {
+                                Anchor::TopRight
+                            } else {
+                                Anchor::TopLeft
+                            })
+                            .offset(point(px(0.), px(4.)))
+                            .snap_to_window_with_margin(px(20.))
+                            .child(revealing(menu, reveal, -4.)),
+                    )
+                    .priority(1),
                 )
-                .priority(1),
-            )
         });
         div()
             .relative()
@@ -541,20 +703,22 @@ impl Desktop {
             SystemInputField::Province => ("选择省份", "搜索省份"),
             SystemInputField::City => ("选择城市", "搜索城市"),
             SystemInputField::Region => ("选择区县", "搜索区县"),
+            SystemInputField::PaperSectionTemplate(_) => ("选择专项模板", "搜索模板"),
             _ => ("选择平台模板", "搜索模板"),
         };
         let query = self.system_input.field_text(cx).to_owned();
         let choices = if region {
             self.system_input.filtered_region_choices(&query)
         } else {
-            self.system_input
-                .filtered_paper_choices(SystemInputField::PaperTemplate, &query)
+            self.system_input.filtered_paper_choices(field, &query)
         };
         let count = choices.len();
         let empty_hint = if count > 0 {
             None
         } else if !query.trim().is_empty() {
             Some("没有匹配项".to_owned())
+        } else if field.is_paper_template() && self.system_input.checking_paper_templates() {
+            Some("正在核对模板题型…".to_owned())
         } else if region {
             Some(
                 match field {
@@ -611,7 +775,8 @@ impl Desktop {
                     .h(px(28.)),
                 )
         });
-        let context = (field == SystemInputField::PaperTemplate)
+        let context = field
+            .is_paper_template()
             .then(|| self.system_input.region_summary())
             .filter(|summary| !summary.trim().is_empty())
             .map(|summary| caption(summary, palette.muted).truncate().px(px(6.)));
@@ -622,7 +787,7 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .w(px(260.))
+            .w(px(if region { 260. } else { 320. }))
             .p(px(6.))
             .child(caption(heading, palette.muted).px(px(6.)).py(px(3.)))
             .children(context)
@@ -944,8 +1109,9 @@ impl Desktop {
         } else {
             self.system_input.paper_choice_selected(field, choice)
         };
-        let fit = (field == SystemInputField::PaperTemplate)
-            .then(|| self.system_input.paper_template_fit(choice))
+        let fit = field
+            .is_paper_template()
+            .then(|| self.system_input.paper_template_fit(field, choice))
             .flatten();
         let row = div()
             .w_full()
@@ -984,5 +1150,32 @@ impl Desktop {
             )
             .w_full(),
         )
+    }
+}
+
+fn paper_practice_row(section: Option<Div>, name: Div, template: Div, roomy: bool) -> Div {
+    let cells = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(name.flex_1().w_0().min_w_0())
+        .child(template.w(px(176.)).flex_none());
+    if roomy {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .children(section.map(|section| section.w(px(116.)).flex_none()))
+            .child(cells.flex_1().w_0().min_w_0())
+    } else {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(section)
+            .child(cells)
     }
 }

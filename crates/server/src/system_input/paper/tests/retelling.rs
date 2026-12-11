@@ -234,7 +234,8 @@ fn inquiry_audio_rerenders_before_answers_and_scores_are_written() -> Result<()>
         let run: Result<()> = {
             let mut page = browser.page();
             page.wait_for_text_timeout("页面1", Duration::from_secs(10))?;
-            crate::system_input::paper::retelling::fill(&mut page, &store, &job, &group)?;
+            let record = &job.manuscript.review.as_ref().unwrap().groups[0];
+            crate::system_input::paper::retelling::fill(&mut page, &store, &job, record, &group)?;
             assert_eq!(
                 page.eval("document.querySelector('#total-guidance').innerText")?
                     .as_str(),
@@ -407,7 +408,8 @@ fn retelling_uploads_map_before_filling_wait_prompt_and_answers() -> Result<()> 
         let run: Result<()> = {
             let mut page = browser.page();
             page.wait_for_text_timeout("页面1", Duration::from_secs(10))?;
-            crate::system_input::paper::retelling::fill(&mut page, &store, &job, &group)?;
+            let record = &job.manuscript.review.as_ref().unwrap().groups[0];
+            crate::system_input::paper::retelling::fill(&mut page, &store, &job, record, &group)?;
             assert_eq!(
                 page.eval("document.querySelector('#wait-text').value")?
                     .as_str(),

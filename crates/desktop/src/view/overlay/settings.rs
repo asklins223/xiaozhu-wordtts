@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use gpui::{Context, Div, FontWeight, Stateful, Window, div, img, point, prelude::*, px};
-use wordtts_protocol::ExtensionItem;
+use wordtts_protocol::{AutomationModelKind, ExtensionItem};
 
 use super::{ago, toggle_label};
 use crate::audio_import::AudioImportRetry;
@@ -139,6 +139,7 @@ impl Desktop {
         let status = self.extensions.clone();
         let asr = status.as_ref().map(|status| &status.asr);
         let model = status.as_ref().map(|status| &status.automation_model);
+        let translation = status.as_ref().map(|status| &status.translation_model);
         let browser = status.as_ref().map(|status| &status.browser);
         let cache = status.as_ref().map(|status| &status.voice_cache);
 
@@ -183,7 +184,22 @@ impl Desktop {
                 !self.settings_resource_request,
                 palette,
                 cx,
-                |this, _, cx| this.choose_automation_model(cx),
+                |this, _, cx| this.choose_automation_model(AutomationModelKind::Decision, cx),
+            )
+        });
+        let translation_action = translation.map(|entry| {
+            self.control(
+                "settings-translation-model",
+                if entry.installed {
+                    "重新导入"
+                } else {
+                    "导入模型"
+                },
+                Tone::Secondary,
+                !self.settings_resource_request,
+                palette,
+                cx,
+                |this, _, cx| this.choose_automation_model(AutomationModelKind::Translation, cx),
             )
         });
         let browser_action = self.control(
@@ -252,10 +268,24 @@ impl Desktop {
             .children(asr_error.map(|error| caption(error, palette.error).px(px(12.)).pb(px(8.))))
             .children(progress)
             .child(resource(
-                "本机模型",
+                AutomationModelKind::Decision.label(),
                 availability(model, "已导入", "未导入", self.settings_resource_request),
-                "导入 .gguf 模型后可识别角色音色、录入字段和课名译名；仅在挑选建议时运行".into(),
+                model.map(|item| item.detail.clone()).unwrap_or_default(),
                 model_action,
+                palette,
+            ))
+            .child(resource(
+                AutomationModelKind::Translation.label(),
+                availability(
+                    translation,
+                    "已导入",
+                    "未导入",
+                    self.settings_resource_request,
+                ),
+                translation
+                    .map(|item| item.detail.clone())
+                    .unwrap_or_default(),
+                translation_action,
                 palette,
             ))
             .child(resource(

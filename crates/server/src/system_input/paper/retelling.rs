@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use wordtts_protocol::{Job, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, Segment};
 
+use super::super::pacing::{self, Beat};
 use super::{
     audio, card_number_expression, fill_answer_fields, fill_editor_in_scope, fill_figure_fields,
     fill_retelling_figure_field, fill_score_fields, labeled_editor_in_scope,
@@ -26,23 +27,35 @@ pub(super) fn fill(
     page: &mut Page<'_>,
     store: &Store,
     job: &Job,
+    record: &ReviewGroup,
     group: &ReviewGroup,
 ) -> Result<()> {
-    visit(page, Some(store), job, group)
+    visit(page, Some(store), job, record, group)
 }
 
-pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Result<()> {
-    visit(page, None, job, group)
+pub(super) fn verify(
+    page: &mut Page<'_>,
+    job: &Job,
+    record: &ReviewGroup,
+    group: &ReviewGroup,
+) -> Result<()> {
+    visit(page, None, job, record, group)
 }
 
-fn visit(page: &mut Page<'_>, store: Option<&Store>, job: &Job, group: &ReviewGroup) -> Result<()> {
+fn visit(
+    page: &mut Page<'_>,
+    store: Option<&Store>,
+    job: &Job,
+    record: &ReviewGroup,
+    group: &ReviewGroup,
+) -> Result<()> {
     let retelling = group.title == "信息转述";
     if retelling {
         ensure!(group.entries.len() == 1, "信息转述模板只能录入一题");
     }
     for (index, entry) in group.entries.iter().enumerate() {
         let number = entry.number.unwrap_or(index as u16 + 1);
-        let card = card_expression_for_entry(job, group, index)?;
+        let card = card_expression_for_entry(record, group, index)?;
         ensure!(
             page.eval(&format!("!!({card})"))?.as_bool() == Some(true),
             "{}第{number}题没有唯一匹配的录音题卡，已停止填写以避免写错题",
@@ -93,7 +106,7 @@ fn visit(page: &mut Page<'_>, store: Option<&Store>, job: &Job, group: &ReviewGr
     // 后续页面更新会清空前一题已填写的内容。
     for (index, entry) in group.entries.iter().enumerate() {
         let number = entry.number.unwrap_or(index as u16 + 1);
-        let card = card_expression_for_entry(job, group, index)?;
+        let card = card_expression_for_entry(record, group, index)?;
         let number = number.to_string();
         for material in &entry.materials {
             let segment = job
@@ -170,7 +183,7 @@ fn visit(page: &mut Page<'_>, store: Option<&Store>, job: &Job, group: &ReviewGr
 
     for (index, entry) in group.entries.iter().enumerate() {
         let number = entry.number.unwrap_or(index as u16 + 1);
-        let card = card_expression_for_entry(job, group, index)?;
+        let card = card_expression_for_entry(record, group, index)?;
         for material in &entry.materials {
             let segment = job
                 .manuscript
@@ -222,7 +235,7 @@ fn visit(page: &mut Page<'_>, store: Option<&Store>, job: &Job, group: &ReviewGr
 
     for (index, entry) in group.entries.iter().enumerate() {
         let number = entry.number.unwrap_or(index as u16 + 1);
-        let card = card_expression_for_entry(job, group, index)?;
+        let card = card_expression_for_entry(record, group, index)?;
         let number = number.to_string();
         if store.is_some() {
             if !retelling {
@@ -249,6 +262,7 @@ fn visit(page: &mut Page<'_>, store: Option<&Store>, job: &Job, group: &ReviewGr
                 &format!("{}第{number}题填写分数与答题时长", group.title),
                 || fill_score_fields(page, entry, &card, entry.answer_seconds),
             )?;
+            pacing::pace(page, Beat::Item)?;
         } else {
             verify::verify_card_in_scope(
                 page,
@@ -293,21 +307,26 @@ fn visit(page: &mut Page<'_>, store: Option<&Store>, job: &Job, group: &ReviewGr
         }
     }
     if store.is_some() {
-        visit(page, None, job, group).with_context(|| format!("{}录入后完整回读", group.title))?;
+        visit(page, None, job, record, group)
+            .with_context(|| format!("{}录入后完整回读", group.title))?;
     }
     Ok(())
 }
 
-fn card_expression_for_entry(job: &Job, target: &ReviewGroup, index: usize) -> Result<String> {
-    let review = job
-        .manuscript
-        .review
-        .as_ref()
-        .context("文稿缺少平台题号映射数据")?;
+fn card_expression_for_entry(
+    record: &ReviewGroup,
+    target: &ReviewGroup,
+    index: usize,
+) -> Result<String> {
     let mut preceding_cards = 0usize;
-    let number = platform_question_number(&review.groups, target, index, &mut preceding_cards)
-        .with_context(|| format!("无法将「{}」映射到平台全卷题号", target.title))?;
-    let number = u16::try_from(number).context("平台全卷题号超出范围")?;
+    let number = platform_question_number(
+        std::slice::from_ref(record),
+        target,
+        index,
+        &mut preceding_cards,
+    )
+    .with_context(|| format!("无法将「{}」映射到当前录入记录的题号", target.title))?;
+    let number = u16::try_from(number).context("平台题号超出范围")?;
     Ok(card_number_expression(CARD_KIND, number))
 }
 

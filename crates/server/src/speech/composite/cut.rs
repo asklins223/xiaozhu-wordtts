@@ -15,7 +15,8 @@ const MIN_CORE_SILENCE_MS: u32 = 300;
 const MIN_SAFE_SILENCE_MS: u32 = 450;
 const MARKER_MIN_CORE_MS: u32 = 900;
 const MARKER_STRONG_MIN_CORE_MS: u32 = 1400;
-const MARKER_TARGET_TOLERANCE_MS: u32 = 650;
+// 讯飞合并作品会在 2 秒标记两端保留合成音色的停顿，实测最长约 2.74 秒。
+const MARKER_MAX_PADDING_MS: u32 = 800;
 const MAX_EXTRA_LONG_MARKERS: usize = 2;
 const ALIGNMENT_MIN_MARGIN: f64 = 0.25;
 const ALIGNMENT_MAX_ERROR_RATIO: f64 = 1.5;
@@ -392,8 +393,7 @@ fn select_markers(
         .iter()
         .filter(|run| {
             run.core_length_ms >= f64::from(MARKER_STRONG_MIN_CORE_MS)
-                && (run.core_length_ms - f64::from(BOUNDARY_MS)).abs()
-                    <= f64::from(MARKER_TARGET_TOLERANCE_MS)
+                && run.core_length_ms <= f64::from(BOUNDARY_MS + MARKER_MAX_PADDING_MS)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -582,6 +582,29 @@ mod tests {
             assert!(ms >= 1000.0, "每段至少包含正文：{ms}ms");
             assert!(ms <= 1250.0, "首尾保护不超过约 120/90ms：{ms}ms");
         }
+    }
+
+    #[test]
+    fn recognizes_padded_markers_among_several_natural_pauses() {
+        let samples = join(vec![
+            tone(900),
+            silence(900),
+            tone(900),
+            silence(2700),
+            tone(900),
+            silence(940),
+            tone(900),
+            silence(2740),
+            tone(900),
+            silence(900),
+            tone(900),
+        ]);
+        let (pieces, diagnostics) = cut(&samples, RATE, 3, None).unwrap();
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(diagnostics.strategy, "strong_markers");
+        assert_eq!(diagnostics.long_marker_count, 5);
+        assert_eq!(diagnostics.strong_marker_count, 2);
+        assert_eq!(diagnostics.selected_centers_ms, [4050, 9510]);
     }
 
     #[test]

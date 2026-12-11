@@ -3,12 +3,14 @@ use std::time::Duration;
 use chrono::Datelike;
 use gpui::{Context, Window};
 use wordtts_protocol::{
-    PaperCategory, PaperChoice, PaperConfig, PaperOptions, PaperTemplateCatalog,
-    PaperTemplateReview, PaperTemplateReviewRequest,
+    PaperCategory, PaperChoice, PaperConfig, PaperEntryMode, PaperOptions, PaperPracticeSection,
+    PaperTemplateCatalog, PaperTemplateReview, PaperTemplateReviewRequest,
 };
 
 use super::{Catalog, SystemInput, SystemInputField};
 use crate::{Desktop, client::Client};
+
+mod practice;
 
 #[derive(Default)]
 pub(crate) struct PaperSetup {
@@ -20,6 +22,9 @@ pub(crate) struct PaperSetup {
     pub(crate) category_from_document: bool,
     pub(crate) grade_from_document: bool,
     pub(crate) year_from_document: bool,
+    pub(crate) practice_sections: Vec<PaperPracticeSection>,
+    pub(crate) input_issue: Option<String>,
+    inactive_split: Option<PaperEntryMode>,
     pub(super) grade_hint: Option<String>,
     pub(super) paper_type_hint: Option<String>,
     pub(super) fetched_facts: bool,
@@ -38,7 +43,11 @@ impl PaperSetup {
         self.category_from_document = false;
         self.grade_from_document = false;
         self.year_from_document = false;
+        self.practice_sections.clear();
+        self.input_issue = None;
+        self.inactive_split = None;
         self.template_review = None;
+        self.template_reviewing = None;
     }
 }
 
@@ -82,7 +91,16 @@ impl SystemInputField {
                 | Self::PaperGrade
                 | Self::PaperType
                 | Self::PaperTemplate
+                | Self::PaperSectionTemplate(_)
         )
+    }
+
+    pub(crate) fn is_paper_template(self) -> bool {
+        matches!(self, Self::PaperTemplate | Self::PaperSectionTemplate(_))
+    }
+
+    pub(crate) fn is_paper_search(self) -> bool {
+        matches!(self, Self::Province | Self::City | Self::Region) || self.is_paper_template()
     }
 
     pub(crate) fn paper_focus_id(self) -> Option<&'static str> {
@@ -97,7 +115,7 @@ impl SystemInputField {
             PaperYear => "paper-year",
             PaperDuration => "paper-duration",
             PaperType => "paper-type",
-            PaperTemplate => "paper-template",
+            PaperTemplate | PaperSectionTemplate(_) => "paper-template",
             _ => return None,
         })
     }
@@ -108,7 +126,8 @@ impl SystemInput {
         if self.paper.category == category {
             return;
         }
-        let use_default_duration = !self.is_edited_key("paper:duration");
+        let use_default_duration =
+            self.paper_setup.practice_sections.is_empty() && !self.is_edited_key("paper:duration");
         let paper = &mut self.paper;
         paper.category = category;
         if use_default_duration {
@@ -251,7 +270,7 @@ impl SystemInput {
         let paper = &self.paper;
         match field {
             City if paper.province_id.is_empty() => Some("先选省份"),
-            PaperTemplate if paper.city_id.is_empty() => Some("先选录入城市"),
+            field if field.is_paper_template() && paper.city_id.is_empty() => Some("先选录入城市"),
             PaperGrade if paper.stage_id.is_empty() => Some("先选学段"),
             PaperType if paper.category == PaperCategory::QuestionPractice => {
                 Some("题型专项无需设置")
@@ -263,7 +282,7 @@ impl SystemInput {
             }
             field
                 if field.is_paper_choice()
-                    && field != PaperTemplate
+                    && !field.is_paper_template()
                     && self.paper_setup.options.is_none() =>
             {
                 Some("等待录入选项")
@@ -279,6 +298,11 @@ impl SystemInput {
         }
         if field == PaperTemplate {
             return self.template_choices();
+        }
+        if let PaperSectionTemplate(index) = field {
+            return self
+                .practice_template_choices(index)
+                .map_or_else(Vec::new, |available| available.choices.clone());
         }
         let Some(options) = &self.paper_setup.options else {
             return Vec::new();
@@ -321,27 +345,32 @@ impl SystemInput {
     }
 
     pub(crate) fn template_choices(&self) -> Vec<PaperChoice> {
-        let Some(catalog) = &self.paper_setup.templates.data else {
+        let Some(review) = self.current_template_review() else {
             return Vec::new();
         };
-        let mut choices: Vec<_> = catalog.choices_for(&self.paper).cloned().collect();
-        if let Some(review) = self.current_template_review() {
-            choices.sort_by_key(|choice| {
-                if review.recommended.as_ref() == Some(choice) {
-                    0
-                } else if review.matching.contains(choice) {
-                    1
-                } else {
-                    2
-                }
-            });
-        }
+        let mut choices = review.choices.clone();
+        choices.sort_by_key(|choice| review.recommended.as_ref() != Some(choice));
         choices
+    }
+
+    pub(crate) fn checking_paper_templates(&self) -> bool {
+        self.paper_setup.template_reviewing.is_some()
     }
 
     fn paper_without_template(&self) -> PaperConfig {
         let mut config = self.paper.clone();
         config.clear_template();
+        config.name.clear();
+        config.district_ids.clear();
+        config.district_labels.clear();
+        config.year = 0;
+        config.answer_time_minutes = 0;
+        config.paper_type_id = None;
+        config.paper_type_label = None;
+        if let PaperEntryMode::BySection { templates, names } = &mut config.entry_mode {
+            templates.clear();
+            names.clear();
+        }
         config
     }
 
@@ -352,14 +381,22 @@ impl SystemInput {
             .then_some(review)
     }
 
-    pub(crate) fn paper_template_fit(&self, choice: &PaperChoice) -> Option<&'static str> {
+    pub(crate) fn paper_template_fit(
+        &self,
+        field: SystemInputField,
+        choice: &PaperChoice,
+    ) -> Option<&'static str> {
+        if let SystemInputField::PaperSectionTemplate(index) = field {
+            return (self.practice_template_choices(index)?.recommended.as_ref() == Some(choice))
+                .then_some("建议模板");
+        }
         let review = self.current_template_review()?;
         if review.recommended.as_ref() == Some(choice) {
             Some("建议模板")
         } else if review.matching.contains(choice) {
             Some("题型匹配")
         } else {
-            None
+            Some("需核对题型")
         }
     }
 
@@ -377,6 +414,7 @@ impl SystemInput {
             PaperGrade => paper.grade_id == choice.id,
             PaperType => paper.paper_type_id.as_ref() == Some(&choice.id),
             PaperTemplate => paper.template_id == choice.id && paper.template_name == choice.label,
+            PaperSectionTemplate(index) => self.practice_template(index) == Some(choice),
             _ => false,
         }
     }
@@ -440,25 +478,31 @@ impl SystemInput {
                 paper.template_id = id;
                 paper.template_name = label;
             }
+            PaperSectionTemplate(index) => {
+                if let PaperEntryMode::BySection { templates, .. } = &mut paper.entry_mode
+                    && let Some(section) = self.paper_setup.practice_sections.get(index)
+                {
+                    templates.insert(section.id.clone(), PaperChoice { id, label });
+                }
+            }
             _ => {}
         }
         self.autofill_paper_template();
     }
 
     pub(crate) fn autofill_paper_template(&mut self) {
-        if !self.paper_setup.templates.has_data() {
+        if !self.paper.entry_mode.is_whole() {
+            self.autofill_practice_templates();
             return;
         }
-        let choices = self.template_choices();
-        if choices.iter().any(|choice| {
-            choice.id == self.paper.template_id && choice.label == self.paper.template_name
-        }) {
-            return;
-        }
-        self.paper.clear_template();
-        if let [choice] = choices.as_slice() {
-            self.paper.template_id.clone_from(&choice.id);
-            self.paper.template_name.clone_from(&choice.label);
+        if self
+            .paper_setup
+            .templates
+            .data
+            .as_ref()
+            .is_some_and(|catalog| !catalog.contains_selection(&self.paper))
+        {
+            self.paper.clear_template();
         }
     }
 
@@ -526,8 +570,7 @@ impl Desktop {
         let target_ready = paper.validate_region().is_ok()
             && (paper.category == PaperCategory::QuestionPractice
                 || paper.validate_stage_grade().is_ok());
-        if (!self.system_input.paper.template_id.is_empty()
-            && self.system_input.expanded_catalog != Some(SystemInputField::PaperTemplate))
+        if self.system_input.paper_setup.input_issue.is_some()
             || self.system_input.current_template_review().is_some()
             || !self.system_input.paper_setup.templates.has_data()
             || !target_ready
@@ -551,11 +594,11 @@ impl Desktop {
             cx,
             move || client.paper_template_review(id, &request),
             move |this, result, cx| {
-                if this.system_input.paper_setup.template_reviewing.as_ref() == Some(&target) {
-                    this.system_input.paper_setup.template_reviewing = None;
-                }
                 if this.system_input.revision != revision {
                     return;
+                }
+                if this.system_input.paper_setup.template_reviewing.as_ref() == Some(&target) {
+                    this.system_input.paper_setup.template_reviewing = None;
                 }
                 if this.system_input.paper_without_template() != target {
                     this.review_open_paper_templates(cx);
@@ -575,7 +618,9 @@ impl Desktop {
                     {
                         let recommended = review.recommended.clone();
                         this.system_input.paper_setup.template_review = Some((target, review));
-                        if !this.workflow.state.input_reviewed
+                        if !this.system_input.paper.entry_mode.is_whole() {
+                            this.system_input.autofill_practice_templates();
+                        } else if !this.workflow.state.input_reviewed
                             && !this.system_input.is_edited_key("paper:template")
                             && this.system_input.paper.template_id.is_empty()
                             && let Some(choice) = recommended
@@ -704,7 +749,7 @@ impl Desktop {
             Some(SystemInputField::Province) => RegionStep::Province.focus_id(),
             Some(SystemInputField::City) => RegionStep::City.focus_id(),
             Some(SystemInputField::Region) => RegionStep::District.focus_id(),
-            Some(SystemInputField::PaperTemplate) => "paper-template",
+            Some(field) if field.is_paper_template() => field.paper_focus_id().unwrap(),
             _ => return,
         };
         self.system_input.expanded_catalog = None;
@@ -758,7 +803,7 @@ impl Desktop {
         id: &str,
         cx: &mut Context<Self>,
     ) {
-        let selecting_template = field == SystemInputField::PaperTemplate;
+        let selecting_template = field.is_paper_template();
         let choices = if selecting_template {
             self.system_input
                 .filtered_paper_choices(field, self.system_input.field_text(cx))
@@ -931,7 +976,7 @@ mod tests {
                 question_types: Vec::new(),
             }],
         });
-        input.autofill_paper_template();
+        input.apply_paper_choice(SystemInputField::PaperTemplate, choice("sz", "深圳专项"));
         assert_eq!(input.paper.template_id, "sz");
 
         input.enter_region_picker(RegionStep::Province);

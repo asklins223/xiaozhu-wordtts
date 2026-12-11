@@ -199,12 +199,11 @@ pub(super) fn plan(
                 let before = field.display(&current);
                 let after = field.display(paper);
                 let edit = Edit::Paper(field);
-                if matches!(field, PaperField::Category)
-                    && decisions
+                if matches!(field, PaperField::Category) {
+                    decisions
                         .iter()
-                        .any(|decision| decision.field == "paper.category")
-                {
-                    Some(Row::recommended(label, before, after, edit))
+                        .any(|decision| decision.field == "paper.category" && decision.applied)
+                        .then(|| Row::recommended(label, before, after, edit))
                 } else {
                     Row::one(label, before, after, edit)
                 }

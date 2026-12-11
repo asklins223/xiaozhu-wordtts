@@ -4,6 +4,8 @@ use wordtts_protocol::{
     SourceFormat, SystemInputConfig, SystemInputPlan, TextbookConfig, TextbookForm, VoiceSettings,
 };
 
+mod practice;
+
 #[test]
 fn keeps_paper_subsections_in_one_input_unit() {
     let entry = |id, segment_id| wordtts_protocol::ReviewEntry {
@@ -668,6 +670,7 @@ fn paper_plan_keeps_region_template_and_seven_audio_clips() -> Result<()> {
     let config = wordtts_protocol::PaperConfig {
         name: "七上 Starter Unit 1 Hello! 听后应答专项".into(),
         category: wordtts_protocol::PaperCategory::QuestionPractice,
+        entry_mode: Default::default(),
         province_id: "440000".into(),
         province_label: "广东省".into(),
         city_id: "440300".into(),

@@ -470,6 +470,11 @@ fn config_values(config: &SystemInputConfig) -> BTreeMap<String, Option<String>>
             ] {
                 field(format!("paper.{name}"), value);
             }
+            if let wordtts_protocol::PaperEntryMode::BySection { names, .. } = &paper.entry_mode {
+                for (id, name) in names {
+                    field(format!("paper.section_name.{id}"), name);
+                }
+            }
         }
         SystemInputConfig::Textbook(textbook) => {
             for unit in &textbook.units {

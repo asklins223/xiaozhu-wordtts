@@ -8,6 +8,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use wordtts_protocol::{Job, ReviewEntry, ReviewGroup};
 
+use super::super::super::pacing::{self, Beat};
 use super::super::audio::{
     clear_existing as audio_clear_existing, ensure_input as audio_ensure_input,
     region as audio_region, region_at as audio_region_at, rendered as audio_rendered,
@@ -37,6 +38,7 @@ pub(super) fn fill(
     for (index, entry) in group.entries.iter().enumerate() {
         fill_question(page, store, job, entry, index)
             .with_context(|| format!("听后应答第{}题", number(entry, index)))?;
+        pacing::pace(page, Beat::Item)?;
     }
     Ok(())
 }

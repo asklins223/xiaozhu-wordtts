@@ -6,6 +6,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod paper_practice;
+pub use paper_practice::{PaperEntryMode, PaperPracticeSection};
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
@@ -235,7 +238,16 @@ pub struct PaperTemplateReviewRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PaperTemplateReview {
     pub catalog_synced_at: u64,
+    pub choices: Vec<PaperChoice>,
     pub matching: Vec<PaperChoice>,
+    pub recommended: Option<PaperChoice>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sections: BTreeMap<String, PaperPracticeTemplates>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PaperPracticeTemplates {
+    pub choices: Vec<PaperChoice>,
     pub recommended: Option<PaperChoice>,
 }
 
@@ -314,6 +326,8 @@ fn scope_matches(scope: &Option<PaperChoice>, id: &str, label: &str) -> bool {
 pub struct PaperConfig {
     pub name: String,
     pub category: PaperCategory,
+    #[serde(default, skip_serializing_if = "PaperEntryMode::is_whole")]
+    pub entry_mode: PaperEntryMode,
     pub province_id: String,
     pub province_label: String,
     pub city_id: String,
@@ -339,9 +353,13 @@ impl PaperConfig {
     }
 
     pub fn validate_name(&self) -> Result<(), &'static str> {
-        if self.name.trim().is_empty() {
+        Self::validate_name_value(&self.name)
+    }
+
+    pub fn validate_name_value(name: &str) -> Result<(), &'static str> {
+        if name.trim().is_empty() {
             Err("请填写试卷名称")
-        } else if self.name.chars().count() > 256 || self.name.chars().any(char::is_control) {
+        } else if name.chars().count() > 256 || name.chars().any(char::is_control) {
             Err("试卷名称须为不超过 256 字的单行文字")
         } else {
             Ok(())
@@ -513,16 +531,22 @@ impl SystemInputPlan {
     /// Name used for platform readback and search, including the suffix for each paper in a batch.
     pub fn searchable_name(&self, unit: &EntryUnit) -> Option<Cow<'_, str>> {
         match &self.config {
-            SystemInputConfig::Paper(paper) if self.units.len() > 1 => {
-                Some(Cow::Owned(format!("{} · {}", paper.name, unit.title)))
+            SystemInputConfig::Paper(paper) => {
+                Some(paper.unit_name(&unit.id, &unit.title, self.units.len() > 1))
             }
-            SystemInputConfig::Paper(paper) => Some(Cow::Borrowed(&paper.name)),
             SystemInputConfig::Textbook(book) => book
                 .units
                 .iter()
                 .find(|record| record.unit_id == unit.id)
                 .map(|record| Cow::Borrowed(record.name_zh.as_str())),
         }
+    }
+
+    pub fn paper_target(&self, unit: &EntryUnit) -> Option<PaperConfig> {
+        let SystemInputConfig::Paper(paper) = &self.config else {
+            return None;
+        };
+        paper.unit_target(&unit.id, &unit.title, self.units.len() > 1)
     }
 }
 
@@ -554,6 +578,20 @@ pub struct InputUnitState {
     #[serde(default)]
     pub external_draft: bool,
     pub receipt: Option<EntryReceipt>,
+}
+
+impl InputUnitState {
+    pub fn may_have_platform_record(&self) -> bool {
+        self.receipt.is_some()
+            || self.observed_record_id.is_some()
+            || self.external_draft
+            || matches!(
+                self.status,
+                InputUnitStatus::Submitted
+                    | InputUnitStatus::NeedsReconcile
+                    | InputUnitStatus::Confirmed
+            )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -613,6 +651,22 @@ impl SystemInputState {
             && self.status != InputRunStatus::Ambiguous
             && self.units.iter().any(|unit| unit.status.can_attempt())
     }
+
+    pub fn can_revise_paper(&self) -> bool {
+        let SystemInputConfig::Paper(paper) = &self.plan.config else {
+            return false;
+        };
+        self.can_run()
+            && self
+                .units
+                .iter()
+                .any(|unit| unit.status.can_attempt() && !unit.may_have_platform_record())
+            && (!paper.entry_mode.is_whole()
+                || self
+                    .units
+                    .iter()
+                    .all(|unit| !unit.may_have_platform_record()))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -660,6 +714,7 @@ mod tests {
         let target = PaperConfig {
             name: "测试卷".into(),
             category: PaperCategory::QuestionPractice,
+            entry_mode: Default::default(),
             province_id: "440000".into(),
             province_label: "广东省".into(),
             city_id: "440300".into(),

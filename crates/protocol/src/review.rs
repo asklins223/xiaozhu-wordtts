@@ -198,6 +198,12 @@ impl ManuscriptReview {
     pub fn counts(&self) -> ReviewCounts {
         ReviewCounts::from_groups(&self.groups, self.kind)
     }
+
+    pub fn paper_input_issue(&self) -> Option<&ReviewIssue> {
+        self.issues
+            .iter()
+            .find(|issue| issue.kind == ReviewIssueKind::MissingPaperSection)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -367,9 +373,25 @@ pub struct ReviewOption {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReviewIssue {
+    #[serde(default, skip_serializing_if = "ReviewIssueKind::is_notice")]
+    pub kind: ReviewIssueKind,
     pub message: String,
     pub entry_id: Option<u32>,
     pub source: Option<SourceSpan>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewIssueKind {
+    #[default]
+    Notice,
+    MissingPaperSection,
+}
+
+impl ReviewIssueKind {
+    fn is_notice(&self) -> bool {
+        *self == Self::Notice
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

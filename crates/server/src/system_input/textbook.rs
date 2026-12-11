@@ -171,6 +171,7 @@ fn run_at_with_roles(store: &Store, job: &Job, url: &str, role_url: &str) -> Res
                 page.set_control(Some(&check));
                 page.wait_for_text_timeout("第二步：录入课文句子内容", timeout)?;
                 fill_unit_content(&mut page, target.form, &paragraphs, mode)?;
+                pacing::pace(&page, Beat::Step)?;
                 page.clear_events();
                 page.check_control()?;
                 page.set_control(None);
@@ -435,6 +436,7 @@ fn fill_base_form(
     classification: &TextbookClassification,
     target: &TextbookUnitConfig,
 ) -> Result<()> {
+    pacing::pace(page, Beat::Step)?;
     page.click_text("新增课文")?;
     fill_textbook_titles(page, target)?;
     for (index, (label, value)) in [
@@ -453,8 +455,7 @@ fn fill_base_form(
             .with_context(|| format!("选择{label}「{value}」"))?;
     }
     fill_textbook_titles(page, target)?;
-    pacing::pace(Beat::Step);
-    Ok(())
+    pacing::pace(page, Beat::Step)
 }
 
 fn fill_textbook_titles(
@@ -485,8 +486,7 @@ fn select_classification(
     );
     wait_for(page, &field)?;
     super::form::select_option(page, &field, value, "")?;
-    pacing::pace(Beat::Field);
-    Ok(())
+    pacing::pace(page, Beat::Field)
 }
 
 #[derive(Clone, Copy)]
@@ -552,10 +552,9 @@ fn fill_sentences(
     for (index, item) in items.iter().enumerate() {
         let card = format!("({cards})[{index}]");
         fill_sentence_card(page, &card, index, item, mode)?;
-        pacing::pace(Beat::Item);
+        pacing::pace(page, Beat::Item)?;
     }
-    pacing::pace(Beat::Group);
-    Ok(())
+    pacing::pace(page, Beat::Group)
 }
 
 fn sentence_cards(scope: &str) -> String {
@@ -794,8 +793,7 @@ fn fill_paragraph_title(
         page.eval(&format!("({expression})?.value"))?.as_str() == Some(title),
         "段落标题填写后读回不一致"
     );
-    pacing::pace(Beat::Field);
-    Ok(())
+    pacing::pace(page, Beat::Field)
 }
 
 fn ensure_card_count(

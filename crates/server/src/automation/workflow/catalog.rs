@@ -20,16 +20,20 @@ pub(super) fn suggest(
     decider: Option<&dyn Decider>,
 ) -> Result<InputSuggestion, ServiceError> {
     match kind {
-        EntryKind::Paper => input::paper(
-            job,
-            draft,
-            manual_category,
-            paper_options::options().map_err(ServiceError::internal)?,
-            paper_catalog::load(store)
-                .map_err(ServiceError::internal)?
-                .as_ref(),
-            decider,
-        ),
+        EntryKind::Paper => {
+            let mut job = job.clone();
+            store.restore_review_paragraphs(&mut job)?;
+            input::paper(
+                &job,
+                draft,
+                manual_category,
+                paper_options::options().map_err(ServiceError::internal)?,
+                paper_catalog::load(store)
+                    .map_err(ServiceError::internal)?
+                    .as_ref(),
+                decider,
+            )
+        }
         EntryKind::Textbook => {
             let titles_need_sync = textbook_catalog::titles_need_sync(store);
             let bilingual = textbook_catalog::titles::load(&store.root)

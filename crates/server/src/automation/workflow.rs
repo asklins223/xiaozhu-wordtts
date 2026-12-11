@@ -46,7 +46,7 @@ async fn paper_template_review(
     Json(request): Json<wordtts_protocol::PaperTemplateReviewRequest>,
 ) -> ApiResult<Json<Option<wordtts_protocol::PaperTemplateReview>>> {
     blocking(move || {
-        let job = state.store.read(id)?;
+        let mut job = state.store.read(id)?;
         if job.version != request.expected_version {
             return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
         }
@@ -55,26 +55,20 @@ async fn paper_template_review(
         }
         let templates =
             system_input::paper_catalog::load(&state.store).map_err(ServiceError::internal)?;
-        let decider = if model::installed(&state.store.root) {
-            local_model::LocalModel::start(&state.store.root)
-                .inspect_err(|error| eprintln!("本机模型模板推荐不可用：{error}"))
-                .ok()
-        } else {
-            None
-        };
-        let review = templates
-            .as_ref()
-            .map(|catalog| {
-                suggestions::input::paper_template::review(
-                    &job,
-                    catalog,
-                    &request.config,
-                    decider
-                        .as_ref()
-                        .map(|model| model as &dyn suggestions::Decider),
-                )
-            })
-            .transpose()?;
+        if templates.is_some() {
+            state.store.restore_review_paragraphs(&mut job)?;
+        }
+        let decider = local_model::DecisionModel::available(&state.store);
+        let review = templates.as_ref().map(|catalog| {
+            suggestions::input::paper_template::review(
+                &job,
+                catalog,
+                &request.config,
+                decider
+                    .as_ref()
+                    .map(|model| model as &dyn suggestions::Decider),
+            )
+        });
         Ok(Json(review))
     })
     .await
@@ -608,7 +602,7 @@ fn wait_for_manual_work(store: &Store, id: Uuid, run_id: Uuid) -> Result<(), Ser
 fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result<(), ServiceError> {
     let store = &state.store;
     let run_id = request.id;
-    let model_installed = model::installed(&store.root);
+    let model_installed = model::installed(&store.root, model::Slot::Decision);
     let generation = {
         let _lock = store.automation_write.lock().unwrap();
         let mut journal = load(store, id)?;
@@ -635,16 +629,12 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| ServiceError::conflict("已有任务正在生成音频，请稍后继续"))?;
+            store.restore_review_paragraphs(&mut job)?;
             crate::source::speakers::populate(&mut job.manuscript);
             let voices = state.voices.read().unwrap().clone();
             let mut generate = request.generation;
             generate.expected_version = job.version;
-            // 模型只在生成音色建议时运行，建议写完立即结束进程。
-            let decider = if model_installed {
-                Some(local_model::LocalModel::start(&store.root)?)
-            } else {
-                None
-            };
+            let decider = local_model::DecisionModel::available(store);
             let decisions = suggestions::voice::suggest(
                 &job.manuscript,
                 &mut generate,
@@ -658,7 +648,9 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
                 .iter()
                 .find(|decision| !decision.applied)
                 .map(|decision| decision.evidence.clone());
-            if model_installed && !decisions.is_empty() {
+            if !decisions.is_empty()
+                && (model_installed || decisions.iter().any(|decision| decision.applied))
+            {
                 let reference =
                     voice_context(store, id, &voices).map_err(ServiceError::internal)?;
                 record_decisions(&mut journal, &job, decisions, Some(reference));
@@ -671,7 +663,7 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
                 save(store, id, &journal)?;
                 if !model_installed {
                     return Err(ServiceError::conflict(format!(
-                        "请为「{role}」手动确认音色，或在设置的「扩展资源」中导入本机模型"
+                        "请为「{role}」手动确认音色，或在设置的「扩展资源」中导入本机判定模型"
                     )));
                 }
                 return Err(ServiceError::conflict(format!(
@@ -764,35 +756,22 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
         }
         (job, kind, draft, manual_category)
     };
-    let input = match model_installed {
-        true => {
-            // 模型只在生成本次录入建议时运行；运行时不可用时继续应用确定性建议。
-            let decider = local_model::LocalModel::start(&store.root)
-                .inspect_err(|error| eprintln!("本机模型暂不可用，使用文稿规则继续：{error}"))
-                .ok();
-            let input = catalog::suggest_with_refresh(
-                || {
-                    catalog::suggest(
-                        store,
-                        &job,
-                        kind,
-                        draft.clone(),
-                        manual_category,
-                        decider
-                            .as_ref()
-                            .map(|model| model as &dyn suggestions::Decider),
-                    )
-                },
-                || catalog::refresh(state, id, run_id, kind),
-            )?;
-            drop(decider);
-            input
-        }
-        false => catalog::suggest_with_refresh(
-            || catalog::suggest(store, &job, kind, draft.clone(), manual_category, None),
-            || catalog::refresh(state, id, run_id, kind),
-        )?,
-    };
+    let input = catalog::suggest_with_refresh(
+        || {
+            let decider = local_model::DecisionModel::available(store);
+            catalog::suggest(
+                store,
+                &job,
+                kind,
+                draft.clone(),
+                manual_category,
+                decider
+                    .as_ref()
+                    .map(|model| model as &dyn suggestions::Decider),
+            )
+        },
+        || catalog::refresh(state, id, run_id, kind),
+    )?;
     {
         let _lock = store.automation_write.lock().unwrap();
         let mut journal = load(store, id)?;
@@ -808,7 +787,7 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
             return Err(ServiceError::conflict(waiting));
         }
         if let SystemInputConfig::Paper(config) = &input.config
-            && let Err(error) = system_input::paper_options::validate_target(store, config)
+            && let Err(error) = system_input::paper_options::validate_target(store, &job, config)
         {
             journal.state.run.as_mut().unwrap().blocker = Some(AutomationBlocker::Input);
             save(store, id, &journal)?;

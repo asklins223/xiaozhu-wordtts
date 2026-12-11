@@ -17,11 +17,16 @@ fn import_test_model(server: &Server) -> Result<ExtensionsStatus> {
     model.extend_from_slice(&3_u32.to_le_bytes());
     model.extend_from_slice(&1_u64.to_le_bytes());
     model.extend_from_slice(&1_u64.to_le_bytes());
+    model.extend_from_slice(&12_u64.to_le_bytes());
+    model.extend_from_slice(b"general.name");
+    model.extend_from_slice(&8_u32.to_le_bytes());
+    model.extend_from_slice(&11_u64.to_le_bytes());
+    model.extend_from_slice(b"JevStyle-v2");
     model.extend_from_slice(&[0_u8; 64]);
     json(
         server
             .agent
-            .post(server.url("/extensions/automation-model/import"))
+            .post(server.url("/extensions/automation-model/import/decision"))
             .header("Authorization", server.auth())
             .header("Content-Type", "application/octet-stream")
             .send(&model[..])?,
@@ -30,7 +35,7 @@ fn import_test_model(server: &Server) -> Result<ExtensionsStatus> {
 
 #[test]
 fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
-    let mut server = Server::start()?;
+    let server = Server::start()?;
     let job = server.import("人教九上课文跟读U1.docx")?;
     let base = format!("/jobs/{}/workflow", job.id);
     let run = request(&job, AutomationGoal::Platform);
@@ -71,7 +76,7 @@ fn rejects_model_files_that_only_carry_the_gguf_header() -> Result<()> {
     bare.extend_from_slice(&3_u32.to_le_bytes());
     let rejected = server
         .agent
-        .post(server.url("/extensions/automation-model/import"))
+        .post(server.url("/extensions/automation-model/import/decision"))
         .header("Authorization", server.auth())
         .header("Content-Type", "application/octet-stream")
         .send(&bare[..])?;
@@ -461,7 +466,7 @@ fn textbook_title_lookup_preserves_the_draft_until_adopted() -> Result<()> {
         unavailable
             .body_mut()
             .read_to_string()?
-            .contains("导入本机模型")
+            .contains("导入课名翻译模型")
     );
     let mut conflicting = titles.to_vec();
     let mut conflict = titles[0].clone();
@@ -797,9 +802,15 @@ fn review_saves_a_subset_of_roles_as_an_editable_draft() -> Result<()> {
         kind: AutomationReviewKind::Voices,
     };
     let before: AutomationReview = json(server.post(&route, &request)?)?;
-    assert!(before.model_required && !before.has_candidates());
+    assert!(before.has_candidates());
+    assert!(
+        before
+            .rows
+            .iter()
+            .any(|row| { row.label.eq_ignore_ascii_case("Emma") && row.recommended.is_some() })
+    );
     let invalid = server.post(
-        "/extensions/automation-model/import",
+        "/extensions/automation-model/import/decision",
         &serde_json::json!({"schema_version": 1}),
     )?;
     assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -870,5 +881,89 @@ fn review_saves_a_subset_of_roles_as_an_editable_draft() -> Result<()> {
     assert_eq!(same.stage, Stage::Draft);
     assert_eq!(same.settings, job.settings);
     assert!(same.audio.is_empty());
+    Ok(())
+}
+
+#[test]
+fn review_reuses_the_decision_on_apply() -> Result<()> {
+    let mut server = Server::start()?;
+    let cache = server.directory.path().join("xunfei-voices.json");
+    let mut catalog: Value = serde_json::from_slice(&fs::read(&cache)?)?;
+    let mut voice = catalog["voices"][0].clone();
+    voice["id"] = serde_json::json!("xunfei:common:99901");
+    catalog["voices"].as_array_mut().unwrap().push(voice);
+    fs::write(cache, serde_json::to_vec(&catalog)?)?;
+    server.restart()?;
+    import_test_model(&server)?;
+    let job = server.import("人教九上课文跟读U1.docx")?;
+    let route = format!("/jobs/{}/workflow/review", job.id);
+    let request = AutomationReviewRequest {
+        expected_version: job.version,
+        kind: AutomationReviewKind::Voices,
+    };
+    let offer: AutomationReview = json(server.post(&route, &request)?)?;
+    let (row, option) = offer
+        .rows
+        .iter()
+        .enumerate()
+        .find_map(|(index, row)| {
+            row.label
+                .eq_ignore_ascii_case("Mr Yan")
+                .then_some((index, row.recommended?))
+        })
+        .context("missing a recommendation for Mr Yan")?;
+    assert!(
+        offer
+            .rows
+            .iter()
+            .any(|row| row.label == "Reporter" && row.recommended.is_none())
+    );
+    let launches = server
+        .directory
+        .path()
+        .join("runtime/llama-b13005/decision-launches.log");
+    assert_eq!(fs::read_to_string(&launches)?.lines().count(), 1);
+    let _: AutomationState = json(server.post(
+        &format!("{route}/apply"),
+        &AutomationApplyReview {
+            id: Uuid::new_v4(),
+            request,
+            revision: offer.revision,
+            selected: vec![AutomationReviewChoice { row, option }],
+        },
+    )?)?;
+    assert_eq!(fs::read_to_string(&launches)?.lines().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn assessment_reads_declared_grade_from_saved_source_paragraphs() -> Result<()> {
+    let server = Server::start()?;
+    let paper = server.import("Unit5 Play by the rules信息获取专项.docx")?;
+    let layout_file = server
+        .directory
+        .path()
+        .join("jobs")
+        .join(paper.id.to_string())
+        .join("review-layout.json");
+    let mut layout: Value = serde_json::from_slice(&fs::read(&layout_file)?)?;
+    layout["paragraphs"]
+        .as_array_mut()
+        .context("missing source layout")?
+        .insert(
+            0,
+            serde_json::json!({
+                "number": 0, "text": "适用年级：８"
+            }),
+        );
+    fs::write(layout_file, serde_json::to_vec(&layout)?)?;
+    let assessment: wordtts_protocol::AutomationAssessment =
+        json(server.get(&format!("/jobs/{}/automation", paper.id))?)?;
+    assert!(
+        assessment
+            .facts
+            .iter()
+            .any(|fact| fact.key == "entry.grade" && fact.value == "八年级")
+    );
     Ok(())
 }

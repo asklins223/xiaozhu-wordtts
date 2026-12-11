@@ -137,7 +137,8 @@ fn select_option(page: &mut Page<'_>, label: &str, value: &str, id: &str) -> Res
     wait_for_expression(page, &component, Duration::from_secs(10))
         .with_context(|| format!("{label}下拉框未加载"))?;
     form::select_option(page, &component, value, id)
-        .with_context(|| format!("选择{label}「{value}」失败"))
+        .with_context(|| format!("选择{label}「{value}」失败"))?;
+    super::pacing::pace(page, super::Beat::Field)
 }
 
 fn select_districts(page: &mut Page<'_>, config: &PaperConfig) -> Result<()> {
@@ -179,6 +180,7 @@ fn select_districts(page: &mut Page<'_>, config: &PaperConfig) -> Result<()> {
         )
         .with_context(|| format!("区县「{district}」未选中"))?;
         page.press_escape()?;
+        super::pacing::pace(page, super::Beat::Field)?;
     }
     let wanted = serde_json::to_string(&config.district_labels)?;
     let labels_match =

@@ -4,8 +4,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{ClipboardItem, Context, point, px};
 use serde::{Deserialize, Serialize};
 use wordtts_protocol::{
-    EntryKind, EntryUnit, PaperConfig, SystemInputConfig, SystemInputPlan, TextbookConfig,
-    TextbookInputDraft, TextbookUnitScope,
+    EntryKind, EntryUnit, PaperCategory, PaperConfig, PaperEntryMode, PaperPracticeSection,
+    PaperTemplateCatalog, SystemInputConfig, SystemInputPlan, TextbookConfig, TextbookInputDraft,
+    TextbookUnitScope,
 };
 
 use super::{ClassificationField, SystemInput};
@@ -138,7 +139,10 @@ impl Desktop {
     }
 
     pub(crate) fn import_system_input_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() || !self.finish_active_field(cx) {
+        if self.busy.is_some()
+            || self.system_input.paper_revision_scope_locked()
+            || !self.finish_active_field(cx)
+        {
             return;
         }
         let result = cx
@@ -159,6 +163,9 @@ impl Desktop {
                     "textbook:clipboard"
                 };
                 self.persist_input_choice(field, cx);
+                if self.system_input.kind == EntryKind::Paper {
+                    self.review_open_paper_templates(cx);
+                }
                 self.system_input.paper_setup.details_open = false;
                 self.system_input
                     .setup_scroll
@@ -177,9 +184,15 @@ impl SystemInput {
     fn import_config(&mut self, clipboard: EntryClipboardConfig) -> Result<()> {
         match (self.kind, clipboard) {
             (EntryKind::Paper, EntryClipboardConfig::Paper { config }) => {
+                let sections = &self.paper_setup.practice_sections;
                 ensure!(
-                    !self.paper_setup.category_from_document
-                        || self.paper.category == config.category,
+                    if sections.is_empty() {
+                        !self.paper_setup.category_from_document
+                            || self.paper.category == config.category
+                    } else {
+                        !config.entry_mode.is_whole()
+                            || config.category == PaperCategory::ListeningExam
+                    },
                     "配置的试卷分类与当前文稿不同，请核对「识别信息」里的分类"
                 );
                 let options = self
@@ -187,16 +200,10 @@ impl SystemInput {
                     .options
                     .as_ref()
                     .context("请读取录入选项后再导入配置")?;
-                validate_paper_values(&config)?;
+                validate_paper_values(&config, sections, self.paper_setup.templates.data.as_ref())?;
                 options
                     .validate_selection(&config)
                     .map_err(anyhow::Error::msg)?;
-                if let Some(templates) = &self.paper_setup.templates.data {
-                    ensure!(
-                        templates.contains_selection(&config),
-                        "配置中的平台模板在当前目录不可用，请同步模板目录后重试"
-                    );
-                }
                 self.paper_setup.grade_from_document &= self.paper.stage_id == config.stage_id
                     && self.paper.grade_id == config.grade_id;
                 self.paper_setup.year_from_document &= self.paper.year == config.year;
@@ -245,12 +252,42 @@ fn valid_line(value: &str) -> bool {
     !value.trim().is_empty() && value.chars().count() <= 256 && !value.chars().any(char::is_control)
 }
 
-fn validate_paper_values(config: &PaperConfig) -> Result<()> {
-    config.validate_name().map_err(anyhow::Error::msg)?;
+fn validate_paper_values(
+    config: &PaperConfig,
+    sections: &[PaperPracticeSection],
+    catalog: Option<&PaperTemplateCatalog>,
+) -> Result<()> {
     config.validate_year().map_err(anyhow::Error::msg)?;
     config.validate_duration().map_err(anyhow::Error::msg)?;
-    config.validate_template().map_err(anyhow::Error::msg)?;
-    ensure!(valid_line(&config.template_name), "平台模板名称无效");
+    config.validate_entry_mode().map_err(anyhow::Error::msg)?;
+    let validate_template = |target: &PaperConfig| -> Result<()> {
+        target.validate_template().map_err(anyhow::Error::msg)?;
+        ensure!(valid_line(&target.template_name), "平台模板名称无效");
+        ensure!(
+            catalog.is_none_or(|catalog| catalog.contains_selection(target)),
+            "配置中的平台模板在当前目录不可用，请同步模板目录后重试"
+        );
+        Ok(())
+    };
+    let PaperEntryMode::BySection { templates, names } = &config.entry_mode else {
+        config.validate_name().map_err(anyhow::Error::msg)?;
+        return validate_template(config);
+    };
+    ensure!(
+        !sections.is_empty()
+            && templates.len() == sections.len()
+            && names.keys().all(|id| templates.contains_key(id)),
+        "配置的专项与当前文稿的大题不匹配"
+    );
+    config
+        .validate_practice_names(sections)
+        .map_err(|(_, message)| anyhow::Error::msg(message))?;
+    for section in sections {
+        let target = config
+            .unit_target(&section.id, &section.title, true)
+            .with_context(|| format!("配置缺少「{}」的专项模板", section.title))?;
+        validate_template(&target)?;
+    }
     Ok(())
 }
 

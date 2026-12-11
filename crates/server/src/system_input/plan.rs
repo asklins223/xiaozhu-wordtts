@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use wordtts_protocol::{
-    EntryKind, EntryUnit, Job, ManuscriptReview, PaperCategory, ReviewEntry, ReviewGroup,
-    ReviewKind, SystemInputConfig, SystemInputPlan, SystemInputRequest, TextbookInputDraft,
+    EntryKind, EntryUnit, Job, ManuscriptReview, PaperCategory, PaperConfig, PaperEntryMode,
+    PaperPracticeSection, ReviewEntry, ReviewGroup, ReviewKind, SystemInputConfig, SystemInputPlan,
+    SystemInputRequest, TextbookInputDraft,
 };
 
 use super::hash_bytes;
@@ -23,13 +24,36 @@ pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInpu
     );
     let split_numbered_imitation = matches!(&request.config, SystemInputConfig::Paper(paper)
         if paper.category == PaperCategory::QuestionPractice && paper.template_id == SINGLE_IMITATION_TEMPLATE);
-    let units = included_units(job, review, split_numbered_imitation)?;
+    let practices = match &request.config {
+        SystemInputConfig::Paper(config) => practice_sections(job, config)?,
+        SystemInputConfig::Textbook(_) => Vec::new(),
+    };
+    let units = if practices.is_empty() {
+        included_units(job, units(review, split_numbered_imitation), false)?
+    } else {
+        let units = practices
+            .into_iter()
+            .map(|section| {
+                let group = group_at_path(&review.groups, &section.group_path)
+                    .context("找不到专项对应的原文大题")?;
+                Ok(make_unit(
+                    group,
+                    section.group_path.into(),
+                    section.title,
+                    None,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        included_units(job, units, true)?
+    };
     let config = match (request.kind, request.config) {
         (EntryKind::Textbook, SystemInputConfig::Textbook(config)) => {
             SystemInputConfig::Textbook(textbook::resolve(&job.manuscript, review, &units, config)?)
         }
         (EntryKind::Paper, SystemInputConfig::Paper(config)) => {
-            validate_paper(&config)?;
+            if config.entry_mode.is_whole() {
+                validate_paper(&config)?;
+            }
             SystemInputConfig::Paper(config)
         }
         _ => anyhow::bail!("录入类型与配置不一致"),
@@ -44,13 +68,16 @@ pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInpu
         .collect();
     let mut unit_payloads = BTreeMap::new();
     for unit in &units {
-        let target = match &config {
+        let mut target = match &config {
             SystemInputConfig::Paper(paper) => {
-                let mut paper = paper.clone();
-                if units.len() > 1 {
-                    paper.name = format!("{} · {}", paper.name, unit.title);
+                let target = paper
+                    .unit_target(&unit.id, &unit.title, units.len() > 1)
+                    .with_context(|| format!("请选择「{}」的专项模板", unit.title))?;
+                if !paper.entry_mode.is_whole() {
+                    validate_paper(&target)
+                        .map_err(|error| anyhow::anyhow!("「{}」{error}", unit.title))?;
                 }
-                serde_json::to_value(paper)?
+                serde_json::to_value(target)?
             }
             SystemInputConfig::Textbook(textbook) => {
                 let record = textbook
@@ -65,6 +92,9 @@ pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInpu
                 serde_json::to_value(record)?
             }
         };
+        // A desktop workspace build can enable serde_json's preserve_order feature.
+        // Hash the same target identically in both that build and a standalone server.
+        target.sort_all_objects();
         let clips: Vec<_> = unit.segment_ids.iter().map(|id| audio.get(id)).collect();
         let payload = serde_json::to_vec(&(request.kind, unit, target, clips))?;
         unit_payloads.insert(unit.id.clone(), hash_bytes(&payload));
@@ -83,13 +113,53 @@ pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInpu
 pub(super) fn textbook_draft(job: &Job) -> Result<TextbookInputDraft> {
     let review = job.manuscript.review.as_ref().context("文稿缺少核对结构")?;
     ensure!(review.kind == ReviewKind::Textbook, "此文稿不支持课文录入");
-    textbook::draft(&job.manuscript, review, included_units(job, review, false)?)
+    let units = included_units(job, units(review, false), false)?;
+    textbook::draft(&job.manuscript, review, units)
+}
+
+pub(super) fn practice_sections(
+    job: &Job,
+    config: &PaperConfig,
+) -> Result<Vec<PaperPracticeSection>> {
+    if let Some(issue) = job
+        .manuscript
+        .review
+        .as_ref()
+        .and_then(|review| review.paper_input_issue())
+    {
+        anyhow::bail!("{}", issue.message);
+    }
+    config.validate_entry_mode().map_err(anyhow::Error::msg)?;
+    let PaperEntryMode::BySection { templates, names } = &config.entry_mode else {
+        return Ok(Vec::new());
+    };
+    let sections = job.manuscript.paper_practice_sections();
+    ensure!(!sections.is_empty(), "此文稿没有可拆分的套卷大题");
+    for section in &sections {
+        ensure!(
+            templates.contains_key(&section.id),
+            "请选择「{}」的专项模板",
+            section.title
+        );
+    }
+    ensure!(
+        templates.len() == sections.len(),
+        "专项模板与文稿的大题不一致"
+    );
+    ensure!(
+        names.keys().all(|id| templates.contains_key(id)),
+        "专项名称与文稿的大题不一致"
+    );
+    config
+        .validate_practice_names(&sections)
+        .map_err(|(_, message)| anyhow::Error::msg(message))?;
+    Ok(sections)
 }
 
 fn included_units(
     job: &Job,
-    review: &ManuscriptReview,
-    split_numbered_imitation: bool,
+    mut units: Vec<EntryUnit>,
+    all_sections: bool,
 ) -> Result<Vec<EntryUnit>> {
     let included: HashSet<_> = job
         .manuscript
@@ -99,8 +169,15 @@ fn included_units(
         .map(|segment| segment.id)
         .collect();
     let audio: HashSet<_> = job.audio.iter().map(|clip| clip.segment_id).collect();
-    let mut units = units(review, split_numbered_imitation);
     for unit in &mut units {
+        if all_sections {
+            ensure!(
+                !unit.segment_ids.is_empty()
+                    && unit.segment_ids.iter().all(|id| included.contains(id)),
+                "「{}」缺少要录入的音频，请补齐后再分开录入",
+                unit.title
+            );
+        }
         unit.segment_ids.retain(|id| included.contains(id));
         ensure!(
             unit.segment_ids.iter().all(|id| audio.contains(id)),

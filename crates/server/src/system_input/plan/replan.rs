@@ -1,8 +1,42 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use wordtts_protocol::{InputUnitState, InputUnitStatus, SystemInputPlan, SystemInputState};
+use wordtts_protocol::{
+    EntryKind, InputUnitState, InputUnitStatus, Job, SystemInputPlan, SystemInputState,
+};
 
 use crate::error::ServiceError;
+
+pub(in crate::system_input) fn align_paper_hashes(
+    job: &Job,
+    plan: &SystemInputPlan,
+    previous: &mut SystemInputState,
+) -> anyhow::Result<()> {
+    let audio: HashMap<_, _> = job
+        .audio
+        .iter()
+        .map(|clip| (clip.segment_id, (clip.sha256.as_deref(), clip.bytes)))
+        .collect();
+    for unit in &plan.units {
+        let Some(stored) = previous.plan.unit_payloads.get_mut(&unit.id) else {
+            continue;
+        };
+        let canonical = &plan.unit_payloads[&unit.id];
+        if stored == canonical {
+            continue;
+        }
+        let Some(target) = plan.paper_target(unit) else {
+            continue;
+        };
+        // Earlier workspace builds could hash the target in struct field order.
+        // Accept that hash only if the current target and audio reproduce it exactly.
+        let clips: Vec<_> = unit.segment_ids.iter().map(|id| audio.get(id)).collect();
+        let ordered = serde_json::to_vec(&(EntryKind::Paper, unit, target, clips))?;
+        if *stored == super::hash_bytes(&ordered) {
+            stored.clone_from(canonical);
+        }
+    }
+    Ok(())
+}
 
 pub(in crate::system_input) fn units(
     plan: &SystemInputPlan,
@@ -27,24 +61,24 @@ pub(in crate::system_input) fn units(
         });
         unit.unit = entry.clone();
         if let (Some(former), Some(previous)) = (former, previous) {
-            let same = previous.plan.payload_hash == plan.payload_hash
-                || previous
-                    .plan
-                    .unit_payloads
-                    .get(&entry.id)
-                    .is_some_and(|hash| plan.unit_payloads.get(&entry.id) == Some(hash));
-            if !same && may_have_written(former) {
-                if let Some(receipt) = &former.receipt {
-                    unit.observed_record_id = Some(receipt.external_record_id.clone());
+            if !same_payload(plan, previous, &entry.id) {
+                if former.may_have_platform_record() {
+                    if let Some(receipt) = &former.receipt {
+                        unit.observed_record_id = Some(receipt.external_record_id.clone());
+                    }
+                    unit.external_draft = true;
+                    unit.status = InputUnitStatus::NeedsReconcile;
+                    unit.error = Some("录入内容或音频已变更，请核对原平台记录".into());
+                } else if unit.status.can_attempt() {
+                    unit.status = InputUnitStatus::Pending;
+                    unit.attempts = 0;
+                    unit.error = None;
                 }
-                unit.external_draft = true;
-                unit.status = InputUnitStatus::NeedsReconcile;
-                unit.error = Some("录入内容或音频已变更，请核对原平台记录".into());
             }
         }
         result.push(unit);
     }
-    if old.values().any(|unit| may_have_written(unit)) {
+    if old.values().any(|unit| unit.may_have_platform_record()) {
         return Err(ServiceError::conflict(
             "新计划移除了可能已在平台保存的条目，请保留这些条目后再继续",
         ));
@@ -52,15 +86,31 @@ pub(in crate::system_input) fn units(
     Ok(result)
 }
 
-fn may_have_written(unit: &InputUnitState) -> bool {
-    unit.receipt.is_some()
-        || unit.observed_record_id.is_some()
-        || matches!(
-            unit.status,
-            InputUnitStatus::Submitted
-                | InputUnitStatus::NeedsReconcile
-                | InputUnitStatus::Confirmed
-        )
+pub(in crate::system_input) fn check_paper_revision(
+    plan: &SystemInputPlan,
+    previous: &SystemInputState,
+) -> Result<(), ServiceError> {
+    if let Some(unit) = previous.units.iter().find(|unit| {
+        unit.may_have_platform_record() && !same_payload(plan, previous, &unit.unit.id)
+    }) {
+        let name = previous
+            .plan
+            .searchable_name(&unit.unit)
+            .unwrap_or_else(|| unit.unit.title.as_str().into());
+        return Err(ServiceError::conflict(format!(
+            "「{name}」可能已保存到乐学，只能修改尚未提交的条目"
+        )));
+    }
+    Ok(())
+}
+
+fn same_payload(plan: &SystemInputPlan, previous: &SystemInputState, unit_id: &str) -> bool {
+    previous.plan.payload_hash == plan.payload_hash
+        || previous
+            .plan
+            .unit_payloads
+            .get(unit_id)
+            .is_some_and(|hash| plan.unit_payloads.get(unit_id) == Some(hash))
 }
 
 #[cfg(test)]

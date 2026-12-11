@@ -11,6 +11,8 @@ use wordtts_protocol::{
 };
 
 use super::{Answer, Candidate, Catalog, Decider, Decision, Task, key};
+use crate::automation::paper_scope::{self, Grade, Region};
+use crate::automation::{PAPER_CATEGORY_CONFLICT, paper_preamble, question_groups};
 use crate::error::ServiceError;
 use crate::system_input;
 use crate::system_input::textbook_catalog::titles::BilingualTitles;
@@ -49,10 +51,29 @@ pub(in crate::automation) fn paper(
         Some(SystemInputConfig::Paper(config)) => config,
         _ => blank_paper(),
     };
+    if let Some(issue) = job
+        .manuscript
+        .review
+        .as_ref()
+        .and_then(|review| review.paper_input_issue())
+    {
+        return Ok(InputSuggestion {
+            config: SystemInputConfig::Paper(config),
+            decisions: Vec::new(),
+            waiting: Some(issue.message.clone()),
+            refresh_catalog: false,
+        });
+    }
     let mut decisions = Vec::new();
     let mut waiting = None;
-    let evidence = format!("{} {}", job.manuscript.filename, job.manuscript.title);
-    if !manual_category {
+    let metadata = [
+        job.manuscript.filename.as_str(),
+        job.manuscript.title.as_str(),
+    ];
+    let evidence = format!("文件名：{}\n题头：{}", metadata[0], metadata[1]);
+    let split_practices = !config.entry_mode.is_whole();
+    let mut category_confirmed = manual_category || split_practices;
+    if !category_confirmed {
         let category_choices = [
             PaperChoice {
                 id: "question_practice".into(),
@@ -63,15 +84,21 @@ pub(in crate::automation) fn paper(
                 label: PaperCategory::ListeningExam.label().into(),
             },
         ];
-        let category_decision = if category_fact.is_none_or(|fact| fact.confidence < 95) {
+        let conflict = category_fact.is_some_and(|fact| fact.source == PAPER_CATEGORY_CONFLICT);
+        let verified = category_fact.is_some_and(|fact| fact.confidence >= 95);
+        let category_decision = if !verified && !conflict {
+            let sections: BTreeSet<_> = question_groups(job)
+                .map(|group| group.title.as_str())
+                .collect();
+            let sections = sections.into_iter().take(12).collect::<Vec<_>>().join("、");
+            let category_evidence = format!("{evidence}\n已解析的大题：{sections}");
             Some(choose_paper(
                 "paper.category",
                 category_choices.iter(),
-                &evidence,
+                &category_evidence,
                 decider,
-                Some(Task::PaperCategory),
-                false,
-            )?)
+                Task::PaperCategory,
+            ))
         } else {
             None
         };
@@ -91,11 +118,20 @@ pub(in crate::automation) fn paper(
             }
             config.category = category;
         }
-        if let Some(decision) = category_decision.filter(|decision| decision.applied) {
+        category_confirmed = verified || model_category.is_some();
+        if !category_confirmed {
+            waiting = Some(
+                if conflict {
+                    "试卷标题与题型结构有冲突，请确认试卷分类"
+                } else {
+                    "请确认试卷分类后继续"
+                }
+                .into(),
+            );
+        }
+        if let Some(decision) = category_decision {
             decisions.push(decision);
-        } else if category_fact.is_some_and(|fact| fact.confidence >= 95)
-            && let Some(category) = category
-        {
+        } else if verified && let Some(category) = category {
             decisions.push(fact_decision(
                 "paper.category",
                 category.label(),
@@ -133,13 +169,28 @@ pub(in crate::automation) fn paper(
             config.answer_time_minutes = 30;
         }
     }
-    decisions.extend(paper_region::suggest(
-        &mut config,
-        options,
-        &evidence,
-        decider,
-        fill_district,
-    )?);
+    match paper_scope::region(job, options) {
+        Region::Unspecified => decisions.extend(paper_region::suggest(
+            &mut config,
+            options,
+            &metadata,
+            true,
+            decider,
+            fill_district,
+        )),
+        Region::Declared(locations) => decisions.extend(paper_region::suggest(
+            &mut config,
+            options,
+            &locations,
+            false,
+            None,
+            fill_district,
+        )),
+        Region::NeedsReview if config.city_id.is_empty() => {
+            waiting.get_or_insert_with(|| "请确认文稿中的录入地区".into());
+        }
+        Region::NeedsReview => {}
+    }
     if config.grade_id.is_empty() {
         let grades: Vec<_> = options
             .stages
@@ -147,21 +198,36 @@ pub(in crate::automation) fn paper(
             .filter(|stage| config.stage_id.is_empty() || stage.choice.id == config.stage_id)
             .flat_map(|stage| stage.grades.iter().map(move |grade| (&stage.choice, grade)))
             .collect();
-        let grade_fact = fact("entry.grade").map_or("", |fact| fact.value.as_str());
-        let grade_evidence = format!(
-            "{} {} {}",
-            job.manuscript.filename, job.manuscript.title, grade_fact
-        );
-        let decision = choose_paper(
-            "paper.grade",
-            grades.iter().map(|(_, grade)| *grade),
-            &grade_evidence,
-            decider,
-            Some(Task::Grade),
-            false,
-        )?;
+        let decision = match paper_scope::grade(job) {
+            Grade::Confirmed(label) => {
+                grades
+                    .iter()
+                    .find(|(_, grade)| grade.label == label)
+                    .map(|(_, grade)| {
+                        Decision::rank(
+                            "paper.grade".into(),
+                            Catalog::Paper,
+                            vec![Candidate::new(&grade.id, label, 100)],
+                            "文件名、题头或适用年级声明",
+                        )
+                    })
+            }
+            Grade::Unspecified if !config.stage_id.is_empty() => Some(choose_paper(
+                "paper.grade",
+                grades.iter().map(|(_, grade)| *grade),
+                &evidence,
+                decider,
+                Task::Grade,
+            )),
+            Grade::NeedsReview if config.category == PaperCategory::ListeningExam => {
+                waiting.get_or_insert_with(|| "文稿中的适用年级需要核对，请确认学段及年级".into());
+                None
+            }
+            _ => None,
+        };
         if let Some((stage, grade)) = decision
-            .accepted()
+            .as_ref()
+            .and_then(Decision::accepted)
             .and_then(|id| grades.iter().find(|(_, grade)| grade.id == id))
         {
             config.stage_id.clone_from(&stage.id);
@@ -169,9 +235,12 @@ pub(in crate::automation) fn paper(
             config.grade_id.clone_from(&grade.id);
             config.grade_label.clone_from(&grade.label);
         }
-        decisions.push(decision);
+        decisions.extend(decision);
     }
-    if config.category == PaperCategory::ListeningExam && config.paper_type_id.is_none() {
+    if category_confirmed
+        && config.category == PaperCategory::ListeningExam
+        && config.paper_type_id.is_none()
+    {
         let type_fact = fact("entry.paper_type");
         let type_decision = if type_fact.is_none_or(|fact| fact.confidence < 95) {
             Some(choose_paper(
@@ -179,9 +248,8 @@ pub(in crate::automation) fn paper(
                 options.paper_types.iter(),
                 &evidence,
                 decider,
-                Some(Task::PaperType),
-                false,
-            )?)
+                Task::PaperType,
+            ))
         } else {
             None
         };
@@ -204,7 +272,7 @@ pub(in crate::automation) fn paper(
             config.paper_type_id = Some(kind.id.clone());
             config.paper_type_label = Some(kind.label.clone());
         }
-        if let Some(decision) = type_decision.filter(|decision| decision.applied) {
+        if let Some(decision) = type_decision {
             decisions.push(decision);
         } else if type_fact.is_some_and(|fact| fact.confidence >= 95)
             && let Some(choice) = fact_choice
@@ -219,36 +287,46 @@ pub(in crate::automation) fn paper(
         config.paper_type_id = None;
         config.paper_type_label = None;
     }
-    let scope_known = config.validate_region().is_ok()
+    let scope_known = category_confirmed
+        && config.validate_region().is_ok()
         && (config.category == PaperCategory::QuestionPractice
             || config.validate_stage_grade().is_ok());
     let mut refresh_catalog = scope_known && templates.is_none();
     let mut template_waiting = templates.is_none().then_some("请先同步乐学试卷模板");
     if scope_known && let Some(templates) = templates {
-        if config.template_id.is_empty() {
+        if split_practices {
+            let (unresolved, refresh) =
+                paper_template::fill_practice_templates(job, templates, &mut config);
+            refresh_catalog = refresh;
+            waiting = waiting.or(unresolved);
+        } else if config.template_id.is_empty() {
             let selection = paper_template::for_manuscript(job, templates, &config);
-            let model_choice = match selection.outcome {
-                paper_template::TemplateMatch::Review(_) if selection.confirmed_structure => {
-                    paper_template::resolve_ambiguous(job, &config, &selection.choices, decider)?
-                }
-                _ => None,
-            };
-            let selected_by_model = model_choice.is_some();
+            let model_choice =
+                matches!(selection.outcome, paper_template::TemplateMatch::Ambiguous)
+                    .then(|| {
+                        paper_template::resolve_ambiguous(job, &config, &selection.choices, decider)
+                    })
+                    .flatten();
+            let model_confidence = model_choice.map(|(_, confidence)| confidence);
             let selected = match selection.outcome {
                 paper_template::TemplateMatch::Verified(choice) => {
                     config.template_id.clone_from(&choice.id);
                     config.template_name.clone_from(&choice.label);
                     Some(choice.id.as_str())
                 }
-                paper_template::TemplateMatch::Review(reason) => {
-                    if let Some(choice) = model_choice {
+                paper_template::TemplateMatch::Ambiguous => {
+                    if let Some((choice, _)) = model_choice {
                         config.template_id.clone_from(&choice.id);
                         config.template_name.clone_from(&choice.label);
                         Some(choice.id.as_str())
                     } else {
-                        template_waiting = Some(reason);
+                        template_waiting = Some("有多套模板适用，请选择试卷模板");
                         None
                     }
+                }
+                paper_template::TemplateMatch::Review(reason) => {
+                    template_waiting = Some(reason);
+                    None
                 }
                 paper_template::TemplateMatch::Missing => {
                     refresh_catalog = true;
@@ -276,8 +354,8 @@ pub(in crate::automation) fn paper(
                     .collect(),
                 template_waiting.unwrap_or("录入范围和文稿题型与模板一致"),
             );
-            if selected_by_model {
-                decision.model = Some(super::super::model::MODEL_LABEL.into());
+            if let Some(confidence) = model_confidence {
+                decision.attribute_to_model(Some(confidence));
             }
             if selected.is_none() {
                 decision.suggested = None;
@@ -298,19 +376,33 @@ pub(in crate::automation) fn paper(
     waiting = waiting
         .or_else(|| {
             [
-                config.validate_name(),
                 config.validate_region(),
                 config.validate_stage_grade(),
                 config.validate_year(),
                 config.validate_duration(),
+                config.validate_entry_mode(),
                 options.validate_selection(&config),
             ]
             .into_iter()
             .find_map(Result::err)
             .map(str::to_owned)
         })
+        .or_else(|| {
+            if split_practices {
+                config
+                    .validate_practice_names(&job.manuscript.paper_practice_sections())
+                    .err()
+                    .map(|(_, message)| message)
+            } else {
+                config.validate_name().err().map(str::to_owned)
+            }
+        })
         .or_else(|| template_waiting.map(str::to_owned))
-        .or_else(|| config.validate_template().err().map(str::to_owned));
+        .or_else(|| {
+            (!split_practices)
+                .then(|| config.validate_template().err().map(str::to_owned))
+                .flatten()
+        });
     Ok(InputSuggestion {
         config: SystemInputConfig::Paper(config),
         decisions,
@@ -324,21 +416,13 @@ fn choose_paper<'a>(
     choices: impl Iterator<Item = &'a PaperChoice>,
     evidence: &str,
     decider: Option<&dyn Decider>,
-    task: Option<Task>,
-    allow_unique: bool,
-) -> Result<Decision, ServiceError> {
+    task: Task,
+) -> Decision {
     let choices: Vec<_> = choices.collect();
-    let picked = if allow_unique && choices.len() == 1 {
-        Some(0)
-    } else if let Some(index) = mentioned_choice(&choices, evidence) {
-        Some(index)
-    } else if let (Some(decider), Some(task), true) =
-        (decider, task, (2..=8).contains(&choices.len()))
-    {
+    let answer = if let Some(decider) = decider.filter(|_| (2..=8).contains(&choices.len())) {
         let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
-        match decider.choose(task, evidence, &labels, false) {
-            Ok(Answer::Option(index)) => Some(index),
-            Ok(Answer::Unsure | Answer::Sync) => None,
+        match decider.choose(task, evidence, &labels) {
+            Ok(answer) => Some(answer),
             Err(error) => {
                 eprintln!("本机模型未能判断 {field}，使用规则建议：{error}");
                 None
@@ -347,7 +431,11 @@ fn choose_paper<'a>(
     } else {
         None
     };
-    Ok(Decision::rank(
+    let picked = match answer {
+        Some(Answer::Selected { index, .. }) if index < choices.len() => Some(index),
+        _ => None,
+    };
+    let mut decision = Decision::rank(
         field.into(),
         Catalog::Paper,
         choices
@@ -362,21 +450,18 @@ fn choose_paper<'a>(
             })
             .collect(),
         evidence,
-    ))
-}
-
-fn mentioned_choice(choices: &[&PaperChoice], evidence: &str) -> Option<usize> {
-    let evidence = key(evidence);
-    let matches: Vec<usize> = choices
-        .iter()
-        .enumerate()
-        .filter(|(_, choice)| {
-            let name = key(&choice.label);
-            name.chars().count() >= 2 && evidence.contains(&name)
-        })
-        .map(|(index, _)| index)
-        .collect();
-    (matches.len() == 1).then(|| matches[0])
+    );
+    match answer {
+        Some(Answer::Selected { confidence, .. }) if decision.applied => {
+            decision.attribute_to_model(Some(confidence))
+        }
+        Some(_) => decision.attribute_to_model(None),
+        None => {
+            decision.suggested = None;
+            decision.confidence = None;
+        }
+    }
+    decision
 }
 
 fn fact_decision(field: &str, value: &str, evidence: &str) -> Decision {
@@ -394,15 +479,9 @@ fn declared_duration(job: &Job) -> Option<u16> {
             .unwrap()
     });
     let manuscript = &job.manuscript;
-    let preamble = manuscript
-        .review
-        .iter()
-        .flat_map(|review| &review.paragraphs)
-        .take_while(|paragraph| crate::source::paper_template_section(&paragraph.text).is_none())
-        .map(|paragraph| paragraph.text.as_str());
     let durations = [manuscript.title.as_str(), manuscript.filename.as_str()]
         .into_iter()
-        .chain(preamble)
+        .chain(paper_preamble(job))
         .flat_map(|text| DURATION.captures_iter(text.lines().next().unwrap_or_default()))
         .map(|capture| wordtts_protocol::lexue_label_key(&capture[1]).parse::<u16>())
         .collect::<Result<BTreeSet<_>, _>>()
@@ -415,6 +494,7 @@ pub(in crate::automation) fn blank_paper() -> PaperConfig {
     PaperConfig {
         name: String::new(),
         category: PaperCategory::ListeningExam,
+        entry_mode: Default::default(),
         province_id: String::new(),
         province_label: String::new(),
         city_id: String::new(),

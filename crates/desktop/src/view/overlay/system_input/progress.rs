@@ -56,7 +56,7 @@ impl Desktop {
             _ => (Icon::Paper, palette.selected_text),
         };
         let action = if running {
-            self.control(
+            div().child(self.control(
                 "system-input-stop",
                 if state.status == InputRunStatus::Cancelling {
                     "正在停止"
@@ -68,15 +68,29 @@ impl Desktop {
                 palette,
                 cx,
                 |this, _, cx| this.stop_system_input(cx),
-            )
+            ))
         } else {
-            self.receipt_copy(
+            let copy = self.receipt_copy(
                 "system-input-copy-config",
                 ConfigCopy::Entry.label(),
                 InputCopy::Config,
                 palette,
                 cx,
-            )
+            );
+            let revise = state.can_revise_paper().then(|| {
+                self.control(
+                    "system-input-revise",
+                    "修改配置",
+                    Tone::Secondary,
+                    self.busy.is_none() && !self.workflow.active(),
+                    palette,
+                    cx,
+                    |this, _, cx| this.open_paper_input_revision(cx),
+                )
+                .h(px(30.))
+                .rounded_full()
+            });
+            div().flex().gap(px(6.)).children(revise).child(copy)
         };
         let heading = surface(Surface::Dock, palette)
             .flex_none()
@@ -333,7 +347,20 @@ impl Desktop {
             .h(px(29.))
         });
         let name = name.map_or_else(|| unit.unit.title.clone(), |name| name.into_owned());
-        let book = textbook_record_summary(plan, unit);
+        let detail = match &plan.config {
+            SystemInputConfig::Paper(paper) => {
+                if let wordtts_protocol::PaperEntryMode::BySection { templates, .. } =
+                    &paper.entry_mode
+                {
+                    templates
+                        .get(&unit.unit.id)
+                        .map(|choice| choice.label.clone())
+                } else {
+                    None
+                }
+            }
+            SystemInputConfig::Textbook(_) => textbook_record_summary(plan, unit),
+        };
         div()
             .w_full()
             .min_w_0()
@@ -359,7 +386,7 @@ impl Desktop {
                     )
                     .children(copy),
             )
-            .children(book.map(|detail| caption(detail, palette.muted)))
+            .children(detail.map(|detail| caption(detail, palette.muted)))
             .child(
                 div()
                     .flex()
@@ -560,6 +587,14 @@ fn receipt_config_fields(config: &SystemInputConfig, palette: Palette) -> Div {
                 region.push(paper.city_label.clone());
             }
             vec![
+                (
+                    "录入方式",
+                    if paper.entry_mode.is_whole() {
+                        String::new()
+                    } else {
+                        "分开录入".into()
+                    },
+                ),
                 ("录入地区", region.join(" · ")),
                 ("区县", paper.district_labels.join("、")),
                 ("平台模板", paper.template_name.clone()),

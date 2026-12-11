@@ -135,6 +135,7 @@ pub fn parse(path: &Path, filename: String, format: SourceFormat) -> Result<Pars
         review,
     };
     speakers::populate(&mut manuscript);
+    speakers::correct_textbook_speakers(&mut manuscript);
     Ok(ParsedSource {
         manuscript,
         images,

@@ -573,6 +573,7 @@ mod tests {
             config: SystemInputConfig::Paper(PaperConfig {
                 name: "联查".into(),
                 category: PaperCategory::ListeningExam,
+                entry_mode: Default::default(),
                 province_id: String::new(),
                 province_label: String::new(),
                 city_id: String::new(),

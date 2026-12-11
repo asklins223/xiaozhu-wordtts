@@ -13,6 +13,7 @@ use regex::Regex;
 use serde_json::Value;
 use wordtts_protocol::{Job, ReviewEntry, ReviewGroup};
 
+use super::super::pacing::{self, Beat};
 use super::audio::{
     clear_existing as audio_clear_existing, ensure_input as audio_ensure_input,
     region as audio_region, rendered as audio_rendered,
@@ -118,6 +119,7 @@ pub(super) fn fill(
         for (index, (entry, second)) in panel.entries.iter().enumerate() {
             fill_question(page, store, job, entry, index, *second)
                 .with_context(|| format!("听后应答第{}题", number(entry, index)))?;
+            pacing::pace(page, Beat::Item)?;
         }
     }
     Ok(())

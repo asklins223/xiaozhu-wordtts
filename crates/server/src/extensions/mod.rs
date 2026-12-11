@@ -70,10 +70,19 @@ pub fn status(store: &Store) -> ExtensionsStatus {
     ExtensionsStatus {
         asr,
         automation_model: ExtensionItem {
-            installed: crate::automation::model::installed(&store.root),
-            detail:
-                "导入训练好的 .gguf 模型，用于角色音色、录入字段建议和课名翻译；仅在挑选建议时运行。"
-                    .into(),
+            installed: crate::automation::model::installed(
+                &store.root,
+                crate::automation::model::Slot::Decision,
+            ),
+            detail: "Jev-Style v2 校准版 GGUF · 角色音色和试卷录入建议".into(),
+            ..Default::default()
+        },
+        translation_model: ExtensionItem {
+            installed: crate::automation::model::installed(
+                &store.root,
+                crate::automation::model::Slot::Translation,
+            ),
+            detail: "WordTTS 课名 GGUF · 乐学没有对应课名时生成译稿".into(),
             ..Default::default()
         },
         browser,

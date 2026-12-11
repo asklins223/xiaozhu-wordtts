@@ -1,5 +1,7 @@
+mod decision_readout;
 pub(crate) mod local_model;
 pub(super) mod model;
+mod paper_scope;
 mod runtime;
 mod suggestions;
 pub(super) mod workflow;
@@ -11,6 +13,8 @@ use regex::Regex;
 use wordtts_protocol::{
     AutomationAssessment, AutomationFact, EntryKind, Job, PaperSection, ReviewKind,
 };
+
+use crate::system_input::paper_options::paper_sections;
 
 pub fn assess(job: &Job) -> AutomationAssessment {
     let entry_kind = job
@@ -60,6 +64,19 @@ pub fn assess(job: &Job) -> AutomationAssessment {
         ));
     }
     let metadata = format!("{} {}", job.manuscript.filename, job.manuscript.title);
+    let grade = match entry_kind {
+        Some(EntryKind::Paper) => match paper_scope::grade(job) {
+            paper_scope::Grade::Confirmed(grade) => Some(grade),
+            _ => None,
+        },
+        _ => {
+            let grades = grade_mentions(&metadata);
+            unique_value(grades.into_iter())
+        }
+    };
+    if let Some(grade) = grade {
+        facts.push(fact("entry.grade", grade, 90, "document_metadata"));
+    }
     add_metadata_facts(&metadata, &mut facts);
     let roles = job
         .manuscript
@@ -94,6 +111,8 @@ pub fn assess(job: &Job) -> AutomationAssessment {
     AutomationAssessment { facts }
 }
 
+const PAPER_CATEGORY_CONFLICT: &str = "title_structure_conflict";
+
 fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
     let manuscript = &job.manuscript;
     let review = manuscript.review.as_ref()?;
@@ -116,86 +135,96 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
         .into_iter()
         .chain(review.groups.iter().map(|suite| suite.title.as_str()));
     let named_exam = headings.clone().any(|title| {
-        ["听说测试", "听说考试", "听说试卷"]
+        ["听说测试", "听说考试", "听说试卷", "综合套卷"]
             .iter()
             .any(|marker| title.contains(marker))
-    }) || (headings.clone().any(|title| title.contains("综合套卷"))
-        && review.groups.iter().all(|suite| {
-            suite
-                .groups
-                .iter()
-                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
-                .map(|group| {
-                    group
-                        .paper_section
-                        .filter(|section| *section != PaperSection::Other)
-                })
-                .collect::<Option<Vec<_>>>()
-                .is_some_and(|sections| {
-                    sections
-                        .first()
-                        .is_some_and(|first| sections.iter().any(|section| section != first))
-                })
-        }));
+    });
     let named_practice = headings.clone().any(|title| title.contains("专项"));
-    let mixed_suite = suite_types.iter().any(|types| types.len() > 1);
-    let mixed_structure_is_known = mixed_suite
-        && review.groups.iter().all(|suite| {
-            suite
-                .groups
-                .iter()
-                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
-                .all(|group| {
-                    group
-                        .paper_section
-                        .or_else(|| crate::source::paper_template_section(&group.title))
-                        .is_some_and(|section| section != PaperSection::Other)
-                })
-        });
+    let sections = paper_sections(job);
+    let mixed = |suite: &[PaperSection]| suite.iter().any(|section| *section != suite[0]);
+    let mixed_suite = sections.as_ref().map_or_else(
+        || suite_types.iter().any(|types| types.len() > 1),
+        |suites| suites.iter().any(|suite| mixed(suite)),
+    );
     let category = if mixed_suite {
         "listening_exam"
     } else {
         "question_practice"
     };
-    // Require the title and the questions within each suite to agree.
-    let recognized = match (named_exam, named_practice) {
-        (true, false) => suite_types.iter().all(|types| types.len() > 1),
-        (false, true) => suite_types.first().is_some_and(|first| {
-            first.len() == 1 && suite_types.iter().all(|types| types == first)
-        }),
-        _ => mixed_structure_is_known,
-    };
-    Some(fact(
-        "entry.paper_category",
-        category,
-        if recognized { 95 } else { 60 },
-        if recognized {
-            "title_and_structure"
+    let consistent = sections.as_ref().is_some_and(|suites| {
+        if mixed_suite {
+            suites.iter().all(|suite| mixed(suite))
         } else {
-            "parser"
-        },
-    ))
+            suites.iter().all(|suite| suite[0] == suites[0][0])
+        }
+    });
+    let conflict = (named_exam && named_practice)
+        || (sections.is_some()
+            && (!consistent || (mixed_suite && named_practice) || (!mixed_suite && named_exam)));
+    let (confidence, source) = if conflict {
+        (60, PAPER_CATEGORY_CONFLICT)
+    } else if consistent {
+        (95, "title_and_structure")
+    } else {
+        (60, "parser")
+    };
+    Some(fact("entry.paper_category", category, confidence, source))
+}
+
+fn question_groups(job: &Job) -> impl Iterator<Item = &wordtts_protocol::ReviewGroup> {
+    job.manuscript.review.iter().flat_map(|review| {
+        review.groups.iter().flat_map(|suite| {
+            suite
+                .groups
+                .iter()
+                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
+        })
+    })
+}
+
+fn paper_preamble(job: &Job) -> impl Iterator<Item = &str> {
+    let first_question = question_groups(job)
+        .filter_map(|group| group.source.map(|span| span.first))
+        .min();
+    let title = job.manuscript.title.as_str();
+    job.manuscript
+        .review
+        .iter()
+        .flat_map(|review| &review.paragraphs)
+        .take_while(move |paragraph| {
+            first_question.map_or_else(
+                || {
+                    paragraph.text == title
+                        || crate::source::paper_template_section(&paragraph.text).is_none()
+                },
+                |number| paragraph.number < number,
+            )
+        })
+        .flat_map(|paragraph| paragraph.text.lines())
+}
+
+fn paper_fields<'a>(job: &'a Job, names: &'static [&str]) -> impl Iterator<Item = &'a str> {
+    paper_preamble(job).filter_map(move |line| paper_field_value(line, names))
+}
+
+fn paper_field_value<'a>(line: &'a str, names: &[&str]) -> Option<&'a str> {
+    let (label, value) = line.split_once(['：', ':'])?;
+    let value = value.trim();
+    (names.contains(&label.trim()) && !value.is_empty()).then_some(value)
 }
 
 fn paper_type_fact(job: &Job) -> AutomationFact {
     let metadata = format!("{} {}", job.manuscript.filename, job.manuscript.title);
-    let normalized = metadata
-        .chars()
-        .map(|character| match character {
-            '！'..='～' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
-            '_' | '\u{3000}' => ' ',
-            _ => character,
-        })
-        .collect::<String>();
+    let normalized = normalize_metadata(&metadata);
     let (value, confidence, source) = if normalized.contains("期末") {
         ("期末模拟题", 95, "title")
-    } else if normalized.contains("单元") || extract_unit(&normalized).is_some() {
-        ("单元测试题", 95, "title_or_unit")
     } else if ["阶段", "期中", "月考", "周测", "周练"]
         .iter()
         .any(|marker| normalized.contains(marker))
     {
         ("阶段测试题", 95, "title")
+    } else if normalized.contains("单元") || extract_unit(&normalized).is_some() {
+        ("单元测试题", 95, "title_or_unit")
     } else {
         ("阶段测试题", 60, "generic_default")
     };
@@ -213,17 +242,7 @@ fn roles_len(job: &Job) -> usize {
 }
 
 fn add_metadata_facts(text: &str, facts: &mut Vec<AutomationFact>) {
-    let text = text
-        .chars()
-        .map(|character| match character {
-            '！'..='～' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
-            '_' | '\u{3000}' => ' ',
-            _ => character,
-        })
-        .collect::<String>();
-    if let Some(value) = extract_grade(&text) {
-        facts.push(fact("entry.grade", value, 90, "filename_or_title"));
-    }
+    let text = normalize_metadata(text);
     if let Some(value) = extract_volume(&text) {
         facts.push(fact("entry.volume", value, 90, "filename_or_title"));
     }
@@ -235,7 +254,30 @@ fn add_metadata_facts(text: &str, facts: &mut Vec<AutomationFact>) {
     }
 }
 
-fn extract_grade(text: &str) -> Option<&str> {
+fn normalize_metadata(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '！'..='～' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
+            '_' | '\u{3000}' => ' ',
+            _ => character,
+        })
+        .collect()
+}
+
+fn grade_pattern() -> &'static Regex {
+    static GRADE: OnceLock<Regex> = OnceLock::new();
+    GRADE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?-u:\b)g(?:rade\s+)?(?P<code>[0-9]{1,2})(?-u:\b)",
+            r"|(?-u:\b)(?P<number>[0-9]{1,2})\s*年级",
+            r"|(?-u:\b)(?P<term>[789])\s*[上下]",
+            r"|[一二三四五六七八九]年级|[初高][一二三]|[七八九]\s*[上下]",
+        ))
+        .unwrap()
+    })
+}
+
+fn grade_mentions(text: &str) -> BTreeSet<&'static str> {
     const GRADES: [&str; 12] = [
         "一年级",
         "二年级",
@@ -250,28 +292,33 @@ fn extract_grade(text: &str) -> Option<&str> {
         "高二",
         "高三",
     ];
-    static GRADE: OnceLock<Regex> = OnceLock::new();
-    let regex = GRADE.get_or_init(|| {
-        Regex::new(concat!(
-            r"(?i)(?-u:\b)g(?:rade\s+)?(?P<code>[0-9]{1,2})(?-u:\b)",
-            r"|(?-u:\b)(?P<number>[0-9]{1,2})\s*年级",
-            r"|[一二三四五六七八九]年级|[初高][一二三]|[七八九][上下]",
-        ))
-        .unwrap()
-    });
-    unique_value(regex.captures_iter(text).filter_map(|capture| {
-        if let Some(number) = capture.name("code").or_else(|| capture.name("number")) {
-            let index = number.as_str().parse::<usize>().ok()?.checked_sub(1)?;
-            return GRADES.get(index).copied();
-        }
-        let label = capture.get(0)?.as_str();
-        Some(match label {
-            "初一" | "七上" | "七下" => "七年级",
-            "初二" | "八上" | "八下" => "八年级",
-            "初三" | "九上" | "九下" => "九年级",
-            _ => label,
+    let text = normalize_metadata(text);
+    grade_pattern()
+        .captures_iter(&text)
+        .filter_map(|capture| {
+            if let Some(number) = capture
+                .name("code")
+                .or_else(|| capture.name("number"))
+                .or_else(|| capture.name("term"))
+            {
+                let index = number.as_str().parse::<usize>().ok()?.checked_sub(1)?;
+                return GRADES.get(index).copied();
+            }
+            let label = capture.get(0)?.as_str();
+            match label {
+                "初一" => Some("七年级"),
+                "初二" => Some("八年级"),
+                "初三" => Some("九年级"),
+                _ if label.ends_with(['上', '下']) => match label.chars().next()? {
+                    '七' => Some("七年级"),
+                    '八' => Some("八年级"),
+                    '九' => Some("九年级"),
+                    _ => None,
+                },
+                _ => GRADES.into_iter().find(|grade| *grade == label),
+            }
         })
-    }))
+        .collect()
 }
 
 fn extract_volume(text: &str) -> Option<String> {

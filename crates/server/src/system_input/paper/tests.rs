@@ -35,6 +35,7 @@ fn test_paper_config() -> wordtts_protocol::PaperConfig {
     wordtts_protocol::PaperConfig {
         name: "测试试卷".into(),
         category: wordtts_protocol::PaperCategory::QuestionPractice,
+        entry_mode: Default::default(),
         province_id: "1".into(),
         province_label: "湖北省".into(),
         city_id: "2".into(),
@@ -590,6 +591,7 @@ city.onclick=()=>{
     let config = wordtts_protocol::PaperConfig {
         name: "测试试卷".into(),
         category: wordtts_protocol::PaperCategory::QuestionPractice,
+        entry_mode: Default::default(),
         province_id: "1".into(),
         province_label: "湖北省".into(),
         city_id: "2".into(),

@@ -23,6 +23,7 @@ pub struct Store {
     pub root: PathBuf,
     pub(super) input_write: Mutex<()>,
     pub(super) automation_write: Mutex<()>,
+    pub(super) decision_answers: crate::automation::local_model::ModelAnswers,
     pub(super) input_runs: Mutex<BTreeMap<Uuid, Arc<crate::system_input::RunControl>>>,
     pub(super) collection_events: Mutex<crate::collection::EventLog>,
     job_write: Mutex<()>,
@@ -168,6 +169,7 @@ impl Store {
             root,
             input_write: Mutex::new(()),
             automation_write: Mutex::new(()),
+            decision_answers: Default::default(),
             input_runs: Mutex::new(BTreeMap::new()),
             collection_events: Mutex::default(),
             job_write: Mutex::new(()),
@@ -246,6 +248,15 @@ impl Store {
                 ServiceError::internal(error)
             }
         })
+    }
+
+    pub(super) fn restore_review_paragraphs(&self, job: &mut Job) -> Result<(), ServiceError> {
+        if let Some(review) = &mut job.manuscript.review
+            && review.paragraphs.is_empty()
+        {
+            review.paragraphs = self.review_layout(job.id)?.paragraphs;
+        }
+        Ok(())
     }
 
     pub(super) fn review_layout(&self, id: Uuid) -> Result<ReviewLayout, ServiceError> {

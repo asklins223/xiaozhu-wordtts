@@ -129,21 +129,14 @@ async fn preview(
         let _lock = manual(store, id)?;
         let job = store.read(id)?;
         let journal = load(store, id)?;
-        let Some(plan) = build(&state, &job, &journal, request)? else {
-            return Ok(Json(AutomationReview {
-                revision: String::new(),
-                kind: request.kind,
-                rows: Vec::new(),
-                model_required: true,
-                voices: BTreeMap::new(),
-                message: Some(model::MODEL_REQUIRED.into()),
-            }));
-        };
+        let plan = build(&state, &job, &journal, request)?;
         Ok(Json(AutomationReview {
             revision: plan.revision(job.version)?,
             kind: request.kind,
             rows: plan.rows.into_iter().map(|row| row.public).collect(),
-            model_required: false,
+            model_required: request.kind == AutomationReviewKind::Voices
+                && plan.decisions.iter().any(|decision| !decision.applied)
+                && !model::installed(&store.root, model::Slot::Decision),
             voices: plan.voices,
             message: plan.message,
         }))
@@ -164,8 +157,7 @@ async fn apply(
             return Ok(Json(journal.state));
         }
         let job = store.read(id)?;
-        let mut plan = build(&state, &job, &journal, request.request)?
-            .ok_or_else(|| ServiceError::conflict(model::MODEL_REQUIRED))?;
+        let mut plan = build(&state, &job, &journal, request.request)?;
         if plan.revision(job.version)? != request.revision {
             return Err(ServiceError::conflict("配置或目录已变化，请重新查看建议"));
         }
@@ -325,7 +317,7 @@ fn build(
     job: &Job,
     journal: &Journal,
     request: AutomationReviewRequest,
-) -> Result<Option<Plan>, ServiceError> {
+) -> Result<Plan, ServiceError> {
     if job.version != request.expected_version {
         return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
     }
@@ -339,7 +331,11 @@ fn build(
     {
         return Err(ServiceError::conflict("请先停止当前录入任务"));
     }
-    let plan = match request.kind {
+    let decider = local_model::DecisionModel::available(&state.store);
+    let decider = decider
+        .as_ref()
+        .map(|model| model as &dyn suggestions::Decider);
+    match request.kind {
         AutomationReviewKind::Voices => {
             if !matches!(job.stage, Stage::Draft | Stage::Failed) {
                 return Err(ServiceError::conflict(
@@ -352,12 +348,10 @@ fn build(
                 .as_ref()
                 .filter(|draft| draft.job_version == job.version)
                 .map_or(&job.settings, |draft| &draft.settings);
-            if !model::installed(&state.store.root) {
-                return Ok(None);
-            }
-            // 模型只在本次建议期间运行，返回后立即结束进程。
-            let decider = local_model::LocalModel::start(&state.store.root)?;
-            voice_plan(job, base, &state.voices.read().unwrap(), &decider)?
+            let mut job = job.clone();
+            state.store.restore_review_paragraphs(&mut job)?;
+            let voices = state.voices.read().unwrap().clone();
+            voice_plan(&job, base, &voices, decider)
         }
         AutomationReviewKind::Input => {
             if job.stage != Stage::Accepted {
@@ -369,23 +363,11 @@ fn build(
             let previous = journal.state.draft.clone().or_else(|| existing.clone());
             let category = journal.state.paper_category_confirmed
                 || matches!(existing, Some(SystemInputConfig::Paper(_)));
-            if !model::installed(&state.store.root) {
-                return Ok(None);
-            }
-            // 模型只在本次建议期间运行，返回后立即结束进程。
-            let decider = local_model::LocalModel::start(&state.store.root)?;
-            let proposed = catalog::suggest(
-                &state.store,
-                job,
-                kind,
-                previous.clone(),
-                category,
-                Some(&decider),
-            )?;
-            input::plan(job, previous, proposed)?
+            let proposed =
+                catalog::suggest(&state.store, job, kind, previous.clone(), category, decider)?;
+            input::plan(job, previous, proposed)
         }
-    };
-    Ok(Some(plan))
+    }
 }
 
 fn voice_request(job: &Job, settings: VoiceSettings) -> GenerateRequest {
@@ -408,12 +390,12 @@ fn voice_plan(
     job: &Job,
     current: &VoiceSettings,
     voices: &[Voice],
-    decider: &dyn suggestions::Decider,
+    decider: Option<&dyn suggestions::Decider>,
 ) -> Result<Plan, ServiceError> {
     let mut request = voice_request(job, current.clone());
     let mut manuscript = job.manuscript.clone();
     crate::source::speakers::populate(&mut manuscript);
-    let decisions = suggestions::voice::suggest(&manuscript, &mut request, voices, Some(decider))?;
+    let decisions = suggestions::voice::suggest(&manuscript, &mut request, voices, decider)?;
     let rows: Vec<_> = decisions
         .iter()
         .filter_map(|decision| {

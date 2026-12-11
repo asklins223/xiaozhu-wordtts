@@ -488,12 +488,16 @@ impl Client {
     pub(crate) fn import_automation_model(
         &self,
         path: &Path,
+        slot: wordtts_protocol::AutomationModelKind,
     ) -> Result<wordtts_protocol::ExtensionsStatus> {
         let file = File::open(path).context("无法读取模型文件")?;
         let size = file.metadata().context("无法读取模型文件")?.len();
         let limit = wordtts_protocol::MAX_AUTOMATION_MODEL_BYTES as u64;
         ensure!(size > 0 && size <= limit, "请选择有效的本机模型文件");
-        let (url, authorization) = self.target("/extensions/automation-model/import");
+        let (url, authorization) = self.target(&format!(
+            "/extensions/automation-model/import/{}",
+            slot.path_segment()
+        ));
         let response = self
             .agent
             .post(url)
@@ -565,12 +569,17 @@ impl Client {
         Ok((state, data))
     }
 
-    pub fn start_system_input(
+    pub fn configure_system_input(
         &self,
         id: Uuid,
         request: &SystemInputRequest,
+        expected_input_version: Option<u64>,
     ) -> Result<SystemInputState> {
-        self.post(&format!("/jobs/{id}/system-input"), request)
+        let path = match expected_input_version {
+            Some(version) => format!("/jobs/{id}/system-input?expected_input_version={version}"),
+            None => format!("/jobs/{id}/system-input"),
+        };
+        self.post(&path, request)
     }
 
     pub fn run_system_input(&self, id: Uuid, expected_version: u64) -> Result<SystemInputState> {

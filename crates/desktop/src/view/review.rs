@@ -297,17 +297,21 @@ impl Desktop {
                     .collect::<Vec<_>>(),
             )
         });
-        let issues: Vec<_> = document
+        let mut issues: Vec<_> = document
             .issues
             .iter()
             .filter(|issue| {
-                suite.and_then(|suite| suite.source).is_none_or(|span| {
-                    issue
-                        .source
-                        .is_none_or(|location| span.contains(location.first))
-                })
+                issue.kind == wordtts_protocol::ReviewIssueKind::MissingPaperSection
+                    || suite.and_then(|suite| suite.source).is_none_or(|span| {
+                        issue
+                            .source
+                            .is_none_or(|location| span.contains(location.first))
+                    })
             })
             .collect();
+        issues.sort_by_key(|issue| {
+            issue.kind != wordtts_protocol::ReviewIssueKind::MissingPaperSection
+        });
         let issue_list = if let [issue] = issues.as_slice() {
             Some(div().child(self.review_issue(issue, palette, cx)))
         } else if !issues.is_empty() {
@@ -321,7 +325,11 @@ impl Desktop {
                         self.control(
                             "review-issues",
                             row_with_disclosure(
-                                format!("{} 处待核对", issues.len()),
+                                if document.paper_input_issue().is_some() {
+                                    format!("有大题无法录入 · {} 处待核对", issues.len())
+                                } else {
+                                    format!("{} 处待核对", issues.len())
+                                },
                                 reveal.progress,
                                 palette.blue,
                             ),

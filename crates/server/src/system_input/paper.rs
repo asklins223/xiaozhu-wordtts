@@ -41,9 +41,10 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
     let control = super::run_control(store, job.id)?;
     let check = || control.check();
     let mut state = super::load(store, job.id)?.context("系统录入任务不存在")?;
-    let SystemInputConfig::Paper(config) = state.plan.config.clone() else {
-        anyhow::bail!("当前任务不是试卷录入");
-    };
+    ensure!(
+        matches!(state.plan.config, SystemInputConfig::Paper(_)),
+        "当前任务不是试卷录入"
+    );
     let trace = Some((store, job.id));
     let mut browser = trace_step(trace, "启动平台浏览器", || {
         Browser::open(&store.root.join("browser-profile"), url)
@@ -65,12 +66,10 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 continue;
             }
             let unit = state.units[index].unit.clone();
-            let mut unit_config = config.clone();
-            unit_config.name = state
+            let unit_config = state
                 .plan
-                .searchable_name(&unit)
-                .context("找不到录入试卷的名称")?
-                .into_owned();
+                .paper_target(&unit)
+                .context("找不到录入试卷的配置")?;
             let existing = state.units[index].observed_record_id.clone();
             let candidate = state.units[index].external_draft;
             super::mark_in_flight(store, job.id, &unit.id)?;
@@ -125,6 +124,7 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                         )
                     })?;
                     trace_step(trace, "打开新增试卷表单", || {
+                        pacing::pace(&page, Beat::Step)?;
                         page.click_text("新增试卷")
                     })?;
                     // 旧版等「第一步」标题；标题文案随模板变化，等分类控件出现更稳。
@@ -145,6 +145,7 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                         trace_step(trace, "创建平台试卷并进入内容页", || {
                             wait_for_expression(&mut page, &next, timeout)
                                 .context("试卷基础信息或模板尚未通过平台校验")?;
+                            pacing::pace(&page, Beat::Step)?;
                             page.click_with_boundary(&next, |page| {
                                 super::mark_submitted(store, job.id, &unit.id)?;
                                 page.clear_events();
@@ -165,6 +166,7 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 trace_step(trace, "填写试卷各题型内容", || {
                     fill_groups(&mut page, store, job, &unit)
                 })?;
+                pacing::pace(&page, Beat::Step)?;
                 page.clear_events();
                 page.check_control()?;
                 page.set_control(None);
@@ -184,7 +186,6 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                         timeout,
                     )
                 })?;
-                pacing::pace(Beat::Step);
                 Ok(external_id)
             })();
             match entered {
@@ -237,12 +238,18 @@ fn fill_group(
         group,
         Some((store, job.id)),
         &mut |page, section, kind, info_acquisition| {
-            fill_section(page, store, job, section, kind, info_acquisition)
+            if retelling::applies(section) {
+                retelling::fill(page, store, job, group, section)?;
+            } else {
+                fill_section(page, store, job, section, kind, info_acquisition)?;
+            }
+            pacing::pace(page, Beat::Group)
         },
-        &mut |page, group| response::fill(page, store, job, group),
-    )?;
-    pacing::pace(Beat::Group);
-    Ok(())
+        &mut |page, group| {
+            response::fill(page, store, job, group)?;
+            pacing::pace(page, Beat::Group)
+        },
+    )
 }
 
 fn visit_sections(
@@ -348,9 +355,6 @@ fn fill_section(
     kind: &str,
     info_acquisition: bool,
 ) -> Result<()> {
-    if retelling::applies(section) {
-        return retelling::fill(page, store, job, section);
-    }
     let mut material_cursor = 0usize;
     let mut seen_materials = std::collections::HashSet::new();
     let mut seen_figures = std::collections::HashSet::new();
@@ -619,7 +623,7 @@ fn fill_card(
             let editor = option_editor_expression(card, index, entry.options.len());
             page.fill_expression(&editor, &option.text)
                 .with_context(|| format!("填写第{}个选项", index + 1))?;
-            pacing::pace(Beat::Field);
+            pacing::pace(page, Beat::Field)?;
         }
         select_answer(page, card, choice_answer(entry, number)?).context("选择正确答案")?;
     } else {
@@ -634,8 +638,7 @@ fn fill_card(
     if let Some(weight) = keyword_weight {
         scoring::fill_keyword_weight(page, card, weight)?;
     }
-    pacing::pace(Beat::Item);
-    Ok(())
+    pacing::pace(page, Beat::Item)
 }
 
 fn fill_answer_fields(
@@ -985,8 +988,7 @@ fn fill_labeled_input(page: &mut crate::browser::Page<'_>, label: &str, value: &
     page.fill_expression(&labeled_input(&[label], 0), value)?;
     let actual = page.eval(&format!("({})?.value || ''", labeled_input(&[label], 0)))?;
     ensure!(actual.as_str() == Some(value), "填写{label}后回读不一致");
-    pacing::pace(Beat::Field);
-    Ok(())
+    pacing::pace(page, Beat::Field)
 }
 
 /// 返回是否真的填到了输入框；字段缺失时返回 `false`，由调用方决定是否报错。
@@ -1001,7 +1003,7 @@ fn fill_labeled_input_occurrence(
     if found {
         page.fill_expression(&expression, value)?;
     }
-    pacing::pace(Beat::Field);
+    pacing::pace(page, Beat::Field)?;
     Ok(found)
 }
 
@@ -1019,8 +1021,7 @@ fn fill_input_in_scope(
         "填写{}后回读不一致",
         labels[0]
     );
-    pacing::pace(Beat::Field);
-    Ok(())
+    pacing::pace(page, Beat::Field)
 }
 
 fn fill_editor_in_scope(
@@ -1033,8 +1034,7 @@ fn fill_editor_in_scope(
     page.fill_expression(&expression, value)?;
     let actual = page.eval(&format!("({expression})?.innerText || ''"))?;
     ensure!(actual.as_str() == Some(value), "填写{label}后回读不一致");
-    pacing::pace(Beat::Field);
-    Ok(())
+    pacing::pace(page, Beat::Field)
 }
 
 fn fill_labeled_editor_occurrence(
@@ -1047,8 +1047,7 @@ fn fill_labeled_editor_occurrence(
     page.fill_expression(&expression, value)?;
     let actual = page.eval(&format!("({expression})?.innerText || ''"))?;
     ensure!(actual.as_str() == Some(value), "填写{label}后回读不一致");
-    pacing::pace(Beat::Field);
-    Ok(())
+    pacing::pace(page, Beat::Field)
 }
 
 fn fill_answer_rows(
@@ -1094,7 +1093,7 @@ fn fill_answer_rows(
         };
         ensure!(next == index, "删除后答案行数未按预期减少");
         current = next;
-        pacing::pace(Beat::Field);
+        pacing::pace(page, Beat::Field)?;
     }
     while current < expected {
         page.click_expression(&button_in_scope(scope, "添加答案"))
@@ -1113,11 +1112,11 @@ fn fill_answer_rows(
         };
         ensure!(next == current + 1, "点击添加答案后输入行数未按预期增加");
         current = next;
-        pacing::pace(Beat::Field);
+        pacing::pace(page, Beat::Field)?;
     }
     for (index, value) in values.iter().enumerate() {
         page.fill_expression(&input_at(index), value)?;
-        pacing::pace(Beat::Field);
+        pacing::pace(page, Beat::Field)?;
     }
     let actual: Vec<String> =
         serde_json::from_value(page.eval(&format!("({rows}).map(row => row.input.value)"))?)?;
@@ -1359,7 +1358,7 @@ fn ensure_option_editors(
             );
             thread::sleep(Duration::from_millis(100));
         }
-        pacing::pace(Beat::Field);
+        pacing::pace(page, Beat::Field)?;
         guard += 1;
         ensure!(guard < 30, "选项行删除未收敛");
     }
@@ -1380,7 +1379,7 @@ fn ensure_option_editors(
             );
             thread::sleep(Duration::from_millis(100));
         }
-        pacing::pace(Beat::Field);
+        pacing::pace(page, Beat::Field)?;
         guard += 1;
         ensure!(guard < expected + 4, "选项行添加未收敛");
     }

@@ -63,7 +63,14 @@ fn paper_choice(id: &str, label: &str) -> PaperChoice {
 fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
     let options = paper_options::options()?;
     let mut province = blank_paper();
-    paper_region::suggest(&mut province, options, "2028年吉林省九年级英语", None, true).unwrap();
+    paper_region::suggest(
+        &mut province,
+        options,
+        &["2028年吉林省九年级英语"],
+        true,
+        None,
+        true,
+    );
     assert_eq!(province.province_label, "吉林省");
     assert!(province.city_id.is_empty());
 
@@ -71,11 +78,11 @@ fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
     paper_region::suggest(
         &mut exact,
         options,
-        "2028年吉林省长春市南关区八年级英语听说测试",
+        &["2028年吉林省长春市南关区八年级英语听说测试"],
+        true,
         None,
         true,
-    )
-    .unwrap();
+    );
     assert_eq!(exact.city_label, "长春市");
     assert_eq!(exact.district_labels, ["南关区"]);
 
@@ -83,11 +90,11 @@ fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
     paper_region::suggest(
         &mut manual,
         options,
-        "2028年吉林省长春市南关区八年级英语听说测试",
+        &["2028年吉林省长春市南关区八年级英语听说测试"],
+        true,
         None,
         false,
-    )
-    .unwrap();
+    );
     assert_eq!(manual.city_label, "长春市");
     assert!(manual.district_ids.is_empty());
 
@@ -95,11 +102,11 @@ fn only_fills_districts_attached_to_the_selected_city() -> Result<()> {
     paper_region::suggest(
         &mut ambiguous,
         options,
-        "广东省广州市天河区、广州市越秀区听说测试题",
+        &["广东省广州市天河区、广州市越秀区听说测试题"],
+        true,
         None,
         true,
-    )
-    .unwrap();
+    );
     assert_eq!(ambiguous.city_label, "广州市");
     assert!(ambiguous.district_ids.is_empty());
     Ok(())
@@ -174,6 +181,106 @@ fn paper_defaults_and_document_facts_fill_uncertain_fields() -> Result<()> {
     assert_eq!(config.grade_label, "七年级");
     assert_eq!(config.paper_type_label.as_deref(), Some("单元测试题"));
     assert_ne!(result.waiting.as_deref(), Some("请确认试卷分类后继续"));
+    Ok(())
+}
+
+#[test]
+fn preamble_declarations_distinguish_entry_scope_from_reference_material() -> Result<()> {
+    let mut source = job("英语期中听说考试", ReviewKind::Paper, Vec::new());
+    let notes = |lines: &[&str]| {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(index, text)| ReviewParagraph {
+                number: index as u32 + 1,
+                text: (*text).into(),
+                heading: false,
+                centered: false,
+                table: false,
+                automatic_number: false,
+                source_path: Vec::new(),
+                marked_red: Vec::new(),
+            })
+            .collect()
+    };
+    source.manuscript.review.as_mut().unwrap().paragraphs = notes(&[
+        "Filed for schools sitting the exam in 扬州市; the previous paper was used in 常德市.",
+        "本卷供Ｇ８的学生完成。录音中的参观者读七年级。",
+    ]);
+    let options = paper_options::options()?;
+    let SystemInputConfig::Paper(config) = paper(&source, None, true, options, None, None)?.config
+    else {
+        panic!("expected paper");
+    };
+    assert_eq!(config.city_label, "扬州市");
+    assert_eq!(config.grade_label, "八年级");
+
+    source.manuscript.filename = "武汉市九年级英语期中考试.docx".into();
+    source.manuscript.review.as_mut().unwrap().paragraphs = notes(&[
+        "录入地区：待确认，备选武汉市和宜昌市",
+        "题头写九年级。",
+        "另附八年级的适用通知，尚未确认。",
+    ]);
+    let SystemInputConfig::Paper(config) = paper(&source, None, true, options, None, None)?.config
+    else {
+        panic!("expected paper");
+    };
+    assert!(config.city_id.is_empty() && config.grade_id.is_empty());
+    Ok(())
+}
+
+#[test]
+fn conflicting_title_fields_are_kept_for_manual_confirmation() -> Result<()> {
+    struct UnexpectedModel;
+
+    impl Decider for UnexpectedModel {
+        fn choose(
+            &self,
+            _task: Task,
+            _evidence: &str,
+            _options: &[&str],
+        ) -> Result<Answer, ServiceError> {
+            panic!("conflicting source metadata must wait for a user choice");
+        }
+    }
+
+    let mut source = job(
+        "湖北省武汉市七上期中 U6 听说考试",
+        ReviewKind::Paper,
+        vec![ReviewGroup {
+            groups: vec![ReviewGroup {
+                paper_section: Some(PaperSection::Imitation),
+                entries: vec![ReviewEntry::default()],
+                ..ReviewGroup::named("模仿朗读", None)
+            }],
+            ..ReviewGroup::named("试卷", None)
+        }],
+    );
+    source.manuscript.filename = "浙江省杭州市８上期中 U6 听说考试.docx".into();
+    let result = paper(
+        &source,
+        None,
+        false,
+        paper_options::options()?,
+        None,
+        Some(&UnexpectedModel),
+    )?;
+    let SystemInputConfig::Paper(config) = result.config else {
+        panic!("expected paper");
+    };
+    assert!(config.city_id.is_empty() && config.grade_id.is_empty());
+    assert_eq!(
+        result.waiting.as_deref(),
+        Some("试卷标题与题型结构有冲突，请确认试卷分类")
+    );
+    assert_eq!(
+        crate::automation::assess(&source)
+            .facts
+            .iter()
+            .find(|fact| fact.key == "entry.paper_type")
+            .map(|fact| fact.value.as_str()),
+        Some("阶段测试题"),
+    );
     Ok(())
 }
 
@@ -277,6 +384,17 @@ fn selects_only_catalog_templates_that_fit_the_parsed_paper() -> Result<()> {
     assert!(decision.confidence.is_none());
     assert_eq!(decision.matches(Some("new")), None);
     assert_eq!(selection(ambiguous), (String::new(), false));
+
+    let mut marked_new = job.clone();
+    marked_new.manuscript.filename = "九年级听说测试题2026（新题型）.docx".into();
+    assert_eq!(
+        selection(suggest(
+            &marked_new,
+            config.clone(),
+            vec![new.clone(), other.clone()]
+        )),
+        ("new".into(), false),
+    );
 
     let mut named = job.clone();
     named.manuscript.title = new.choice.label.clone();

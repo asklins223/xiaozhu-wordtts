@@ -5,8 +5,8 @@ use anyhow::Result;
 use regex::Regex;
 use wordtts_protocol::{
     Language, ManuscriptReview, PROMPT_IMITATION_READING, PaperSection as Major, ReviewEntry,
-    ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewIssue, ReviewKind, ReviewMaterial,
-    ReviewOption, SourceSpan,
+    ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewIssue, ReviewIssueKind, ReviewKind,
+    ReviewMaterial, ReviewOption, SourceSpan,
 };
 
 use super::docx::{Docx, Paragraph};
@@ -98,6 +98,15 @@ pub(super) fn parse(
     for (ordinal, heading) in headings.iter().enumerate() {
         let (start, kind, label) = (heading.start, heading.kind, heading.label);
         if kind == Major::Other {
+            if heading.unrecognized_section {
+                let paragraph = &paragraphs[start];
+                issues.push(ReviewIssue {
+                    kind: ReviewIssueKind::MissingPaperSection,
+                    message: format!("无法识别大题「{}」，请核对原稿后重新导入", paragraph.text),
+                    entry_id: None,
+                    source: Some(paragraph.span()),
+                });
+            }
             continue;
         }
         if let Some(boundary) = paragraphs[previous..start]
@@ -157,12 +166,20 @@ pub(super) fn parse(
             Major::Other => {}
         }
         let entries = group.counts(ReviewKind::Paper).entries;
+        if entries == 0 {
+            issues.push(ReviewIssue {
+                kind: ReviewIssueKind::MissingPaperSection,
+                message: format!("大题「{label}」未识别出题目，请核对原稿后重新导入"),
+                entry_id: None,
+                source,
+            });
+            continue;
+        }
         let expected = parse_group_number(&EXPECTED_COUNT, &paragraphs[start].text);
         if matches!(
             kind,
             Major::Selection | Major::Response | Major::Imitation | Major::Retelling
-        ) && entries > 0
-        {
+        ) {
             let heading = &paragraphs[start].text;
             let score = item_score_in_text(heading).or_else(|| match kind {
                 Major::Imitation | Major::Retelling => score_in_text(heading),
@@ -187,6 +204,7 @@ pub(super) fn parse(
             && entries != usize::from(expected)
         {
             issues.push(ReviewIssue {
+                kind: ReviewIssueKind::Notice,
                 message: format!("{label}原文标 {expected} 题，识别出 {entries} 题"),
                 entry_id: None,
                 source,
@@ -250,6 +268,7 @@ pub(super) fn parse(
                     && counts.any(|count| count != first)
                 {
                     issues.push(ReviewIssue {
+                        kind: ReviewIssueKind::Notice,
                         message: format!("{label}关键词的各个备选表达式建议使用相同数量的 *"),
                         entry_id: Some(entry.id),
                         source: Some(keyword.source),
@@ -291,11 +310,6 @@ pub(super) fn parse(
             }
         }
     }
-    for suite in &mut suites {
-        suite
-            .groups
-            .retain(|group| group.counts(ReviewKind::Paper).entries > 0);
-    }
     suites.retain(|suite| !suite.groups.is_empty());
     if suites.is_empty() {
         return Ok(None);
@@ -308,6 +322,7 @@ pub(super) fn parse(
 
 fn issue(issues: &mut Vec<ReviewIssue>, entry: &ReviewEntry, message: String) {
     issues.push(ReviewIssue {
+        kind: ReviewIssueKind::Notice,
         message,
         entry_id: Some(entry.id),
         source: entry.source,

@@ -116,7 +116,7 @@ impl Desktop {
             if self.workflow_review_needs_model() {
                 panel = panel.child(self.workflow_action(
                     "automation-import-model",
-                    "导入本机模型",
+                    "导入本机判定模型",
                     Icon::Gear,
                     palette.muted,
                     can_start,
@@ -131,7 +131,7 @@ impl Desktop {
         } else if self.workflow_review_needs_model() {
             panel = panel.child(self.workflow_action(
                 "automation-import-model",
-                "导入本机模型",
+                "导入本机判定模型",
                 Icon::Gear,
                 if input_blocked {
                     palette.muted

@@ -34,11 +34,12 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 use wordtts_protocol::{
-    API_VERSION, ApiError, AudioFormat, AutomationAssessment, CatalogSync, ENDPOINT_FILE, Endpoint,
-    GenerateRequest, Health, Job, JobPage, JobProgress, MAX_AUTOMATION_MODEL_BYTES,
-    MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog, ReconcileRequest, RecordingImport,
-    ReviewImageFormat, ReviewLayout, Stage, SystemInputRequest, SystemInputState, TextbookCatalog,
-    VersionRequest, Voice, VoiceAssetKind, VoiceSettings, data_dir, xunfei_common_id,
+    API_VERSION, ApiError, AudioFormat, AutomationAssessment, AutomationModelKind, CatalogSync,
+    ENDPOINT_FILE, Endpoint, GenerateRequest, Health, Job, JobPage, JobProgress,
+    MAX_AUTOMATION_MODEL_BYTES, MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog,
+    ReconcileRequest, RecordingImport, ReviewImageFormat, ReviewLayout, Stage, SystemInputRequest,
+    SystemInputState, TextbookCatalog, VersionRequest, Voice, VoiceAssetKind, VoiceSettings,
+    data_dir, xunfei_common_id,
 };
 
 use error::{ErrorKind, ServiceError};
@@ -186,7 +187,7 @@ async fn serve(root: PathBuf) -> Result<()> {
         .route("/extensions", get(extensions_status))
         .route("/extensions/asr/install", post(extensions_install_asr))
         .route(
-            "/extensions/automation-model/import",
+            "/extensions/automation-model/import/{slot}",
             post(extensions_import_automation_model).layer(DefaultBodyLimit::disable()),
         )
         .route(
@@ -422,6 +423,7 @@ async fn extensions_install_asr(
 
 async fn extensions_import_automation_model(
     State(state): State<StateData>,
+    Path(slot): Path<AutomationModelKind>,
     request: Request,
 ) -> ApiResult<Json<wordtts_protocol::ExtensionsStatus>> {
     let directory = automation::model::staging_dir(&state.store.root);
@@ -430,17 +432,15 @@ async fn extensions_import_automation_model(
         .map_err(|error| ServiceError::internal(error.to_string()))?;
     // 上次进程中断可能留下未完成的整份上传，一小时前的临时文件可以安全清理。
     clean_stale_model_uploads(&directory).await;
-    let staged = directory.join(format!("upload-{}.gguf", Uuid::new_v4().simple()));
-    if let Err(error) = receive_model(request, &staged).await {
-        let _ = tokio::fs::remove_file(&staged).await;
-        return Err(error);
-    }
-    let root = state.store.root.clone();
+    let staged = tempfile::Builder::new()
+        .prefix("upload-")
+        .suffix(".gguf")
+        .tempfile_in(directory)
+        .map_err(ServiceError::internal)?
+        .into_temp_path();
+    receive_model(request, &staged).await?;
     blocking(move || {
-        if let Err(error) = automation::model::install(&root, &staged) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(error);
-        }
+        automation::model::install(&state.store.root, slot, staged)?;
         Ok(Json(extensions::status(&state.store)))
     })
     .await
@@ -625,6 +625,7 @@ async fn automation_assessment(
 ) -> ApiResult<Json<AutomationAssessment>> {
     blocking(move || {
         let mut job = state.store.read(id)?;
+        state.store.restore_review_paragraphs(&mut job)?;
         source::speakers::populate(&mut job.manuscript);
         Ok(Json(automation::assess(&job)))
     })
@@ -919,7 +920,7 @@ async fn start_system_input(
             return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
         }
         if let wordtts_protocol::SystemInputConfig::Paper(config) = &request.config {
-            system_input::paper_options::validate_target(&state.store, config)?;
+            system_input::paper_options::validate_target(&state.store, &job, config)?;
         }
         let input = match query.expected_input_version {
             Some(expected_input_version) => system_input::configure(

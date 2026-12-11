@@ -8,9 +8,9 @@ use wordtts_protocol::{
 };
 
 use super::{Answer, Candidate, Catalog, Decider, Decision, Task};
-use crate::automation::model;
 use crate::error::ServiceError;
 
+mod allocation;
 mod evidence;
 
 /// 公开的英语姓名统计，只用于仅凭姓名时的常见性别判断。
@@ -29,6 +29,7 @@ static NAMES: LazyLock<NameModel> = LazyLock::new(|| {
 });
 
 const NAME_MODEL: &str = "english-name-gender-v1";
+const TEXTBOOK_REFERENCE: &str = "pep-textbook-dialogues-v1";
 
 fn name_gender(label: &str) -> Option<VoiceRole> {
     let name = label.split_whitespace().next()?.to_ascii_lowercase();
@@ -46,6 +47,20 @@ struct Role<'a> {
     slots: BTreeSet<VoiceSlot>,
     lines: Vec<String>,
     evidence: evidence::Evidence,
+}
+
+enum VoiceEvidence {
+    Manuscript,
+    TextbookReference,
+    Name,
+    Model(Option<u8>),
+}
+
+struct RoleOffer<'a> {
+    key: &'a str,
+    label: &'a str,
+    compatible: Vec<&'a Voice>,
+    evidence: VoiceEvidence,
 }
 
 impl Role<'_> {
@@ -66,9 +81,58 @@ impl Role<'_> {
                 lines.push("角色表：".into());
                 has_notes = true;
             }
-            lines.push((*note).to_owned());
+            lines.push(note.chars().take(240).collect());
         }
         lines.join("\n")
+    }
+
+    fn gender(
+        &self,
+        paragraphs: &[&str],
+        textbook_role: Option<VoiceRole>,
+        decider: Option<&dyn Decider>,
+    ) -> (Option<VoiceRole>, VoiceEvidence) {
+        match self.evidence.resolution() {
+            evidence::Resolution::Known(gender) => {
+                return (Some(gender), VoiceEvidence::Manuscript);
+            }
+            evidence::Resolution::Conflict => return (None, VoiceEvidence::Manuscript),
+            evidence::Resolution::Unknown => {}
+        }
+        if let Some(gender) = textbook_role {
+            return (Some(gender), VoiceEvidence::TextbookReference);
+        }
+        if let Some(gender) = name_gender(self.label) {
+            return (Some(gender), VoiceEvidence::Name);
+        }
+        let Some(decider) = decider else {
+            return (None, VoiceEvidence::Manuscript);
+        };
+        match decider.choose(
+            Task::Voice,
+            &self.model_evidence(paragraphs),
+            &["男声", "女声"],
+        ) {
+            Ok(Answer::Selected {
+                index: 0,
+                confidence,
+            }) => (
+                Some(VoiceRole::Male),
+                VoiceEvidence::Model(Some(confidence)),
+            ),
+            Ok(Answer::Selected {
+                index: 1,
+                confidence,
+            }) => (
+                Some(VoiceRole::Female),
+                VoiceEvidence::Model(Some(confidence)),
+            ),
+            Ok(_) => (None, VoiceEvidence::Model(None)),
+            Err(error) => {
+                eprintln!("本机判定模型未能推荐角色音色：{error}");
+                (None, VoiceEvidence::Manuscript)
+            }
+        }
     }
 }
 
@@ -107,6 +171,18 @@ impl VoiceGroup {
                 .filter_map(|other| assigned.get(other).map(String::as_str)),
         )
     }
+}
+
+fn occupied_voices<'a>(
+    groups: &'a [VoiceGroup],
+    role: &'a str,
+    assigned: &'a BTreeMap<String, String>,
+) -> BTreeSet<&'a str> {
+    groups
+        .iter()
+        .filter(|group| group.roles.contains(role))
+        .flat_map(|group| group.occupied(role, assigned))
+        .collect()
 }
 
 fn resolved_voice<'a>(
@@ -239,82 +315,119 @@ pub(in crate::automation) fn suggest(
         .flat_map(|review| &review.paragraphs)
         .map(|paragraph| paragraph.text.as_str())
         .collect();
-    let mut decisions = Vec::new();
-    for (key, mut role) in roles {
+    let english_voices: Vec<_> = voices
+        .iter()
+        .filter(|voice| english_xunfei(voice))
+        .collect();
+    let textbook_roles = crate::source::speakers::textbook_voice_roles(manuscript);
+    let mut allocation = allocation::Allocation::new(&groups);
+    let mut reference_candidates = Vec::new();
+    let mut offers = Vec::new();
+    for (key, role) in &mut roles {
         if let Some(gender) = evidence::label(role.label) {
             role.evidence.record(gender);
         }
-        let occupied = groups
-            .iter()
-            .filter(|group| group.roles.contains(&key))
-            .flat_map(|group| group.occupied(&key, &request.settings.role_voices))
-            .collect::<BTreeSet<_>>();
-        let explicit = request.settings.role_voices.get(&key);
-        if explicit.is_some_and(|id| !occupied.contains(id.as_str())) {
+        let fixed = occupied_voices(&groups, key, &request.settings.role_voices);
+        let manual = request.settings.role_voices.get(key);
+        if manual.is_some_and(|id| !fixed.contains(id.as_str())) {
             continue;
         }
-        let Some(decider) = decider else {
-            decisions.push(Decision::rank(
-                format!("role.{key}"),
-                Catalog::Voice,
-                Vec::new(),
-                role.label,
-            ));
-            continue;
-        };
-        let (gender, source) = match role.evidence.resolution() {
-            evidence::Resolution::Known(role) => (Some(role), None),
-            evidence::Resolution::Conflict => (None, None),
-            evidence::Resolution::Unknown => match name_gender(role.label) {
-                Some(gender) => (Some(gender), Some(NAME_MODEL)),
-                None => {
-                    let evidence = role.model_evidence(&paragraphs);
-                    let gender =
-                        match decider.choose(Task::Voice, &evidence, &["男声", "女声"], false)?
-                        {
-                            Answer::Option(0) => Some(VoiceRole::Male),
-                            Answer::Option(1) => Some(VoiceRole::Female),
-                            _ => None,
-                        };
-                    (gender, Some(model::MODEL_LABEL))
-                }
-            },
-        };
-        let available = voices.iter().filter(|voice| {
-            english_xunfei(voice)
-                && role
-                    .slots
-                    .iter()
-                    .all(|slot| slot.language() == Language::English)
-                && gender.is_none_or(|gender| voice.gender == Some(gender))
-                && !occupied.contains(voice.id.as_str())
-        });
-        let preferred = gender.and_then(|gender| {
-            let slot = VoiceSlot::for_text(Language::English, Some(gender));
-            let default = resolved_voice(&request.settings, voices, slot);
+        let english = role
+            .slots
+            .iter()
+            .all(|slot| slot.language() == Language::English);
+        let available = english_voices
+            .iter()
+            .copied()
+            .filter(|voice| english && !fixed.contains(voice.id.as_str()));
+        let decider = decider.filter(|_| {
             available
                 .clone()
-                .find(|voice| Some(voice.id.as_str()) == default)
-                .or_else(|| available.clone().next())
+                .any(|voice| allocation.available(key, &voice.id))
         });
-        let candidates = available
+        let (gender, evidence) =
+            role.gender(&paragraphs, textbook_roles.get(key).copied(), decider);
+        let compatible: Vec<_> = available
+            .filter(|voice| gender.is_none_or(|gender| voice.gender == Some(gender)))
+            .collect();
+        if let Some(gender) = gender
+            && manual.is_none()
+        {
+            let slot = VoiceSlot::for_text(Language::English, Some(gender));
+            let default = resolved_voice(&request.settings, voices, slot);
+            let mut candidates: Vec<_> = compatible.iter().map(|voice| voice.id.as_str()).collect();
+            if let Some(index) = candidates.iter().position(|id| Some(*id) == default) {
+                candidates[..=index].rotate_right(1);
+            }
+            if matches!(evidence, VoiceEvidence::TextbookReference) {
+                reference_candidates.push((key, candidates));
+            } else {
+                allocation.add(key, candidates);
+            }
+        }
+        offers.push(RoleOffer {
+            key,
+            label: role.label,
+            compatible,
+            evidence,
+        });
+    }
+
+    // A reference can fill a missing voice without taking a preferred voice from an existing recommendation.
+    for (role, candidates) in reference_candidates {
+        allocation.add(role, candidates);
+    }
+    allocation.complete();
+    let mut decisions = Vec::with_capacity(offers.len());
+    for offer in offers {
+        let key = offer.key;
+        let selected = allocation.voice(key);
+        let occupied = occupied_voices(&groups, key, &request.settings.role_voices);
+        let candidates = offer
+            .compatible
+            .iter()
+            .filter(|voice| !occupied.contains(voice.id.as_str()))
             .map(|voice| {
-                let best =
-                    explicit.is_none() && preferred.is_some_and(|first| first.id == voice.id);
-                Candidate::new(&voice.id, &voice.name, if best { 100 } else { 70 })
+                Candidate::new(
+                    &voice.id,
+                    &voice.name,
+                    if selected == Some(voice.id.as_str()) {
+                        100
+                    } else {
+                        70
+                    },
+                )
             })
             .collect();
         let mut decision = Decision::rank(
             format!("role.{key}"),
             Catalog::Voice,
             candidates,
-            role.label,
+            offer.label,
         );
-        if let Some(source) = source {
-            decision.model = Some(source.into());
+        match offer.evidence {
+            VoiceEvidence::Model(confidence) => {
+                decision.attribute_to_model(confidence.filter(|_| decision.applied));
+            }
+            VoiceEvidence::Name => decision.model = Some(NAME_MODEL.into()),
+            VoiceEvidence::TextbookReference => {
+                decision.model = Some(TEXTBOOK_REFERENCE.into());
+                if !decision.applied {
+                    decision.suggested = None;
+                    decision.confidence = None;
+                }
+            }
+            VoiceEvidence::Manuscript if !decision.applied => {
+                decision.suggested = None;
+                decision.confidence = None;
+            }
+            VoiceEvidence::Manuscript => {}
         }
         if let Some(id) = decision.accepted() {
-            request.settings.role_voices.insert(key, id.to_owned());
+            request
+                .settings
+                .role_voices
+                .insert(key.to_owned(), id.to_owned());
         }
         decisions.push(decision);
     }
@@ -342,7 +455,6 @@ mod tests {
             task: Task,
             evidence: &str,
             _options: &[&str],
-            _sync: bool,
         ) -> Result<Answer, ServiceError> {
             assert!(matches!(task, Task::Voice));
             let key = super::super::key(evidence);
@@ -356,7 +468,10 @@ mod tests {
             } else {
                 None
             };
-            Ok(answer.map_or(Answer::Unsure, Answer::Option))
+            Ok(answer.map_or(Answer::Unsure, |index| Answer::Selected {
+                index,
+                confidence: 90,
+            }))
         }
     }
 
@@ -502,6 +617,103 @@ mod tests {
             request.settings.question_stem.as_deref(),
             Some(XUNFEI_XIAOYAN)
         );
+    }
+
+    #[test]
+    fn reallocates_automatic_voices_in_overlapping_groups() {
+        let (mut manuscript, mut request, mut voices) = fixture();
+        manuscript.segments = vec![
+            segment(1, None, None),
+            segment(2, Some("Alice"), Some(VoiceRole::Female)),
+            segment(3, Some("Betty"), Some(VoiceRole::Female)),
+        ];
+        manuscript.review.as_mut().unwrap().groups = vec![
+            group("Alice and Betty", &[2, 3]),
+            group("Betty and narrator", &[1, 3]),
+        ];
+        request.segments.truncate(3);
+        request.settings.english = Some(FEMALE_ALT.into());
+        voices.retain(|voice| matches!(voice.id.as_str(), XUNFEI_AMANDA | FEMALE_ALT));
+
+        let mut manual = request.clone();
+        manual
+            .settings
+            .role_voices
+            .insert("alice".into(), XUNFEI_AMANDA.into());
+        let decisions = suggest(&manuscript, &mut manual, &voices, None).unwrap();
+        assert_eq!(manual.settings.role_voices["alice"], XUNFEI_AMANDA);
+        assert!(!manual.settings.role_voices.contains_key("betty"));
+        assert_eq!(manual.settings.english.as_deref(), Some(FEMALE_ALT));
+        assert!(
+            decisions
+                .iter()
+                .any(|decision| decision.field == "role.betty" && !decision.applied)
+        );
+
+        let decisions = suggest(&manuscript, &mut request, &voices, None).unwrap();
+        assert_eq!(request.settings.english.as_deref(), Some(FEMALE_ALT));
+        assert!(
+            decisions.iter().all(|decision| decision.applied),
+            "an available combination must use both voices"
+        );
+        assert_eq!(request.settings.role_voices["alice"], FEMALE_ALT);
+        assert_eq!(request.settings.role_voices["betty"], XUNFEI_AMANDA);
+    }
+
+    #[test]
+    fn uses_verified_textbook_dialogues_and_keeps_manual_choices() {
+        let filename = "课文跟读-7上-Starter Unit 1 Hello.docx";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/documents")
+            .join(filename);
+        let mut manuscript = crate::source::parse(&path, filename.into(), SourceFormat::Docx)
+            .unwrap()
+            .manuscript;
+        let (_, mut request, voices) = fixture();
+        request.segments = manuscript
+            .segments
+            .iter()
+            .map(|segment| SegmentEdit {
+                id: segment.id,
+                included: segment.included,
+            })
+            .collect();
+        let utterances = || manuscript.segments.iter().flat_map(Segment::utterances);
+        assert!(utterances().all(|line| line.speaker != Some("Xiao ming")));
+        assert!(utterances().any(|line| {
+            line.speaker == Some("Teng Fei") && line.text.contains("I'm Teng Fei.")
+        }));
+
+        let mut automatic = request.clone();
+        let decisions = suggest(&manuscript, &mut automatic, &voices, None).unwrap();
+        assert_eq!(automatic.settings.role_voices["emma"], XUNFEI_AMANDA);
+        assert_eq!(automatic.settings.role_voices["fu xing"], FEMALE_ALT);
+        assert_eq!(automatic.settings.role_voices["teng fei"], XUNFEI_GEORGE);
+        assert_eq!(automatic.settings.role_voices["yaming"], XUNFEI_GEORGE);
+        assert!(!automatic.settings.role_voices.contains_key("class"));
+        assert!(decisions.iter().any(|decision| {
+            decision.field == "role.fu xing"
+                && decision.model.as_deref() == Some(TEXTBOOK_REFERENCE)
+        }));
+
+        let mut manual = request.clone();
+        manual
+            .settings
+            .role_voices
+            .insert("fu xing".into(), FEMALE_SECOND.into());
+        suggest(&manuscript, &mut manual, &voices, None).unwrap();
+        assert_eq!(manual.settings.role_voices["fu xing"], FEMALE_SECOND);
+        assert_eq!(
+            manual.settings.english_female,
+            request.settings.english_female
+        );
+
+        let id = manuscript.segments.last().unwrap().id + 1;
+        manuscript.segments.push(segment(id, Some("Fu Xing"), None));
+        request.segments.push(SegmentEdit { id, included: true });
+        suggest(&manuscript, &mut request, &voices, None).unwrap();
+        assert!(!request.settings.role_voices.contains_key("fu xing"));
+        assert_eq!(request.settings.role_voices["teng fei"], XUNFEI_GEORGE);
     }
 
     #[test]

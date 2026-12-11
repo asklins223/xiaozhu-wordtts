@@ -5,10 +5,10 @@ use wordtts_protocol::{EntryKind, Stage};
 
 use crate::Desktop;
 use crate::app::config_clipboard::ConfigCopy;
-use crate::components::material::{Surface, alpha, surface};
+use crate::components::material::{Surface, surface};
 use crate::components::motion::translated;
 use crate::components::{Icon, Palette, Tone, caption, disclosure_chevron, icon, title, with_tip};
-use crate::system_input::{PaperPicker, RegionStep, SetupIssue, SystemInputField};
+use crate::system_input::{PaperPicker, RegionStep, SystemInputField};
 
 mod batch;
 mod paper;
@@ -124,28 +124,32 @@ impl Desktop {
         } else {
             !self.system_input.paper_setup.templates.has_data()
         };
-        let setup_blocked = picker.is_none() && catalog_missing;
+        let paper_blocker = self
+            .system_input
+            .paper_setup
+            .input_issue
+            .clone()
+            .filter(|_| !is_textbook);
+        let setup_blocked = picker.is_none() && (catalog_missing || paper_blocker.is_some());
         let editing = self.system_input.inline_editor_field.is_some();
         let issues = self.system_input.setup_issues();
         let issue = issues.first().cloned();
         let content = if let Some(picker) = picker {
             self.paper_picker_panel(picker, palette, cx)
+        } else if let Some(message) = &paper_blocker {
+            div().flex_1().min_h_0().child(
+                surface(Surface::Dock, palette)
+                    .w_full()
+                    .p(px(12.))
+                    .child(caption(message.clone(), palette.warning)),
+            )
         } else if setup_blocked {
             self.entry_catalog_guide(is_textbook, catalog_busy, palette, cx)
         } else if is_textbook {
             self.textbook_setup(roomy, palette, window, cx)
         } else {
-            let form = self.paper_setup_panel(palette, cx);
-            let fields = match self.paper_setup_attention(&issues, palette) {
-                Some(attention) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(attention)
-                    .child(form),
-                None => form,
-            };
-            self.scroll_setup_fields(fields, cx)
+            let form = self.paper_setup_panel(roomy, palette, cx);
+            self.scroll_setup_fields(form, cx)
         };
         let (page_key, page_order) = match picker {
             Some(PaperPicker::Region(_)) => match self.system_input.region_step {
@@ -189,11 +193,13 @@ impl Desktop {
             Some(caption("同步后核对教材和课时", palette.muted))
         } else if is_textbook && let Some(message) = self.system_input.catalog.warning() {
             Some(caption(message.to_owned(), palette.warning))
-        } else if !is_textbook && !issues.is_empty() {
-            Some(caption(
-                format!("还有 {} 项待处理，详见上方清单", issues.len()),
-                palette.warning,
-            ))
+        } else if !is_textbook && let Some(issue) = &issue {
+            let message = if issues.len() > 1 {
+                format!("{}，另有 {} 项待补齐", issue.message, issues.len() - 1)
+            } else {
+                issue.message.clone()
+            };
+            Some(caption(message, palette.warning))
         } else {
             issue
                 .as_ref()
@@ -212,6 +218,8 @@ impl Desktop {
             ("补齐配置", !catalog_busy)
         } else if self.workflow.show_input_draft {
             ("自动继续录入", can_start && !catalog_busy)
+        } else if self.system_input.paper_edit_version.is_some() {
+            ("保存并录入", can_start && !catalog_busy)
         } else {
             ("开始录入", can_start && !catalog_busy)
         };
@@ -252,7 +260,7 @@ impl Desktop {
                 |this, _, cx| this.copy_system_input_setup(cx),
             )
         });
-        let sync = if picker.is_some() {
+        let sync = if picker.is_some() || paper_blocker.is_some() {
             None
         } else if is_textbook && self.system_input.catalog.has_data() {
             Some(self.textbook_sync_button("textbook-header-sync", Tone::Selected, palette, cx))
@@ -262,7 +270,10 @@ impl Desktop {
             None
         };
         let (source_title, totals) = self.source_summary(is_textbook);
-        let import = (picker.is_none() && !setup_blocked).then(|| {
+        let import = (picker.is_none()
+            && !setup_blocked
+            && !self.system_input.paper_revision_scope_locked())
+        .then(|| {
             self.control(
                 "system-input-import-config",
                 div()
@@ -328,47 +339,6 @@ impl Desktop {
                     .children(copy)
                     .child(footer_action)
             }))
-    }
-
-    fn paper_setup_attention(&self, issues: &[SetupIssue], palette: Palette) -> Option<Div> {
-        if issues.is_empty() {
-            return None;
-        }
-        let rows = issues.iter().enumerate().map(|(index, issue)| {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .child(caption(format!("{}.", index + 1), palette.warning).flex_none())
-                .child(caption(issue.message.clone(), palette.ink).min_w_0())
-        });
-        Some(
-            surface(Surface::Dock, palette)
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .rounded(px(11.))
-                .border_1()
-                .border_color(alpha(palette.warning, 0.32))
-                .bg(alpha(palette.warning, 0.08))
-                .p(px(11.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(title("请一并处理这些项目", 14.))
-                        .child(caption(format!("{} 项", issues.len()), palette.warning)),
-                )
-                .children(rows)
-                .child(caption(
-                    "下方字段已同时列出，处理完即可继续录入。",
-                    palette.muted,
-                )),
-        )
     }
 
     fn entry_catalog_guide(
@@ -477,20 +447,18 @@ impl Desktop {
         let scroll = div()
             .id("system-input-setup-scroll")
             .track_scroll(&self.system_input.setup_scroll)
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .pr(px(10.))
             .on_click(cx.listener(|this, _, _, cx| {
-                if matches!(
-                    this.system_input.expanded_catalog,
-                    Some(
-                        SystemInputField::Province
-                            | SystemInputField::City
-                            | SystemInputField::Region
-                            | SystemInputField::PaperTemplate
-                    )
-                ) {
+                if this
+                    .system_input
+                    .expanded_catalog
+                    .is_some_and(SystemInputField::is_paper_search)
+                {
                     this.close_paper_search(cx);
                 } else if this.system_input.expanded_catalog.take().is_some() {
                     cx.notify();
@@ -498,15 +466,11 @@ impl Desktop {
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && !event.is_held {
-                    if matches!(
-                        this.system_input.expanded_catalog,
-                        Some(
-                            SystemInputField::Province
-                                | SystemInputField::City
-                                | SystemInputField::Region
-                                | SystemInputField::PaperTemplate
-                        )
-                    ) {
+                    if this
+                        .system_input
+                        .expanded_catalog
+                        .is_some_and(SystemInputField::is_paper_search)
+                    {
                         this.close_paper_search(cx);
                         cx.stop_propagation();
                     } else if this.system_input.expanded_catalog.take().is_some() {
@@ -518,7 +482,7 @@ impl Desktop {
                     }
                 }
             }))
-            .child(fields);
+            .child(fields.flex_none());
         div()
             .relative()
             .flex_1()
@@ -686,12 +650,9 @@ impl Desktop {
         if self.system_input.loading {
             return div().child(caption("正在读取录入状态…", palette.muted));
         }
-        let Some(state) = self
-            .system_input
-            .state
-            .clone()
-            .filter(|_| !self.workflow.show_input_draft)
-        else {
+        let Some(state) = self.system_input.state.clone().filter(|_| {
+            !self.workflow.show_input_draft && self.system_input.paper_edit_version.is_none()
+        }) else {
             return self.input_setup_panel(roomy, palette, window, cx);
         };
         self.system_input_progress(state, palette, cx)
