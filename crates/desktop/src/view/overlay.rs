@@ -218,8 +218,7 @@ impl Desktop {
         let right = ((width - px(content_width)) / 2.).max(px(inset));
         let stable_height = matches!(
             overlay,
-            Overlay::Settings
-                | Overlay::AutomationReview
+            Overlay::AutomationReview
                 | Overlay::ReadingSettings
                 | Overlay::Voices(_)
                 | Overlay::SystemInput
@@ -238,8 +237,6 @@ impl Desktop {
             };
         let preferred_height = match overlay {
             Overlay::AutomationReview => 480.,
-            Overlay::Settings if self.settings_tab == crate::SettingsTab::Version => 386.,
-            Overlay::Settings => 330.,
             Overlay::ReadingSettings | Overlay::Voices(_) => 428.,
             Overlay::SystemInputReconcile(_) => 252.,
             Overlay::SystemInput
@@ -271,7 +268,11 @@ impl Desktop {
             overlay,
             Overlay::SystemInputReconcile(_) | Overlay::SystemInputBatch
         ) || (matches!(overlay, Overlay::Voices(_)) && self.return_to_settings);
-        let header_filter = (overlay == Overlay::History).then(|| self.history_filter(palette, cx));
+        let navigation = match overlay {
+            Overlay::History => Some(self.history_filter(palette, cx)),
+            Overlay::Settings => Some(self.settings_navigation(palette, cx)),
+            _ => None,
+        };
         div()
             .id("overlay")
             .absolute()
@@ -372,7 +373,7 @@ impl Desktop {
                                 .children(back.then(|| self.overlay_back(true, palette, cx)))
                                 .child(title(heading, if wide { 21. } else { 15. }).truncate()),
                         )
-                        .children(header_filter)
+                        .children(navigation)
                         .children(
                             (overlay == Overlay::ReadingSettings)
                                 .then(|| self.voice_config_import_button(palette, cx)),

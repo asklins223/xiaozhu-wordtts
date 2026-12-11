@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
 use wordtts_protocol::{
-    Job, PaperChoice, PaperConfig, PaperEntryMode, PaperTemplateCatalog, PaperTemplateReview,
-    lexue_label_key,
+    Job, PaperCategory, PaperChoice, PaperConfig, PaperEntryMode, PaperSection, PaperTemplate,
+    PaperTemplateCatalog, PaperTemplateReview, lexue_label_key,
 };
 
 use super::{Answer, Decider, Task};
 use crate::automation::{paper_fields, question_groups};
+use crate::source::{paper_template_section, retelling_has_reading_stage};
 use crate::system_input::paper_options::{
     TemplateFit, paper_sections, review_practice_templates, template_fit,
 };
@@ -34,20 +35,21 @@ pub(super) fn for_manuscript<'a>(
     let scoped = catalog.templates_in_scope(config);
     let mut matching = Vec::new();
     let mut unverified = Vec::new();
-    for template in &scoped {
+    for template in scoped.iter().copied() {
         match template_fit(required.as_deref(), template) {
-            TemplateFit::Matching => matching.push(&template.choice),
+            TemplateFit::Matching => matching.push(template),
             TemplateFit::Unverified => unverified.push(&template.choice),
             TemplateFit::Mismatch => {}
         }
     }
+    let choices: Vec<_> = matching.iter().map(|template| &template.choice).collect();
     if let [name] = declarations.as_slice()
         && !scoped
             .iter()
             .any(|item| lexue_label_key(&item.choice.label) == *name)
     {
         return TemplateChoices {
-            choices: matching,
+            choices,
             outcome: TemplateMatch::Missing,
         };
     }
@@ -62,25 +64,25 @@ pub(super) fn for_manuscript<'a>(
         };
     }
     let nominated = match declarations.as_slice() {
-        [] => match matching.as_slice() {
+        [] => match choices.as_slice() {
             [item] => Some(*item),
-            _ => match named_edition(job, &matching).and_then(|choice| {
+            _ => match named_edition(job, &choices).and_then(|choice| {
                 if choice.is_some() {
                     Ok(choice)
                 } else {
-                    named_format(job, &matching)
+                    match_format(job, config, &matching, !unverified.is_empty())
                 }
             }) {
                 Ok(choice) => choice,
                 Err(reason) => {
                     return TemplateChoices {
-                        choices: matching,
+                        choices,
                         outcome: TemplateMatch::Review(reason),
                     };
                 }
             },
         },
-        [name] => matching
+        [name] => choices
             .iter()
             .copied()
             .find(|item| lexue_label_key(&item.label) == *name),
@@ -94,10 +96,7 @@ pub(super) fn for_manuscript<'a>(
         None if !declarations.is_empty() => TemplateMatch::Review("请核对文稿中的模板名称和题型"),
         None => TemplateMatch::Ambiguous,
     };
-    TemplateChoices {
-        choices: matching,
-        outcome,
-    }
+    TemplateChoices { choices, outcome }
 }
 
 pub(in crate::automation) fn review(
@@ -261,28 +260,86 @@ fn named_edition<'a>(
     Ok(choice.filter(|_| matches.next().is_none()))
 }
 
-fn named_format<'a>(
+fn match_format<'a>(
     job: &Job,
-    choices: &[&'a PaperChoice],
+    config: &PaperConfig,
+    choices: &[&'a PaperTemplate],
+    has_unverified: bool,
 ) -> Result<Option<&'a PaperChoice>, &'static str> {
     let new_format = |label: &str| {
         let label = lexue_label_key(label);
         label.contains("新题型") || label.ends_with("(新)") || label.ends_with("-新")
     };
-    let newer: Vec<_> = choices
+    let (newer, older): (Vec<_>, Vec<_>) = choices
         .iter()
         .copied()
-        .filter(|choice| new_format(&choice.label))
-        .collect();
-    if newer.is_empty() || newer.len() == choices.len() {
+        .partition(|template| new_format(&template.choice.label));
+    if newer.is_empty() || older.is_empty() {
         return Ok(None);
     }
     let title = job.manuscript.title.as_str();
-    if let [choice] = newer.as_slice()
-        && (job.manuscript.filename.contains("新题型")
-            || (!title.contains("模板") && new_format(title)))
-    {
-        return Ok(Some(*choice));
+    let filename = job.manuscript.filename.as_str();
+    let older_marked = [title, filename]
+        .into_iter()
+        .chain(paper_fields(job, &["题型版本"]))
+        .map(|text| lexue_label_key(text.trim_end_matches(".docx")))
+        .any(|text| {
+            text.contains("旧题型")
+                || text.contains("旧版")
+                || text.ends_with("(旧)")
+                || text.ends_with("-旧")
+        });
+    if let [new] = newer.as_slice() {
+        if !older_marked
+            && (filename.contains("新题型") || (!title.contains("模板") && new_format(title)))
+        {
+            return Ok(Some(&new.choice));
+        }
+        // 乐学佛山新版的转述题有单独的阅图页，可在播放原文前播放图片音频。
+        if let [old] = older.as_slice()
+            && !older_marked
+            && !has_unverified
+            && config.category == PaperCategory::ListeningExam
+            && config.province_id == "440000"
+            && config.city_id == "440600"
+            && retelling_type(new).as_deref() == Some("信息转述及询问-新")
+            && retelling_type(old).as_deref() == Some("信息转述及询问")
+            && has_retelling_reading_stages(job)
+        {
+            return Ok(Some(&new.choice));
+        }
     }
     Err("新旧模板均符合题型，请核对后选择试卷模板")
+}
+
+fn retelling_type(template: &PaperTemplate) -> Option<String> {
+    let mut types = template.question_types.iter().filter(|question| {
+        paper_template_section(&question.label) == Some(PaperSection::InfoRetellingAsk)
+    });
+    let question = types.next()?;
+    types
+        .next()
+        .is_none()
+        .then(|| lexue_label_key(&question.label))
+}
+
+fn has_retelling_reading_stages(job: &Job) -> bool {
+    let mut groups = question_groups(job)
+        .filter(|group| {
+            group
+                .paper_section
+                .or_else(|| paper_template_section(&group.title))
+                == Some(PaperSection::InfoRetellingAsk)
+        })
+        .peekable();
+    groups.peek().is_some()
+        && groups.all(|group| {
+            let mut entries = group
+                .groups
+                .iter()
+                .filter(|section| section.title == "信息转述")
+                .flat_map(|section| &section.entries);
+            matches!((entries.next(), entries.next()), (Some(entry), None)
+                if retelling_has_reading_stage(&job.manuscript, entry))
+        })
 }

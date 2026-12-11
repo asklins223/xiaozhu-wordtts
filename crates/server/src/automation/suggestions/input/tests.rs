@@ -215,6 +215,28 @@ fn preamble_declarations_distinguish_entry_scope_from_reference_material() -> Re
     assert_eq!(config.city_label, "扬州市");
     assert_eq!(config.grade_label, "八年级");
 
+    for (line, expected) in [
+        (
+            "本卷启用地点以校对页为准，校对页填珠海市，题目里的车站在三明市。",
+            "珠海市",
+        ),
+        (
+            "三明市发送原稿供共享，收卷登记已写明盐城市为实际考试市。",
+            "盐城市",
+        ),
+        ("校对页填珠海市，具体录入城市尚待确认。", ""),
+        ("本卷以校对页为准，校对页填珠海市。", ""),
+        ("本卷用于扬州市。收卷登记已写明盐城市为实际考试市。", ""),
+    ] {
+        source.manuscript.review.as_mut().unwrap().paragraphs = notes(&[line]);
+        let SystemInputConfig::Paper(config) =
+            paper(&source, None, true, options, None, None)?.config
+        else {
+            panic!("expected paper");
+        };
+        assert_eq!(config.city_label, expected, "{line}");
+    }
+
     source.manuscript.filename = "武汉市九年级英语期中考试.docx".into();
     source.manuscript.review.as_mut().unwrap().paragraphs = notes(&[
         "录入地区：待确认，备选武汉市和宜昌市",
@@ -462,6 +484,213 @@ fn selects_only_catalog_templates_that_fit_the_parsed_paper() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn selects_foshan_new_templates_from_the_retelling_reading_stage() -> Result<()> {
+    let template =
+        |id: &str, label: &str, grade: &str, grade_label: &str, retelling: &str| PaperTemplate {
+            choice: paper_choice(id, label),
+            category: PaperCategory::ListeningExam,
+            enabled: true,
+            province: Some(paper_choice("440000", "广东省")),
+            city: Some(paper_choice("440600", "佛山市")),
+            stage: Some(paper_choice("2", "初中")),
+            grade: Some(paper_choice(grade, grade_label)),
+            question_types: ["模仿朗读", "信息获取", retelling]
+                .into_iter()
+                .map(|name| paper_choice(name, name))
+                .collect(),
+        };
+    let catalog = PaperTemplateCatalog {
+        synced_at: 1,
+        templates: vec![
+            template(
+                "old-7",
+                "外研版 听说测试题模板",
+                "7",
+                "七年级",
+                "信息转述及询问",
+            ),
+            template(
+                "new-7",
+                "佛山外研七年级试卷模板（新）",
+                "7",
+                "七年级",
+                "信息转述及询问-新",
+            ),
+            template(
+                "old-8",
+                "外研听说测试题模板",
+                "8",
+                "八年级",
+                "信息转述及询问",
+            ),
+            template(
+                "new-8",
+                "佛山外研八年级试卷模板（新）",
+                "8",
+                "八年级",
+                "信息转述及询问-新",
+            ),
+        ],
+    };
+    let options = paper_options::options()?;
+    let documents =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
+    let suggest = |source: &Job, draft: Option<PaperConfig>| {
+        paper(
+            source,
+            draft.map(SystemInputConfig::Paper),
+            false,
+            options,
+            Some(&catalog),
+            None,
+        )
+    };
+    for (filename, expected) in [
+        ("佛山七上Starter 1.docx", None),
+        ("佛山七上U6（综合）(1).docx", Some("new-7")),
+        ("佛山外研八上U6（综合）.docx", Some("new-8")),
+    ] {
+        let mut source = job("", ReviewKind::Paper, Vec::new());
+        source.manuscript = crate::source::parse(
+            &documents.join(filename),
+            filename.into(),
+            SourceFormat::Docx,
+        )?
+        .manuscript;
+        let SystemInputConfig::Paper(config) = suggest(&source, None)?.config else {
+            panic!("expected paper");
+        };
+        assert_eq!(
+            config.template_id,
+            expected.unwrap_or_default(),
+            "{filename}"
+        );
+        let review = paper_template::review(&source, &catalog, &config, None);
+        assert_eq!(review.choices.len(), 2, "{filename}");
+        assert_eq!(
+            review.recommended.as_ref().map(|choice| choice.id.as_str()),
+            expected,
+            "{filename}"
+        );
+        if expected == Some("new-7") {
+            let mut draft = config.clone();
+            draft.template_id = catalog.templates[0].choice.id.clone();
+            draft.template_name = catalog.templates[0].choice.label.clone();
+            let SystemInputConfig::Paper(saved) = suggest(&source, Some(draft))?.config else {
+                panic!("expected paper");
+            };
+            assert_eq!(saved.template_id, "old-7", "手选模板保留");
+
+            let mut mismatched_catalog = catalog.clone();
+            mismatched_catalog.templates[1].question_types[2] =
+                paper_choice("信息转述及询问", "信息转述及询问");
+            assert!(
+                paper_template::review(&source, &mismatched_catalog, &config, None)
+                    .recommended
+                    .is_none(),
+                "模板名称标新但没有新版转述题型"
+            );
+
+            let mut unscoped = source.clone();
+            unscoped.manuscript.filename = "七上U6（综合）.docx".into();
+            unscoped.manuscript.title = "七上U6（综合）".into();
+            unscoped.manuscript.review.as_mut().unwrap().paragraphs[0].text =
+                unscoped.manuscript.title.clone();
+            assert_eq!(
+                suggest(&unscoped, None)?.waiting.as_deref(),
+                Some("请选择省份")
+            );
+
+            let mut mixed = source.clone();
+            let suites = &mut mixed.manuscript.review.as_mut().unwrap().groups;
+            let mut without_map = suites[0].clone();
+            let group = without_map
+                .groups
+                .iter_mut()
+                .find(|group| group.paper_section == Some(PaperSection::InfoRetellingAsk))
+                .unwrap();
+            let retelling = group
+                .groups
+                .iter_mut()
+                .find(|section| section.title == "信息转述")
+                .unwrap();
+            retelling.entries[0].figure_ids.clear();
+            suites.push(without_map);
+            assert!(
+                paper_template::review(&mixed, &catalog, &config, None)
+                    .recommended
+                    .is_none(),
+                "同一文档中每套试卷都要有新版流程的线索"
+            );
+
+            source.manuscript.filename = "佛山七上U6（旧题型）.docx".into();
+            assert!(
+                paper_template::review(&source, &catalog, &config, None)
+                    .recommended
+                    .is_none(),
+                "旧题型标记与阅图流程冲突"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn respects_grade_scopes_on_practice_templates() -> Result<()> {
+    let practice = |id: &str, grade| PaperTemplate {
+        choice: paper_choice(id, "信息获取"),
+        category: PaperCategory::QuestionPractice,
+        enabled: true,
+        province: Some(paper_choice("440000", "广东省")),
+        city: Some(paper_choice("440600", "佛山市")),
+        stage: None,
+        grade,
+        question_types: Vec::new(),
+    };
+    let mut catalog = PaperTemplateCatalog {
+        synced_at: 1,
+        templates: vec![
+            practice("g7", Some(paper_choice("7", "七年级"))),
+            practice("g9", Some(paper_choice("9", "九年级"))),
+        ],
+    };
+    let source = job(
+        "佛山市七年级信息获取专项",
+        ReviewKind::Paper,
+        vec![ReviewGroup {
+            groups: vec![ReviewGroup {
+                paper_section: Some(PaperSection::InfoAcquisition),
+                entries: vec![ReviewEntry::default()],
+                ..ReviewGroup::named("信息获取", None)
+            }],
+            ..ReviewGroup::named("专项", None)
+        }],
+    );
+    let options = paper_options::options()?;
+    let SystemInputConfig::Paper(mut config) =
+        paper(&source, None, false, options, Some(&catalog), None)?.config
+    else {
+        panic!("expected paper");
+    };
+    assert_eq!(config.template_id, "g7");
+    assert!(catalog.contains_selection(&config));
+    config.grade_id = "9".into();
+    config.grade_label = "九年级".into();
+    assert!(!catalog.contains_selection(&config));
+    assert_eq!(catalog.choices_for(&config).next().unwrap().id, "g9");
+
+    catalog.templates.clear();
+    catalog.templates.push(practice("unrestricted", None));
+    config.grade_id.clear();
+    config.grade_label.clear();
+    assert_eq!(
+        catalog.choices_for(&config).next().unwrap().id,
+        "unrestricted"
+    );
+    Ok(())
+}
+
 fn textbook_path(unit_id: &str, unit_label: &str) -> TextbookCatalogPath {
     let choice = |id: &str, label: &str| {
         Some(TextbookCatalogChoice {
@@ -477,6 +706,210 @@ fn textbook_path(unit_id: &str, unit_label: &str) -> TextbookCatalogPath {
         unit: choice(unit_id, unit_label),
         lesson: choice("500", "Understanding ideas"),
     }
+}
+
+#[test]
+fn uses_another_chapter_to_scope_a_published_alias_when_the_edition_is_missing() -> Result<()> {
+    let filename = "课文跟读-G7-1.docx";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/documents")
+        .join(filename);
+    let mut source = job("", ReviewKind::Textbook, Vec::new());
+    source.manuscript =
+        crate::source::parse(&path, filename.into(), SourceFormat::Docx)?.manuscript;
+
+    let sample_audio = source.audio[0].clone();
+    source.audio = source
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+        .map(|segment| AudioClip {
+            segment_id: segment.id,
+            ..sample_audio.clone()
+        })
+        .collect();
+    let mut understanding = textbook_path("400", "Unit 1");
+    understanding.grade = Some(TextbookCatalogChoice {
+        id: "7".into(),
+        label: "七年级".into(),
+    });
+    let mut writing = understanding.clone();
+    writing.lesson = Some(TextbookCatalogChoice {
+        id: "501".into(),
+        label: "Developing ideas".into(),
+    });
+    let mut competing_edition = understanding.clone();
+    competing_edition.version = Some(TextbookCatalogChoice {
+        id: "101".into(),
+        label: "人教版".into(),
+    });
+    let mut catalog = TextbookCatalog {
+        synced_at: 1,
+        paths: vec![understanding, writing],
+    };
+    let dir = tempfile::tempdir()?;
+    let snapshot = dir.path().join("titles.json");
+    let published = [
+        (
+            "901",
+            "501",
+            "Reading for writing",
+            "Before your journey starts-段落",
+            "同步课文",
+        ),
+        (
+            "902",
+            "501",
+            "Reading for writing",
+            "Before your journey starts-语篇",
+            "段落",
+        ),
+        (
+            "903",
+            "501",
+            "旅程开始之前",
+            "Before your journey starts",
+            "角色扮演",
+        ),
+        (
+            "904",
+            "500",
+            "Understanding ideas",
+            "The first lesson-段落",
+            "同步课文",
+        ),
+        (
+            "905",
+            "500",
+            "Understanding ideas",
+            "The first lesson-语篇",
+            "段落",
+        ),
+        ("906", "500", "第一课", "The first lesson", "角色扮演"),
+    ]
+    .map(|(id, lesson, chinese, english, form)| {
+        json!({
+            "id":id, "textBookNameId":"100", "stageId":2, "gradeId":7, "volumeId":1,
+            "unitId":"400", "classHourId":lesson, "status":1, "textTypeName":form,
+            "name":chinese, "englishName":english
+        })
+    });
+    std::fs::write(
+        &snapshot,
+        serde_json::to_vec(&json!({
+            "source":"https://api.lexuejun.cn/admin-api","method":"GET",
+            "endpoints":{"text/page":{"complete":true,"reported_total":published.len(),"records":published}}
+        }))?,
+    )?;
+    titles::import_snapshot(dir.path(), &snapshot)?;
+    let bilingual = titles::load(dir.path())?.unwrap();
+    let review =
+        |catalog: &TextbookCatalog| textbook(&source, None, Some(catalog), Some(&bilingual));
+    let SystemInputConfig::Textbook(matched) = review(&catalog)?.config else {
+        panic!("expected a textbook");
+    };
+    let writing_records: Vec<_> = matched
+        .units
+        .iter()
+        .filter(|record| record.lesson == "Developing ideas")
+        .collect();
+    assert_eq!(writing_records.len(), 3);
+    assert!(
+        writing_records
+            .iter()
+            .all(|record| { record.classification.as_ref().unwrap().version == "外研版" })
+    );
+    assert_eq!(writing_records[0].name_zh, "旅程开始之前");
+    assert_eq!(writing_records[0].name_en, "Before your journey starts");
+    assert_eq!(writing_records[1].name_zh, "旅程开始之前");
+    assert_eq!(
+        writing_records[1].name_en,
+        "Before your journey starts-段落"
+    );
+    assert_eq!(
+        writing_records[2].name_en,
+        "Before your journey starts-语篇"
+    );
+    assert_eq!(writing_records[2].name_zh, "旅程开始之前");
+    assert_eq!(matched.units[0].name_zh, "第一课");
+    assert_eq!(matched.units[0].name_en, "The first lesson");
+    assert_eq!(matched.units[2].name_en, "The first lesson-语篇");
+    assert_eq!(matched.units[2].name_zh, "第一课");
+    assert!(matched.units[3].name_en.is_empty());
+    assert!(matched.units[3].name_zh.is_empty());
+
+    let mut competing_text = source.clone();
+    let draft =
+        crate::system_input::textbook_draft(&source).map_err(|error| anyhow::anyhow!(error))?;
+    let shared_title = draft.units[3].segment_ids[0];
+    competing_text
+        .manuscript
+        .segments
+        .iter_mut()
+        .find(|segment| segment.id == shared_title)
+        .unwrap()
+        .text = "This is the first lesson from the radio.".into();
+    let SystemInputConfig::Textbook(ambiguous) =
+        textbook(&competing_text, None, Some(&catalog), Some(&bilingual))?.config
+    else {
+        panic!("expected a textbook");
+    };
+    assert!(
+        ambiguous.units[2..4]
+            .iter()
+            .all(|unit| { unit.name_zh.is_empty() && unit.name_en.is_empty() }),
+        "两个语篇都复现标题时继续留空"
+    );
+
+    let mut previous = matched.clone();
+    for unit in &mut previous.units {
+        unit.name_en.clear();
+        unit.name_zh.clear();
+    }
+    previous.units[0].name_en = "Teacher's checked title".into();
+    previous.units[1].name_en = "The first lesson-段落".into();
+    previous.units[5].name_zh = "旅程开始之前".into();
+    let SystemInputConfig::Textbook(reopened) = textbook(
+        &source,
+        Some(SystemInputConfig::Textbook(previous)),
+        Some(&catalog),
+        Some(&bilingual),
+    )?
+    .config
+    else {
+        panic!("expected a textbook");
+    };
+    assert_eq!(reopened.units[0].name_en, "Teacher's checked title");
+    assert!(reopened.units[0].name_zh.is_empty());
+    assert_eq!(reopened.units[1].name_zh, "第一课");
+    assert_eq!(reopened.units[4].name_zh, "旅程开始之前");
+    assert_eq!(
+        reopened.units[5].name_en, "Before your journey starts-段落",
+        "只采纳了中文名的段落仍应补出带跟读形式的英文课名"
+    );
+
+    catalog.paths.push(competing_edition);
+    let SystemInputConfig::Textbook(unresolved) = review(&catalog)?.config else {
+        panic!("expected a textbook");
+    };
+    assert_eq!(
+        unresolved
+            .units
+            .iter()
+            .filter(|record| record.lesson == "Reading for writing")
+            .count(),
+        3,
+        "另一章无法区分版本时，已发布的课时别名不足以确定教材归属"
+    );
+    assert!(
+        unresolved
+            .units
+            .iter()
+            .all(|record| record.classification.is_none()),
+        "重叠教材的版本仍待确认"
+    );
+    Ok(())
 }
 
 #[test]
@@ -695,6 +1128,10 @@ fn matches_real_lesson_spelling_and_word_typography_in_scoped_titles() -> Result
     assert!(different.waiting.is_some());
     assert_eq!(
         textbook_lesson_key("Ｓｅｃｔｉｏｎ ０１"),
+        textbook_lesson_key("Section 1")
+    );
+    assert_eq!(
+        textbook_lesson_key("Section 1 Reading"),
         textbook_lesson_key("Section 1")
     );
     assert_ne!(

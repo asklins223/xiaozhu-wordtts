@@ -11,7 +11,7 @@ use wordtts_protocol::{
     TextbookTitleSuggestion, lexue_label_key, textbook_lesson_key, textbook_unit_key,
 };
 
-use super::super::textbook_catalog::{self, titles};
+use super::super::textbook_catalog::{self, titles, titles::generic_title};
 use crate::error::ServiceError;
 use crate::store::Store;
 use crate::{ApiResult, StateData, automation, blocking};
@@ -172,13 +172,6 @@ fn title_parts(title: &str) -> (&str, &str) {
         Regex::new(r"(?i)\A(?:(?:Unit\s+\d+|Section\s+[A-Z]|Part\s+[A-Z0-9]+|Reading\s+Plus)\s*[-·:：|–—]\s*)+").unwrap()
     });
     title.split_at(PREFIX.find(title).map_or(0, |prefix| prefix.end()))
-}
-
-fn generic_title(title: &str) -> bool {
-    static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\A(?:(?:Unit|Section|Part|Text|Passage|Reading)(?:\s+(?:[0-9]+|[A-Z]))?|Reading\s+Plus|(?:课文|语篇|文章|段落|对话)(?:跟读|[0-9０-９一二三四五]*)|句子跟读)\z").unwrap()
-    });
-    GENERIC.is_match(title)
 }
 
 fn has_language(title: &str, language: Language) -> bool {

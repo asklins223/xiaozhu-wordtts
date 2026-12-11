@@ -258,26 +258,13 @@ fn verify_textbook_draft(manuscript: Manuscript) -> Result<()> {
             (Paragraph, "Reading for writing", 14),
         ]
     );
-    // 旧版规则：中文名依次取文章标题、段落标题、课时；英文名取文章标题，
-    // 否则是「文件名英文书名 · 子组」。这份文件名没有英文书名，句子跟读的
-    // 英文名留空，录入前由用户补全。
-    assert_eq!(draft.config.units[0].name_zh, "Understanding Idea");
-    assert_eq!(draft.config.units[2].name_zh, "Understanding Idea");
-    assert_eq!(draft.config.units[0].name_en, "");
-    assert_eq!(draft.config.units[2].name_en, "段落");
+    // 文稿的课时和跟读分组用于准备位置，待核对的课名留空。
     assert!(
         draft
             .config
             .units
             .iter()
-            .all(|unit| !unit.name_zh.is_empty())
-    );
-    assert!(
-        draft
-            .config
-            .units
-            .iter()
-            .all(|unit| !unit.name_en.contains("跟读"))
+            .all(|unit| unit.name_zh.is_empty() && unit.name_en.is_empty())
     );
     let mut config = draft.config;
     config.classification.version = "人教版".into();

@@ -1,14 +1,13 @@
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Context, Div, Entity, MouseButton, MouseMoveEvent, PathPromptOptions, Stateful,
-    div, prelude::*, px,
+    AppContext, Context, Div, Entity, MouseButton, MouseMoveEvent, Stateful, div, prelude::*, px,
 };
 use uuid::Uuid;
 use wordtts_protocol::{
-    AutomationDraftRequest, AutomationGoal, AutomationModelKind, AutomationPhase,
-    AutomationRunRequest, AutomationState, AutomationStatus, AutomationVoiceChoiceRequest,
-    EntryKind, GenerateRequest, PaperChoice, SegmentEdit, Stage, SystemInputConfig,
+    AutomationDraftRequest, AutomationGoal, AutomationPhase, AutomationRunRequest, AutomationState,
+    AutomationStatus, AutomationVoiceChoiceRequest, EntryKind, GenerateRequest, PaperChoice,
+    SegmentEdit, Stage, SystemInputConfig,
 };
 
 use crate::components::material::{Surface, surface};
@@ -611,44 +610,5 @@ impl Desktop {
     fn open_workflow_draft(&mut self, cx: &mut Context<Self>) {
         self.workflow.show_input_draft = true;
         self.open_input_configuration(cx);
-    }
-
-    pub(crate) fn choose_automation_model(
-        &mut self,
-        slot: AutomationModelKind,
-        cx: &mut Context<Self>,
-    ) {
-        if self.client.is_none() || self.settings_resource_request {
-            return;
-        }
-        self.settings_resource_request = true;
-        self.settings_resource_error = None;
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(format!("选择{}（.gguf）", slot.label()).into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let result = receiver.await;
-            let _ = this.update(cx, |this, cx| {
-                this.settings_resource_request = false;
-                match result {
-                    Ok(Ok(Some(paths))) => {
-                        if let [path] = paths.as_slice() {
-                            let path = path.clone();
-                            this.change_extensions(cx, move |client| {
-                                client.import_automation_model(&path, slot)
-                            });
-                        }
-                    }
-                    Ok(Err(error)) => this.settings_resource_error = Some(error.to_string()),
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
 }

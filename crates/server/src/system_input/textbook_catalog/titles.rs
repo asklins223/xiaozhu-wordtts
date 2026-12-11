@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
-use wordtts_protocol::MAX_JSON_RESPONSE_BYTES;
+use wordtts_protocol::{MAX_JSON_RESPONSE_BYTES, TextbookForm};
 
 use crate::store::{read_json, write_json};
 
@@ -43,6 +45,7 @@ struct TextRow {
     class_hour_id: Option<Id>,
     name: Option<String>,
     english_name: Option<String>,
+    text_type_name: Option<String>,
     status: Option<u8>,
 }
 
@@ -78,14 +81,16 @@ pub(in crate::system_input) enum PublishedTitleMatch<'a> {
 }
 
 #[derive(Deserialize, Serialize)]
-struct TitlePair {
+pub(crate) struct TitlePair {
     scope: [String; 6],
-    chinese: String,
-    english: String,
+    pub(crate) chinese: String,
+    pub(crate) english: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) form: Option<TextbookForm>,
 }
 
 impl BilingualTitles {
-    fn in_scope(&self, scope: [Option<&str>; 6]) -> impl Iterator<Item = &TitlePair> {
+    pub(crate) fn in_scope(&self, scope: [Option<&str>; 6]) -> impl Iterator<Item = &TitlePair> {
         self.pairs
             .iter()
             .chain(&self.other_published_titles)
@@ -168,7 +173,7 @@ impl BilingualTitles {
 }
 
 impl TitlePair {
-    fn is_bilingual(&self) -> bool {
+    pub(crate) fn is_bilingual(&self) -> bool {
         self.chinese.chars().any(chinese_char)
             && !self.english.chars().any(chinese_char)
             && self
@@ -178,7 +183,7 @@ impl TitlePair {
     }
 }
 
-fn title_key(value: &str) -> String {
+pub(crate) fn title_key(value: &str) -> String {
     value
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -193,6 +198,13 @@ fn title_key(value: &str) -> String {
         })
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+pub(crate) fn generic_title(title: &str) -> bool {
+    static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\A(?:(?:Unit|Section|Part|Text|Passage|Reading)(?:\s+(?:[0-9]+|[A-Z]))?|Reading\s+Plus|(?:课文|语篇|文章|段落|对话)(?:跟读|[0-9０-９一二三四五]*)|句子跟读)\z").unwrap()
+    });
+    GENERIC.is_match(title.trim())
 }
 
 fn clean_name(name: &str) -> bool {
@@ -234,6 +246,13 @@ fn title_pair(row: TextRow) -> Option<TitlePair> {
         scope,
         chinese: chinese.trim().to_owned(),
         english: english.trim().to_owned(),
+        form: [
+            TextbookForm::Synchronized,
+            TextbookForm::RolePlay,
+            TextbookForm::Paragraph,
+        ]
+        .into_iter()
+        .find(|form| row.text_type_name.as_deref() == Some(form.label())),
     })
 }
 

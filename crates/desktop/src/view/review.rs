@@ -525,6 +525,9 @@ impl Desktop {
                     format!("{range} · {} 题", counts.entries)
                 }
             }
+            ReviewKind::Paper if group.is_information_retelling() && counts.entries > 0 => {
+                format!("{} 题", counts.entries)
+            }
             ReviewKind::Paper => {
                 if counts.entries > 0 {
                     format!("{} 份稿件", counts.entries)
@@ -908,6 +911,17 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        self.word_source_button(source, None, label, palette, cx)
+    }
+
+    fn word_source_button(
+        &mut self,
+        source: SourceSpan,
+        figure: Option<u32>,
+        label: &'static str,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         self.control(
             &format!("review-source-{label}-{}", source.first),
             row_with_icon(label, Icon::Paper, palette.blue),
@@ -915,7 +929,13 @@ impl Desktop {
             self.overlay.is_none(),
             palette,
             cx,
-            move |this, _, cx| this.show_review_source(Some(source), cx),
+            move |this, _, cx| {
+                if let Some(figure) = figure {
+                    this.show_review_figure(source, figure, cx);
+                } else {
+                    this.show_review_source(Some(source), cx);
+                }
+            },
         )
         .h(px(28.))
         .px(px(6.))
@@ -927,16 +947,21 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.figure_with_size(figure, FigureSize::Thumbnail, palette, cx)
+    }
+
+    fn figure_with_size(
+        &mut self,
+        figure: &ReviewFigure,
+        size: FigureSize,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match &figure.content {
             ReviewFigureContent::Image { format } => {
                 self.ensure_review_image(figure.id, *format, cx);
                 match self.review.gallery.get(figure.id) {
-                    Some(FigureAsset::Ready(image)) => img(image.clone())
-                        .w_full()
-                        .max_w(px(455.))
-                        .h(px(122.))
-                        .rounded(px(9.))
-                        .into_any_element(),
+                    Some(FigureAsset::Ready(image)) => figure_image(image.clone(), size, 122.),
                     Some(FigureAsset::Missing(_)) => {
                         caption("配图读取失败", palette.error).into_any_element()
                     }
@@ -949,16 +974,16 @@ impl Desktop {
             ReviewFigureContent::Diagram { rows } => {
                 self.ensure_review_figure(figure.id, cx);
                 match self.review.gallery.get(figure.id) {
-                    Some(FigureAsset::Ready(image)) => figure_image(image.clone()),
+                    Some(FigureAsset::Ready(image)) => figure_image(image.clone(), size, 200.),
                     Some(FigureAsset::Missing(_)) => diagram(rows, palette).into_any_element(),
                     _ => caption("正在读取思维导图", palette.muted).into_any_element(),
                 }
             }
             ReviewFigureContent::Table { rows } => table(rows, palette).into_any_element(),
-            ReviewFigureContent::ParagraphRange => {
+            ReviewFigureContent::ParagraphRange { .. } => {
                 self.ensure_review_figure(figure.id, cx);
                 match self.review.gallery.get(figure.id) {
-                    Some(FigureAsset::Ready(image)) => figure_image(image.clone()),
+                    Some(FigureAsset::Ready(image)) => figure_image(image.clone(), size, 200.),
                     Some(FigureAsset::Missing(_)) => {
                         caption("转述提示图读取失败", palette.error).into_any_element()
                     }
@@ -969,14 +994,30 @@ impl Desktop {
     }
 }
 
-fn figure_image(image: Arc<gpui::RenderImage>) -> AnyElement {
-    img(image)
-        .w_full()
-        .max_w(px(455.))
-        .h(px(200.))
-        .object_fit(ObjectFit::Contain)
-        .rounded(px(9.))
-        .into_any_element()
+#[derive(Clone, Copy)]
+enum FigureSize {
+    Thumbnail,
+    FullWidth,
+}
+
+fn figure_image(image: Arc<gpui::RenderImage>, size: FigureSize, height: f32) -> AnyElement {
+    let natural = image.size(0);
+    let element = img(image).w_full().object_fit(ObjectFit::Contain);
+    match size {
+        FigureSize::Thumbnail => element
+            .max_w(px(455.))
+            .h(px(height))
+            .rounded(px(9.))
+            .into_any_element(),
+        FigureSize::FullWidth => div()
+            .relative()
+            .w_full()
+            .aspect_ratio(natural.width.0 as f32 / natural.height.0 as f32)
+            .overflow_hidden()
+            .rounded(px(8.))
+            .child(element.absolute().inset_0().h_full().rounded(px(8.)))
+            .into_any_element(),
+    }
 }
 
 fn is_practice(group: &ReviewGroup, counts: &ReviewCounts) -> bool {

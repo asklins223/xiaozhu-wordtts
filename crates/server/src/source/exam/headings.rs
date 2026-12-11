@@ -167,6 +167,14 @@ pub(super) fn is_major_boundary(text: &str) -> bool {
 fn classify(title: &str, numbered: bool) -> Option<(Major, &'static str, bool)> {
     let matched = TYPE.captures(title)?;
     let suffix = title[matched.get(0)?.end()..].trim();
+    let suffix = if numbered {
+        suffix
+            .strip_prefix(['。', '.', '．'])
+            .unwrap_or(suffix)
+            .trim_start()
+    } else {
+        suffix
+    };
     // 序号可以区分大题的题量说明与正文中的分值注记。
     if !(suffix.is_empty()
         || suffix.starts_with(['(', '（', '【', '：', ':'])

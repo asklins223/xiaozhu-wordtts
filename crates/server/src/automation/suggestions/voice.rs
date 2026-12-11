@@ -99,6 +99,9 @@ impl Role<'_> {
             evidence::Resolution::Conflict => return (None, VoiceEvidence::Manuscript),
             evidence::Resolution::Unknown => {}
         }
+        if evidence::collective(self.label) {
+            return (None, VoiceEvidence::Manuscript);
+        }
         if let Some(gender) = textbook_role {
             return (Some(gender), VoiceEvidence::TextbookReference);
         }
@@ -714,6 +717,71 @@ mod tests {
         suggest(&manuscript, &mut request, &voices, None).unwrap();
         assert!(!request.settings.role_voices.contains_key("fu xing"));
         assert_eq!(request.settings.role_voices["teng fei"], XUNFEI_GEORGE);
+    }
+
+    #[test]
+    fn verifies_casting_across_line_breaks_in_the_same_turn() {
+        for (filename, role) in [
+            ("人教九上课文跟读U1.docx", "Reporter"),
+            ("人教九上课文跟读U2.docx", "Chen Jie"),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/documents")
+                .join(filename);
+            let mut manuscript = crate::source::parse(&path, filename.into(), SourceFormat::Docx)
+                .unwrap()
+                .manuscript;
+            let role_key = speaker_key(role);
+            let segment = manuscript
+                .segments
+                .iter_mut()
+                .find(|segment| {
+                    segment
+                        .script
+                        .first()
+                        .and_then(|line| line.speaker.as_deref())
+                        == Some(role)
+                })
+                .unwrap();
+            let id = segment.id;
+            let line = &mut segment.script[0];
+            let (first, rest) = line.text.split_once(' ').unwrap();
+            let mut continuation = line.clone();
+            continuation.text = rest.into();
+            line.text = first.into();
+            segment.script.push(continuation);
+
+            assert_eq!(
+                crate::source::speakers::textbook_voice_roles(&manuscript)[&role_key],
+                VoiceRole::Female
+            );
+
+            let segment = manuscript
+                .segments
+                .iter_mut()
+                .find(|segment| segment.id == id)
+                .unwrap();
+            segment.script[1].text = "A different sentence.".into();
+            assert!(
+                !crate::source::speakers::textbook_voice_roles(&manuscript).contains_key(&role_key)
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_collective_speakers_available_for_manual_choice() {
+        let (mut manuscript, mut request, voices) = fixture();
+        manuscript.segments[4] = segment(5, Some("Class"), None);
+        // The neighboring name would make the test model choose a female voice.
+        manuscript.segments[4].script[0].text = "Good morning, Emma.".into();
+        let decisions = suggest(&manuscript, &mut request, &voices, Some(&names())).unwrap();
+        let class = decisions
+            .iter()
+            .find(|decision| decision.field == "role.class")
+            .unwrap();
+        assert_eq!(class.accepted(), None);
+        assert!(!class.candidates.is_empty());
+        assert!(!request.settings.role_voices.contains_key("class"));
     }
 
     #[test]

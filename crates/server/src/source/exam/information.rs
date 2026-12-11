@@ -4,13 +4,13 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 use wordtts_protocol::{
-    ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewOption, SourceSpan,
-    VoiceRole,
+    Manuscript, RetellingCue, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup,
+    ReviewOption, SourceSpan, VoiceRole, lexue_label_key,
 };
 
 static POINTS_PROMPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:现在[，,]?\s*)?你有\s*[0-9０-９]+\s*秒(?:钟)?\s*(?:的时间)?\s*阅读(?:以下|下列)?\s*(?:要点提示|提示要点|思维导图)\s*[。.]?$",
+        r"^(?:现在[，,]?\s*)?你有\s*([0-9０-９]+)\s*秒(?:钟)?\s*(?:的时间)?\s*阅读(?:以下|下列)?\s*(?:要点提示|提示要点|思维导图)\s*[。.]?$",
     )
     .unwrap()
 });
@@ -51,6 +51,51 @@ fn extract_points_prompt(text: &str) -> (String, Option<String>) {
         offset += sentence.len();
     }
     (text.trim().to_owned(), None)
+}
+
+pub(crate) fn retelling_has_reading_stage(manuscript: &Manuscript, entry: &ReviewEntry) -> bool {
+    let Some(review) = &manuscript.review else {
+        return false;
+    };
+    let (mut reading, mut playback) = (None, None);
+    for material in entry
+        .materials
+        .iter()
+        .filter(|material| material.is_prompt_audio())
+    {
+        let Some(segment) = manuscript
+            .segments
+            .iter()
+            .find(|segment| segment.id == material.segment_id)
+        else {
+            return false;
+        };
+        let text = segment.text.trim();
+        if let Some(cue) = POINTS_PROMPT.captures(text) {
+            if reading.is_some()
+                || material.source.is_none()
+                || !text.contains("思维导图")
+                || lexue_label_key(&cue[1]) != "15"
+            {
+                return false;
+            }
+            reading = material.source;
+        } else if PLAYBACK_PROMPT.is_match(text) {
+            if playback.is_some() || material.source.is_none() {
+                return false;
+            }
+            playback = material.source;
+        }
+    }
+    let (Some(reading), Some(playback)) = (reading, playback) else {
+        return false;
+    };
+    reading.last < playback.first
+        && review.figures.iter().any(|figure| {
+            entry.figure_ids.contains(&figure.id)
+                && reading.first <= figure.source.first
+                && figure.source.last < playback.first
+        })
 }
 
 pub(super) fn info_acquisition(
@@ -331,8 +376,7 @@ pub(super) fn info_retelling_ask(
                 .iter()
                 .any(|paragraph| contains_points_prompt(&paragraph.text));
             let mut entry = retelling(block, "信息转述", figures, segments, None)?;
-            let point_ranges = retelling_prompt_ranges(block);
-            if let Some(ranges) = point_ranges {
+            if let Some(ranges) = retelling_prompt_ranges(block) {
                 let mut next_id = figures
                     .iter()
                     .chain(extra_figures.iter())
@@ -340,25 +384,23 @@ pub(super) fn info_retelling_ask(
                     .max()
                     .unwrap_or(0)
                     + 1;
-                for range in [ranges.prompt, ranges.map] {
+                for (source, points) in [(ranges.prompt, Vec::new()), (ranges.map, ranges.points)] {
                     extra_figures.push(ReviewFigure {
                         id: next_id,
-                        source: range,
-                        content: ReviewFigureContent::ParagraphRange,
+                        source,
+                        content: ReviewFigureContent::ParagraphRange { points },
                     });
                     entry.figure_ids.push(next_id);
                     next_id += 1;
                 }
+            } else if let Some(cue) = block
+                .iter()
+                .find(|paragraph| contains_points_prompt(&paragraph.text))
+            {
+                add_captioned_mind_map(figures, extra_figures, &mut entry, cue.span());
             }
             if !entry.materials.is_empty() {
                 add_retelling_stems(block, with_points, &mut entry, segments)?;
-            }
-            if point_ranges.is_none()
-                && let Some(cue) = block
-                    .iter()
-                    .find(|paragraph| contains_points_prompt(&paragraph.text))
-            {
-                add_captioned_mind_map(figures, extra_figures, &mut entry, cue.span());
             }
             if let Some(cue) = block
                 .iter()
@@ -435,7 +477,7 @@ pub(super) fn info_retelling_ask(
                             segments,
                             introduction,
                             &introduction.text,
-                            "询问信息题目指导文字",
+                            RetellingCue::AskingDirections,
                             1,
                         )?;
                     } else {
@@ -458,7 +500,7 @@ pub(super) fn info_retelling_ask(
                         segments,
                         p,
                         &p.text,
-                        "询问信息准备指导文字",
+                        RetellingCue::PrepareQuestion,
                         u32::from(number),
                     )?;
                 }
@@ -509,7 +551,7 @@ fn add_captioned_mind_map(
     let mut captioned = figure.clone();
     captioned.id = id;
     captioned.source = source;
-    captioned.content = ReviewFigureContent::ParagraphRange;
+    captioned.content = ReviewFigureContent::ParagraphRange { points: Vec::new() };
     extra_figures.push(captioned);
     entry.figure_ids.push(id);
 }
@@ -528,7 +570,7 @@ fn order_retelling_prompt_first(
     };
     let prompt_id = entry.figure_ids.iter().position(|id| {
         find_figure(*id).is_some_and(|figure| {
-            matches!(&figure.content, ReviewFigureContent::ParagraphRange)
+            matches!(&figure.content, ReviewFigureContent::ParagraphRange { .. })
                 && figure.source.contains(cue_paragraph)
         })
     });
@@ -538,10 +580,10 @@ fn order_retelling_prompt_first(
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RetellingPromptRanges {
     prompt: SourceSpan,
     map: SourceSpan,
+    points: Vec<String>,
 }
 
 /// 江门样式用一段文字要点作导图：首图包含阅读提示和要点，后两图只含要点。
@@ -576,6 +618,10 @@ fn retelling_prompt_ranges(paragraphs: &[Paragraph]) -> Option<RetellingPromptRa
             first: points.first()?.number,
             last: points.last()?.number,
         },
+        points: points
+            .into_iter()
+            .map(|paragraph| paragraph.text.trim().to_owned())
+            .collect(),
     })
 }
 
@@ -625,12 +671,19 @@ fn add_retelling_stems(
             segments,
             first,
             &instruction,
-            "信息转述题目指导文字",
+            RetellingCue::Directions,
             1,
         )?;
     }
     if let Some(reading_cue) = reading_cue {
-        add_retelling_cue(entry, segments, first, &reading_cue, "信息转述阅图提示", 1)?;
+        add_retelling_cue(
+            entry,
+            segments,
+            first,
+            &reading_cue,
+            RetellingCue::ReadPoints,
+            1,
+        )?;
     }
     let cues = rest
         .iter()
@@ -651,26 +704,26 @@ fn add_retelling_stems(
     let playback = cues.iter().position(|(_, text)| is_playback(text));
     for (index, (p, text)) in cues.into_iter().enumerate() {
         let before_playback = playback.is_some_and(|position| index < position);
-        let kind = if is_playback(text) {
+        let cue = if is_playback(text) {
             if with_points {
-                "信息转述播放指导文字"
+                RetellingCue::PlaybackDirections
             } else {
-                "信息转述阅图指导文字"
+                RetellingCue::ReadingDirections
             }
         } else if with_points && contains_points_prompt(text) {
-            "信息转述阅图提示"
+            RetellingCue::ReadPoints
         } else if text.starts_with("下面") && text.contains("准备") && text.contains("秒") {
-            "信息转述准备指导文字"
+            RetellingCue::PrepareRetelling
         } else if !with_points && before_playback && text.starts_with("现在") && text.contains("秒")
         {
-            "信息转述阅图指导文字"
+            RetellingCue::ReadingDirections
         } else {
             continue;
         };
-        add_retelling_cue(entry, segments, p, text, kind, 1)?;
+        add_retelling_cue(entry, segments, p, text, cue, 1)?;
     }
     if let Some((p, text)) = prompt {
-        add_retelling_cue(entry, segments, p, text, "信息转述题干", 1)?;
+        add_retelling_cue(entry, segments, p, text, RetellingCue::Starter, 1)?;
         entry.prompt = text.into();
     }
     Ok(())
@@ -681,12 +734,15 @@ fn add_retelling_cue(
     segments: &mut Segments,
     paragraph: &Paragraph,
     text: &str,
-    kind: &str,
+    cue: RetellingCue,
     number: u32,
 ) -> Result<()> {
-    if let Some(mut material) =
-        segments.material(text, paragraph.span(), format!("{kind}-{number}"), None)?
-    {
+    if let Some(mut material) = segments.material(
+        text,
+        paragraph.span(),
+        format!("{}-{number}", cue.filename_prefix()),
+        None,
+    )? {
         material.role = Some(wordtts_protocol::QUESTION_STEM_ROLE.into());
         entry.materials.push(material);
     }
@@ -896,10 +952,23 @@ mod prompt_tests {
         assert_eq!(entry.figure_ids, [1, 2]);
         assert_eq!(extra_figures[0].source, SourceSpan { first: 3, last: 9 });
         assert_eq!(extra_figures[1].source, SourceSpan { first: 4, last: 9 });
-        assert!(
-            extra_figures
-                .iter()
-                .all(|figure| matches!(&figure.content, ReviewFigureContent::ParagraphRange))
+        assert!(matches!(
+            &extra_figures[0].content,
+            ReviewFigureContent::ParagraphRange { points } if points.is_empty()
+        ));
+        let ReviewFigureContent::ParagraphRange { points } = &extra_figures[1].content else {
+            panic!("应保留文字版阅读要点");
+        };
+        assert_eq!(
+            points,
+            &[
+                "She joined the club ...",
+                "Every week, they ...",
+                "They clean the books ...",
+                "Last month, their club held ...",
+                "Many students learned to ...",
+                "The club has made ...",
+            ],
         );
         let cue = entry
             .materials

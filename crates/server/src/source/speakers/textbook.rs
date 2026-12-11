@@ -50,11 +50,18 @@ const DIALOGUES: &[Dialogue] = &[
         roles: &[("lu jiaqi", VoiceRole::Female)],
         label_correction: None,
     },
-    // PEP Grade 9, Unit 2 Section A 3a. Unit 7's relay narration identifies
-    // Yaming as Wang Yaming and uses "he": https://www.easethework.com/book/RJG9Sbook.html
+    // PEP Grade 9, Unit 1 Section A 3c. The publisher's audio has a female
+    // Reporter voice: https://www.pep.com.cn/yyszptzy/9s05Unit1SectionA3c.mp3
+    Dialogue {
+        digest: "f55c86bc538cd89f27794e207d87398b25cc0e10dd8fbb1738544a0727bffd39",
+        roles: &[("reporter", VoiceRole::Female)],
+        label_correction: None,
+    },
+    // PEP Grade 9, Unit 2 Section A 3b. The publisher's audio uses a female voice
+    // for Chen Jie and a male voice for Yaming: https://www.pep.com.cn/yyszptzy/9s05Unit2SectionA3b.mp3
     Dialogue {
         digest: "7779409324f85bfdca90585a636bbc627e0c035123fc7c7730cefc9be63e7034",
-        roles: &[("yaming", VoiceRole::Male)],
+        roles: &[("chen jie", VoiceRole::Female), ("yaming", VoiceRole::Male)],
         label_correction: None,
     },
 ];
@@ -163,8 +170,7 @@ fn match_groups(
             .flat_map(|entry| &entry.materials)
             .map(|material| material.segment_id)
             .collect::<BTreeSet<_>>();
-        if ids.len() >= 2
-            && let Some(digest) = digest(&ids, segments)
+        if let Some(digest) = digest(&ids, segments)
             && let Some(dialogue) = DIALOGUES.iter().find(|dialogue| dialogue.digest == digest)
         {
             matches.extend(ids.into_iter().map(|id| (id, dialogue)));
@@ -175,18 +181,33 @@ fn match_groups(
 
 fn digest(ids: &BTreeSet<u32>, segments: &BTreeMap<u32, &Segment>) -> Option<String> {
     let mut digest = Sha256::new();
+    let mut previous = None;
     for id in ids {
-        let segment = segments.get(id)?;
-        let [line] = segment.script.as_slice() else {
-            return None;
-        };
-        if line.language.unwrap_or(segment.language) != Language::English {
-            return None;
+        for line in segments.get(id)?.utterances() {
+            if line.slot.language() != Language::English {
+                return None;
+            }
+            let speaker = speaker_key(line.speaker?);
+            if speaker.is_empty() {
+                return None;
+            }
+            if previous.as_ref() == Some(&speaker) {
+                // Word paragraph breaks do not split a turn when the same speaker continues.
+                digest.update(b" ");
+            } else {
+                if previous.is_some() {
+                    digest.update(b"\n");
+                }
+                digest.update(speaker.as_bytes());
+                digest.update(b"\t");
+                previous = Some(speaker);
+            }
+            let text = speaker_key(&line.text.replace(['‘', '’'], "'").replace(['“', '”'], "\""));
+            digest.update(text.as_bytes());
         }
-        let speaker = speaker_key(line.speaker.as_deref()?);
-        let text = speaker_key(&line.text.replace(['‘', '’'], "'").replace(['“', '”'], "\""));
-        digest.update(format!("{speaker}\t{text}\n"));
     }
+    previous?;
+    digest.update(b"\n");
     Some(
         digest
             .finalize()

@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, PathPromptOptions, Window, point, px};
+use gpui::{Context, PathPromptOptions, Window};
 use uuid::Uuid;
 use wordtts_protocol::{ExtensionItem, Job, RecordingImport, RecordingPhase, Stage};
 
-use crate::{Desktop, Notice, NoticeKind, Overlay, SettingsTab};
+use crate::{Desktop, Notice, NoticeKind, Overlay};
 
 pub(crate) const CHECKING_AUDIO_MODEL: &str = "正在检查语音识别模型";
 
@@ -110,7 +110,7 @@ impl Desktop {
                     }
                 };
                 let model = status.asr.clone();
-                this.extensions = Some(status);
+                this.extension_settings.observe_audio_model(status);
                 let Some(state) = this.current_audio_import(operation) else {
                     return;
                 };
@@ -150,11 +150,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.present(Overlay::Settings, window, cx);
-        self.settings_scroll.set_offset(point(px(0.), px(0.)));
-        self.select_settings_tab(SettingsTab::Extensions, cx);
+        self.open_extension_settings(window, cx);
         if self
-            .extensions
+            .extension_settings
+            .status
             .as_ref()
             .is_some_and(|status| !status.asr.busy)
         {

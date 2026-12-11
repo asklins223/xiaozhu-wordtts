@@ -122,10 +122,7 @@ impl Desktop {
                     can_start,
                     palette,
                     cx,
-                    |this, window, cx| {
-                        this.select_settings_tab(crate::SettingsTab::Extensions, cx);
-                        this.present(Overlay::Settings, window, cx);
-                    },
+                    |this, window, cx| this.open_extension_settings(window, cx),
                 ));
             }
         } else if self.workflow_review_needs_model() {
@@ -141,10 +138,7 @@ impl Desktop {
                 can_start,
                 palette,
                 cx,
-                |this, window, cx| {
-                    this.select_settings_tab(crate::SettingsTab::Extensions, cx);
-                    this.present(Overlay::Settings, window, cx);
-                },
+                |this, window, cx| this.open_extension_settings(window, cx),
             ));
         }
         if needs_reconcile || can_configure || input_blocked {

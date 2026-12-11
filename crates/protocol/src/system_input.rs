@@ -302,13 +302,15 @@ pub fn lexue_label_key(label: &str) -> String {
 
 impl PaperTemplate {
     fn matches_target(&self, target: &PaperConfig) -> bool {
+        let practice = self.category == PaperCategory::QuestionPractice;
         self.enabled
             && self.category == target.category
             && scope_matches(&self.province, &target.province_id, &target.province_label)
             && scope_matches(&self.city, &target.city_id, &target.city_label)
-            && (self.category == PaperCategory::QuestionPractice
-                || (scope_matches(&self.stage, &target.stage_id, &target.stage_label)
-                    && scope_matches(&self.grade, &target.grade_id, &target.grade_label)))
+            && ((practice && self.stage.is_none())
+                || scope_matches(&self.stage, &target.stage_id, &target.stage_label))
+            && ((practice && self.grade.is_none())
+                || scope_matches(&self.grade, &target.grade_id, &target.grade_label))
     }
 }
 
@@ -468,6 +470,7 @@ pub fn textbook_lesson_key(label: &str) -> String {
     let key = textbook_label_key(label);
     if let Some(number) = key
         .strip_prefix("section")
+        .map(|section| section.strip_suffix("reading").unwrap_or(section))
         .filter(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|suffix| suffix.parse::<u16>().ok())
     {

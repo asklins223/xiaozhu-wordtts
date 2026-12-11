@@ -760,14 +760,14 @@ fn figure_path(
         }
         ReviewFigureContent::Table { .. }
         | ReviewFigureContent::Diagram { .. }
-        | ReviewFigureContent::ParagraphRange => rendered_figure(store, job, figure)?,
+        | ReviewFigureContent::ParagraphRange { .. } => rendered_figure(store, job, figure)?,
         ReviewFigureContent::Unavailable => {
             anyhow::bail!("题目引用的配图无法读取，请先修复原文核对")
         }
     };
     let path = if retelling_format && let Some(map_id) = prompt_map_id {
         ensure!(
-            matches!(figure.content, ReviewFigureContent::ParagraphRange),
+            matches!(figure.content, ReviewFigureContent::ParagraphRange { .. }),
             "首张阅图图片缺少独立的提示语区域"
         );
         let map = store.review_image_path(job.id, map_id, ReviewImageFormat::Png);

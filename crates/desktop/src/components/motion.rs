@@ -226,9 +226,9 @@ pub(crate) fn revealing(content: impl IntoElement, frame: RevealFrame, distance:
     ))
 }
 
-/// Keeps velocity across a change of target. Used for the selection indicator.
+/// Keeps velocity across a change of target.
 #[derive(Clone, Copy)]
-pub(super) struct Spring {
+pub(crate) struct Spring {
     from: f32,
     target: f32,
     velocity: f32,

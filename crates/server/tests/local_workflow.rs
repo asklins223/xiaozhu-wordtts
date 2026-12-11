@@ -618,19 +618,31 @@ fn textbook_preview_keeps_word_paragraphs_while_retaining_audio_material_links()
 }
 
 fn textbook_docx(sentence: &str) -> Result<Vec<u8>> {
+    textbook_docx_with_paragraphs(&["句子跟读", &format!("1. {sentence}")])
+}
+
+fn textbook_docx_with_paragraphs(paragraphs: &[&str]) -> Result<Vec<u8>> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut bytes);
     zip.start_file(
         "word/document.xml",
         zip::write::SimpleFileOptions::default(),
     )?;
+    let paragraphs: String = paragraphs
+        .iter()
+        .map(|&text| {
+            format!(
+                "<w:p><w:r><w:t>{}</w:t></w:r></w:p>",
+                quick_xml::escape::escape(text)
+            )
+        })
+        .collect();
     let document = format!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <w:body>
         <w:p><w:r><w:t>课文跟读</w:t></w:r></w:p>
         <w:p><w:r><w:t>Section A</w:t></w:r></w:p>
-        <w:p><w:r><w:t>句子跟读</w:t></w:r></w:p>
-        <w:p><w:r><w:t>1. {sentence}</w:t></w:r></w:p>
+        {paragraphs}
         </w:body></w:document>"#
     );
     std::io::Write::write_all(&mut zip, document.as_bytes())?;
@@ -871,6 +883,7 @@ fn exam_review_keeps_questions_recordings_answers_and_figures_separate() -> Resu
     let mut starter = server.import("七上Starter Unit 1 听说测试题（2026新题型）.docx")?;
     with_layout(&server, &mut starter)?;
     let review = starter.manuscript.review.as_ref().unwrap();
+    assert!(review.paper_input_issue().is_none());
     assert_eq!(
         (review.counts().entries, review.counts().materials),
         (20, 15)
@@ -928,6 +941,7 @@ fn imports_answer_extension_and_numbered_imitation_samples() -> Result<()> {
     let extension =
         server.import("七上Starter Unit 1 Hello听后记录并转述信息专项-答案扩展(1).docx")?;
     let review = extension.manuscript.review.as_ref().unwrap();
+    assert!(review.paper_input_issue().is_none());
     assert_eq!(review.counts().entries, 4);
     assert_eq!(extension.manuscript.segments.len(), 1);
     let major = &review.groups[0].groups[0];

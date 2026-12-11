@@ -6,7 +6,7 @@ mod sheet;
 pub(crate) mod speakers;
 mod textbook;
 pub(crate) use drawing::render_cue_image;
-pub(crate) use exam::paper_template_section;
+pub(crate) use exam::{paper_template_section, retelling_has_reading_stage};
 pub(crate) use textbook::mentions_unit_range;
 
 use std::collections::{HashMap, HashSet};

@@ -238,6 +238,10 @@ impl ReviewGroup {
             |section| section == PaperSection::Imitation,
         )
     }
+
+    pub fn is_information_retelling(&self) -> bool {
+        self.title == "信息转述"
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -356,6 +360,54 @@ impl ReviewMaterial {
     }
 }
 
+/// 信息转述及询问的提示音频沿用导出文件名中的分类。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetellingCue {
+    Directions,
+    ReadPoints,
+    PlaybackDirections,
+    ReadingDirections,
+    PrepareRetelling,
+    Starter,
+    AskingDirections,
+    PrepareQuestion,
+}
+
+impl RetellingCue {
+    pub fn filename_prefix(self) -> &'static str {
+        match self {
+            Self::Directions => "信息转述题目指导文字",
+            Self::ReadPoints => "信息转述阅图提示",
+            Self::PlaybackDirections => "信息转述播放指导文字",
+            Self::ReadingDirections => "信息转述阅图指导文字",
+            Self::PrepareRetelling => "信息转述准备指导文字",
+            Self::Starter => "信息转述题干",
+            Self::AskingDirections => "询问信息题目指导文字",
+            Self::PrepareQuestion => "询问信息准备指导文字",
+        }
+    }
+
+    pub fn from_filename_prefix(prefix: &str) -> Option<Self> {
+        [
+            Self::Directions,
+            Self::ReadPoints,
+            Self::PlaybackDirections,
+            Self::ReadingDirections,
+            Self::PrepareRetelling,
+            Self::Starter,
+            Self::AskingDirections,
+            Self::PrepareQuestion,
+        ]
+        .into_iter()
+        .find(|cue| cue.filename_prefix() == prefix)
+    }
+
+    pub fn from_segment(segment: &crate::Segment) -> Option<Self> {
+        let (prefix, _) = segment.filename_stem.as_deref()?.rsplit_once('-')?;
+        Self::from_filename_prefix(prefix)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VocabularyPart {
@@ -414,8 +466,11 @@ pub enum ReviewFigureContent {
     Table {
         rows: Vec<Vec<String>>,
     },
-    /// 信息转述的“阅读要点”提示区，按原文段落范围渲染成图片上传。
-    ParagraphRange,
+    /// 信息转述录入时截取的原文段落。单独的文字要点可在桌面端直接排版。
+    ParagraphRange {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        points: Vec<String>,
+    },
     Unavailable,
 }
 

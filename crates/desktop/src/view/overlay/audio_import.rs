@@ -141,7 +141,7 @@ impl Desktop {
         let (heading, detail) = if downloading {
             (
                 "语音识别模型正在下载",
-                "在「设置 → 资源」查看进度，下载完成后即可继续导入。".into(),
+                "在「设置 → 扩展资源」查看进度，下载完成后即可继续导入。".into(),
             )
         } else {
             let size = if bytes > 0 {
@@ -151,7 +151,7 @@ impl Desktop {
             };
             (
                 "需要语音识别模型",
-                format!("请在「设置 → 资源」下载模型{size}。录音在本机识别。"),
+                format!("请在「设置 → 扩展资源」下载模型{size}。录音在本机识别。"),
             )
         };
         let settings = self.control(

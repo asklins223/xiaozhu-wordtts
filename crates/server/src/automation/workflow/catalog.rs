@@ -35,13 +35,15 @@ pub(super) fn suggest(
             )
         }
         EntryKind::Textbook => {
+            let mut job = job.clone();
+            store.restore_review_paragraphs(&mut job)?;
             let titles_need_sync = textbook_catalog::titles_need_sync(store);
             let bilingual = textbook_catalog::titles::load(&store.root)
                 .inspect_err(|error| eprintln!("乐学课名缓存：{error:#}"))
                 .ok()
                 .flatten();
             let mut suggestion = input::textbook(
-                job,
+                &job,
                 draft,
                 textbook_catalog::load(store)
                     .map_err(ServiceError::internal)?

@@ -929,6 +929,10 @@ fn foshan_u6_final_document_separates_audio_and_platform_entry_data() -> Result<
 
     let retelling = find_group(&review.groups, "信息转述").context("缺少信息转述")?;
     let entry = retelling.entries.first().context("缺少转述题")?;
+    assert_eq!(entry.number, None);
+    assert!(!review.issues.iter().any(|issue| {
+        issue.entry_id == Some(entry.id) && issue.message == "这道题缺少题号"
+    }));
     assert_eq!(entry.figure_ids.len(), 2);
     let diagram = review
         .figures
@@ -961,14 +965,14 @@ fn foshan_u6_final_document_separates_audio_and_platform_entry_data() -> Result<
         .iter()
         .find(|figure| {
             entry.figure_ids.contains(&figure.id)
-                && matches!(&figure.content, ReviewFigureContent::ParagraphRange)
+                && matches!(&figure.content, ReviewFigureContent::ParagraphRange { .. })
                 && figure.source.contains(reading_span.first)
         })
         .context("第一张提示图未关联到阅图提示")?;
     assert!(captioned_diagram.source.contains(reading_span.first));
     assert!(matches!(
         &captioned_diagram.content,
-        ReviewFigureContent::ParagraphRange
+        ReviewFigureContent::ParagraphRange { .. }
     ));
     assert_eq!(entry.figure_ids[0], captioned_diagram.id);
     assert_eq!(entry.figure_ids[1], diagram.id);
@@ -1076,27 +1080,38 @@ fn every_demo_retelling_map_has_a_full_image() -> Result<()> {
         collect_groups(&review.groups, &mut groups);
         let retelling_groups = groups
             .into_iter()
-            .filter(|group| group.title == "信息转述")
+            .filter(|group| group.is_information_retelling())
             .collect::<Vec<_>>();
-        let rendered = if retelling_groups.is_empty() {
-            None
-        } else {
-            Some(crate::source::parse(
-                &path,
-                name.clone(),
-                SourceFormat::Docx,
-            )?)
-        };
-        if let (Some(directory), Some(rendered)) = (&dump_directory, &rendered) {
-            if let Some(pages) = &rendered.pages {
-                for (index, page) in pages.pages.iter().enumerate() {
-                    std::fs::write(
-                        directory.join(format!("{name}-page-{}.png", index + 1)),
-                        page,
-                    )?;
-                }
+        if retelling_groups.is_empty() {
+            continue;
+        }
+        let rendered = crate::source::parse(&path, name.clone(), SourceFormat::Docx)?;
+        if let (Some(directory), Some(pages)) = (&dump_directory, &rendered.pages) {
+            for (index, page) in pages.pages.iter().enumerate() {
+                std::fs::write(
+                    directory.join(format!("{name}-page-{}.png", index + 1)),
+                    page,
+                )?;
             }
         }
+        let directory = tempfile::tempdir()?;
+        let store = crate::store::Store::open(directory.path().to_owned())?;
+        let job = wordtts_protocol::Job {
+            id: uuid::Uuid::now_v7(),
+            created_at: 0,
+            version: 1,
+            stage: wordtts_protocol::Stage::Draft,
+            archived: false,
+            manuscript: rendered.manuscript,
+            settings: Default::default(),
+            voice_snapshot: Vec::new(),
+            generation: 0,
+            generation_paused: false,
+            generation_stopped: false,
+            audio: Vec::new(),
+            error: None,
+        };
+        store.create(&job, rendered.images, rendered.pages, None)?;
         for group in retelling_groups {
             for entry in &group.entries {
                 let has_reading_cue = entry.materials.iter().any(|material| {
@@ -1114,39 +1129,34 @@ fn every_demo_retelling_map_has_a_full_image() -> Result<()> {
                     .collect::<Vec<_>>();
                 let map = referenced
                     .iter()
-                    .find(|figure| !matches!(&figure.content, ReviewFigureContent::ParagraphRange))
-                    .context("信息转述题缺少思维导图 figure")?;
+                    .find(|figure| match &figure.content {
+                        ReviewFigureContent::ParagraphRange { points } => !points.is_empty(),
+                        _ => true,
+                    })
+                    .with_context(|| format!("{name} 的信息转述题缺少导图或文字要点"))?;
                 if has_reading_cue {
                     let prompt = referenced
                         .iter()
                         .find(|figure| {
-                            matches!(&figure.content, ReviewFigureContent::ParagraphRange)
+                            matches!(&figure.content, ReviewFigureContent::ParagraphRange { points } if points.is_empty())
                         })
                         .context("带阅图提示的试卷缺少提示语区域")?;
                     anyhow::ensure!(prompt.id != map.id, "提示语和思维导图不能引用同一图块");
                 }
-                let assets = rendered
-                    .as_ref()
-                    .map(|parsed| &parsed.images)
-                    .unwrap_or(&docx.images);
-                let asset = assets
-                    .iter()
-                    .find(|image| image.id == map.id)
-                    .with_context(|| format!("{name} 的思维导图没有生成可上传图片"))?;
-                if matches!(&map.content, ReviewFigureContent::Diagram { .. }) {
-                    anyhow::ensure!(
-                        asset.format.extension() == ReviewImageFormat::Png.extension(),
-                        "{name} 的矢量思维导图应输出 PNG"
-                    );
-                }
-                let decoded = image::load_from_memory(&asset.bytes)
-                    .with_context(|| format!("{name} 的思维导图 PNG 无法解码"))?
+                let asset = match &map.content {
+                    ReviewFigureContent::ParagraphRange { .. } => {
+                        crate::system_input::review_figure_path(&store, &job, map.id)?
+                    }
+                    ReviewFigureContent::Image { format } => {
+                        store.review_image_path(job.id, map.id, *format)
+                    }
+                    _ => store.review_image_path(job.id, map.id, ReviewImageFormat::Png),
+                };
+                let decoded = image::open(&asset)
+                    .with_context(|| format!("{name} 的阅读材料配图无法解码"))?
                     .into_rgba8();
                 if let Some(directory) = &dump_directory {
-                    std::fs::write(
-                        directory.join(format!("{name}-{}.png", map.id)),
-                        &asset.bytes,
-                    )?;
+                    decoded.save(directory.join(format!("{name}-{}.png", map.id)))?;
                 }
                 if matches!(&map.content, ReviewFigureContent::Diagram { .. }) {
                     anyhow::ensure!(
@@ -1156,12 +1166,15 @@ fn every_demo_retelling_map_has_a_full_image() -> Result<()> {
                         decoded.width(),
                         decoded.height()
                     );
-                    let visible = decoded
-                        .pixels()
-                        .filter(|pixel| pixel.0[0] != 255 || pixel.0[1] != 255 || pixel.0[2] != 255)
-                        .count();
-                    anyhow::ensure!(visible > 100, "{name} 的思维导图截图没有可见图形或文字");
                 }
+                if matches!(&map.content, ReviewFigureContent::ParagraphRange { .. }) {
+                    assert_eq!(decoded.dimensions(), (1800, 800), "{name}");
+                }
+                let visible = decoded
+                    .pixels()
+                    .filter(|pixel| pixel.0[..3].iter().any(|color| *color < 245))
+                    .count();
+                anyhow::ensure!(visible > 100, "{name} 的阅读材料配图没有可见图形或文字");
                 checked.push(name.clone());
             }
         }

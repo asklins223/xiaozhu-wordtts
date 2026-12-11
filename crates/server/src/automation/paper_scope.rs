@@ -115,8 +115,14 @@ pub(super) fn region<'a>(job: &'a Job, options: &PaperOptions) -> Region<'a> {
             values.push(value);
             continue;
         }
+        let mut previous_record = None;
         let stated = clauses(line)
-            .filter_map(prose_region)
+            .filter_map(|clause| {
+                let region =
+                    prose_region(clause).or_else(|| recorded_region(previous_record?, clause));
+                previous_record = authoritative_record(clause);
+                region
+            })
             .filter(|region| exact_city(region, options))
             .collect::<Vec<_>>();
         if !stated.is_empty() && uncertain(line) {
@@ -141,6 +147,14 @@ fn prose_region(clause: &str) -> Option<&str> {
             r"(?P<value>[\p{Han}\s]+)$",
         )).unwrap()
     });
+    static REGISTERED_SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:收卷|录入|考试)(?:登记(?:表|单)?|安排(?:表)?|通知(?:单)?)",
+            r"\s*(?:已)?(?:写明|注明|标明|确认|登记)\s*(?P<value>[\p{Han}\s]+?)\s*",
+            r"(?:作为|为|是)\s*(?:实际)?(?:考试城市|考试市|考区|考试地区|录入地区|适用城市)$",
+        ))
+        .unwrap()
+    });
     let clause = clause
         .split_once([':', '：'])
         .filter(|(source, _)| {
@@ -150,7 +164,29 @@ fn prose_region(clause: &str) -> Option<&str> {
                 .any(|label| source.starts_with(label))
         })
         .map_or(clause, |(_, value)| value.trim());
-    Some(SCOPE.captures(clause)?.name("value")?.as_str().trim())
+    let captures = SCOPE
+        .captures(clause)
+        .or_else(|| REGISTERED_SCOPE.captures(clause))?;
+    Some(captures.name("value")?.as_str().trim())
+}
+
+fn authoritative_record(clause: &str) -> Option<&str> {
+    static AUTHORITY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:本|该)(?:卷|套|稿|试卷)(?:的)?\s*(?:启用地点|考试地区|录入地区|考区|实际考试市)",
+            r"\s*以\s*(?P<record>校对页|录入单|考试安排表|收卷登记表|封面)\s*为准$",
+        ))
+        .unwrap()
+    });
+    Some(AUTHORITY.captures(clause)?.name("record")?.as_str())
+}
+
+fn recorded_region<'a>(record: &str, clause: &'a str) -> Option<&'a str> {
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:填写(?:的是|为)?|填(?:的是|为)?|写(?:着|的是|明|为)?|注明(?:为)?|登记(?:为)?|[:：])\s*(?P<value>.+)$").unwrap()
+    });
+    let rest = clause.strip_prefix(record)?;
+    Some(FIELD.captures(rest)?.name("value")?.as_str().trim())
 }
 
 fn exact_city(value: &str, options: &PaperOptions) -> bool {
@@ -160,10 +196,17 @@ fn exact_city(value: &str, options: &PaperOptions) -> bool {
             .strip_prefix(&province.choice.label)
             .filter(|suffix| !suffix.is_empty())
             .unwrap_or(&value);
-        province
-            .cities
-            .iter()
-            .any(|city| city_value == city.choice.label)
+        province.cities.iter().any(|city| {
+            city_value
+                .strip_prefix(&city.choice.label)
+                .is_some_and(|suffix| {
+                    suffix.is_empty()
+                        || city
+                            .districts
+                            .iter()
+                            .any(|district| district.label == suffix)
+                })
+        })
     })
 }
 

@@ -42,6 +42,23 @@ impl Evidence {
     }
 }
 
+pub(super) fn collective(name: &str) -> bool {
+    matches!(
+        wordtts_protocol::speaker_key(name).as_str(),
+        "class"
+            | "the class"
+            | "whole class"
+            | "all students"
+            | "everyone"
+            | "all"
+            | "全班"
+            | "全班同学"
+            | "全体学生"
+            | "众人"
+            | "齐声"
+    )
+}
+
 pub(super) fn label(name: &str) -> Option<VoiceRole> {
     let name = name.trim();
     let first = name.split_whitespace().next()?.trim_end_matches('.');

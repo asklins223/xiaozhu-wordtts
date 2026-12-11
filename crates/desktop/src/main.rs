@@ -52,9 +52,9 @@ actions!(wordtts, [TabNext, TabPrevious, OpenDocument, CloseWindow]);
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SettingsTab {
     General,
-    Version,
     Extensions,
     Data,
+    Version,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -123,11 +123,9 @@ struct Desktop {
     history: HistoryView,
     collection: Option<wordtts_protocol::CollectionStatus>,
     collection_busy: bool,
-    extensions: Option<wordtts_protocol::ExtensionsStatus>,
+    extension_settings: app::ExtensionSettings,
     settings_tab: SettingsTab,
     settings_scroll: gpui::ScrollHandle,
-    settings_resource_request: bool,
-    settings_resource_error: Option<String>,
     settings_data_loading: bool,
     settings_data_error: Option<String>,
     busy: Option<&'static str>,
@@ -195,11 +193,9 @@ impl Desktop {
             history: HistoryView::default(),
             collection: None,
             collection_busy: false,
-            extensions: None,
+            extension_settings: app::ExtensionSettings::default(),
             settings_tab: SettingsTab::General,
             settings_scroll: gpui::ScrollHandle::new(),
-            settings_resource_request: false,
-            settings_resource_error: None,
             settings_data_loading: false,
             settings_data_error: None,
             busy: None,
@@ -477,69 +473,6 @@ impl Desktop {
             SettingsTab::Data => self.load_collection(cx),
             _ => {}
         }
-        cx.notify();
-    }
-
-    pub(crate) fn load_extensions(&mut self, cx: &mut Context<Self>) {
-        self.change_extensions(cx, |client| client.extensions());
-    }
-
-    fn clear_voice_cache(&mut self, cx: &mut Context<Self>) {
-        self.stop_voice_preview();
-        self.voice_ui.clear_avatars();
-        if let Some(client) = self.client.clone() {
-            if let Err(error) = client.clear_local_voice_cache() {
-                eprintln!("清理本机音色缓存失败：{error:#}");
-            }
-        }
-        self.change_extensions(cx, |client| client.clear_voice_cache());
-    }
-
-    pub(crate) fn install_asr_extension(&mut self, cx: &mut Context<Self>) {
-        self.change_extensions(cx, |client| client.install_asr_extension());
-    }
-
-    fn change_extensions(
-        &mut self,
-        cx: &mut Context<Self>,
-        work: impl FnOnce(Client) -> anyhow::Result<wordtts_protocol::ExtensionsStatus> + Send + 'static,
-    ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if self.settings_resource_request {
-            return;
-        }
-        self.settings_resource_request = true;
-        self.settings_resource_error = None;
-        Self::request(
-            cx,
-            move || work(client),
-            |this, result, cx| {
-                this.settings_resource_request = false;
-                match result {
-                    Ok(status) => {
-                        let busy = status.asr.busy;
-                        this.extensions = Some(status);
-                        if busy {
-                            let background = cx.background_executor().clone();
-                            cx.spawn(async move |this, cx| {
-                                background.timer(Duration::from_secs(1)).await;
-                                let _ = this.update(cx, |this, cx| {
-                                    if this.overlay == Some(Overlay::Settings)
-                                        && this.settings_tab == SettingsTab::Extensions
-                                    {
-                                        this.load_extensions(cx);
-                                    }
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                    Err(error) => this.settings_resource_error = Some(error.to_string()),
-                }
-            },
-        );
         cx.notify();
     }
 

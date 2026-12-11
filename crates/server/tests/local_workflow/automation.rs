@@ -895,7 +895,12 @@ fn review_reuses_the_decision_on_apply() -> Result<()> {
     fs::write(cache, serde_json::to_vec(&catalog)?)?;
     server.restart()?;
     import_test_model(&server)?;
-    let job = server.import("人教九上课文跟读U1.docx")?;
+    let dialogue = textbook_docx_with_paragraphs(&[
+        "段落跟读",
+        "Mr Yan: Welcome to our school.",
+        "Reporter: How many students are here?",
+    ])?;
+    let job = server.import_bytes(DOCX, &dialogue)?;
     let route = format!("/jobs/{}/workflow/review", job.id);
     let request = AutomationReviewRequest {
         expected_version: job.version,

@@ -780,7 +780,7 @@ fn source_block_label(block: SourceBlock<'_>) -> String {
             ReviewFigureContent::Image { .. } | ReviewFigureContent::Unavailable => "配图".into(),
             ReviewFigureContent::Table { .. } => "表格".into(),
             ReviewFigureContent::Diagram { .. } => "图示".into(),
-            ReviewFigureContent::ParagraphRange => "转述提示图".into(),
+            ReviewFigureContent::ParagraphRange { .. } => "转述提示图".into(),
         },
         SourceBlock::Row(row) => format!("{} · 第 {} 行", row.sheet, row.number),
     }

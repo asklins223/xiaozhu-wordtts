@@ -6,8 +6,8 @@ use chrono::Datelike;
 use regex::Regex;
 use wordtts_protocol::{
     EntryKind, Job, PaperCategory, PaperChoice, PaperConfig, PaperOptions, PaperTemplateCatalog,
-    SystemInputConfig, TextbookCatalog, TextbookCatalogPath, textbook_lesson_key,
-    textbook_unit_key,
+    SystemInputConfig, TextbookCatalog, TextbookCatalogPath, TextbookClassification,
+    TextbookConfig, TextbookUnitScope, textbook_lesson_key, textbook_unit_key,
 };
 
 use super::{Answer, Candidate, Catalog, Decider, Decision, Task, key};
@@ -21,6 +21,7 @@ mod paper_region;
 pub(in crate::automation) mod paper_template;
 #[cfg(test)]
 mod tests;
+mod textbook_titles;
 
 pub(in crate::automation) struct InputSuggestion {
     pub config: SystemInputConfig,
@@ -526,26 +527,15 @@ pub(in crate::automation) fn textbook(
 ) -> Result<InputSuggestion> {
     let draft_from_source =
         system_input::textbook_draft(job).map_err(|error| anyhow::anyhow!(error))?;
-    let mut config = draft_from_source.config;
+    let source_version = match (catalog, bilingual, &draft_from_source.unit_scope) {
+        (Some(catalog), Some(_), TextbookUnitScope::Shared) => {
+            source_chapter_edition(&draft_from_source.config, catalog)
+        }
+        _ => None,
+    };
+    let source_book = draft_from_source.config.classification.clone();
+    let mut config = draft_from_source.config.clone();
     let mut edited_lessons = BTreeSet::new();
-    for record in &mut config.units {
-        let name = key(&record.name_zh);
-        if matches!(
-            name.as_str(),
-            "课文" | "句子跟读" | "段落跟读" | "语篇跟读" | "对话跟读"
-        ) || ["语篇", "段落"].iter().any(|prefix| {
-            name.strip_prefix(prefix)
-                .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
-        }) || !record.name_zh.chars().any(chinese_char)
-        {
-            // 旧版会把英文课时或文章标题直接填进中文名。中文名里没有中文时
-            // 交给乐学已发布的双语课名补全，补不到再让用户确认。
-            record.name_zh.clear();
-        }
-        if textbook_lesson_key(&record.name_en) == textbook_lesson_key(&record.lesson) {
-            record.name_en.clear();
-        }
-    }
     if let Some(SystemInputConfig::Textbook(previous)) = draft {
         config.classification = previous.classification;
         for record in &mut config.units {
@@ -559,8 +549,14 @@ pub(in crate::automation) fn textbook(
                 {
                     edited_lessons.insert(record.unit_id.clone());
                 }
-                record.name_zh.clone_from(&previous.name_zh);
-                record.name_en.clone_from(&previous.name_en);
+                // The review baseline has no catalog. Show what is actually
+                // saved there so source names can be selected as suggestions.
+                if catalog.is_none() || !previous.name_zh.trim().is_empty() {
+                    record.name_zh.clone_from(&previous.name_zh);
+                }
+                if catalog.is_none() || !previous.name_en.trim().is_empty() {
+                    record.name_en.clone_from(&previous.name_en);
+                }
                 record.lesson.clone_from(&previous.lesson);
                 if previous.classification.is_some() {
                     record.classification.clone_from(&previous.classification);
@@ -573,7 +569,7 @@ pub(in crate::automation) fn textbook(
     let mut refresh_catalog = catalog.is_none();
     if let Some(catalog) = catalog {
         let levels = ["version", "stage", "grade", "volume", "unit", "lesson"];
-        for record in &mut config.units {
+        for (index, record) in config.units.iter_mut().enumerate() {
             let mut book = record
                 .classification
                 .clone()
@@ -589,6 +585,16 @@ pub(in crate::automation) fn textbook(
                     field.clone_from(common);
                 }
             }
+            // A published alias can borrow the edition supported by the other
+            // chapters of this same source unit. Keep manual scopes independent.
+            let anchored_version =
+                source_version.filter(|_| book == source_book && !record.lesson.trim().is_empty());
+            let scope: Vec<_> = catalog
+                .paths
+                .iter()
+                .map(path_choices)
+                .filter(|path| matches_book(&book, path))
+                .collect();
             let mut values = [
                 &mut book.version,
                 &mut book.stage,
@@ -598,23 +604,6 @@ pub(in crate::automation) fn textbook(
                 &mut record.lesson,
             ];
             // A known later value helps disambiguate an earlier empty field.
-            let scope: Vec<_> = catalog
-                .paths
-                .iter()
-                .map(path_choices)
-                .filter(|path| {
-                    values[..5]
-                        .iter()
-                        .zip(path)
-                        .enumerate()
-                        .all(|(position, (value, item))| {
-                            value.trim().is_empty()
-                                || item.is_some_and(|(_, label)| {
-                                    textbook_key(position, label) == textbook_key(position, value)
-                                })
-                        })
-                })
-                .collect();
             let lesson = textbook_lesson_key(values[5]);
             let mut paths: Vec<_> = scope
                 .iter()
@@ -626,19 +615,27 @@ pub(in crate::automation) fn textbook(
                 .collect();
             let mut catalog_lesson = None;
             if let Some(titles) = bilingual
-                && values[..5].iter().all(|value| !value.trim().is_empty())
+                && (anchored_version.is_some()
+                    || values[..5].iter().all(|value| !value.trim().is_empty()))
                 && !edited_lessons.contains(&record.unit_id)
                 && (paths.is_empty() || (lesson.is_empty() && paths.len() > 1))
             {
-                let supported =
-                    documented_lessons(titles, &scope, values[5], &record.name_zh, &record.name_en);
+                let supported: Vec<_> =
+                    documented_lessons(titles, &scope, values[5], &record.name_zh, &record.name_en)
+                        .into_iter()
+                        .filter(|path| {
+                            anchored_version
+                                .is_none_or(|version| path[0].is_some_and(|(id, _)| id == version))
+                        })
+                        .collect();
                 if let [path] = supported.as_slice()
                     && let Some((_, label)) = path[5]
                 {
                     *values[5] = label.into();
                     catalog_lesson = Some("乐学同教材单元的已发布课文");
                 }
-                if !supported.is_empty() {
+                if catalog_lesson.is_some() || (anchored_version.is_none() && !supported.is_empty())
+                {
                     paths = supported;
                 }
             }
@@ -701,25 +698,37 @@ pub(in crate::automation) fn textbook(
             if record.classification.is_some() || book != config.classification {
                 record.classification = Some(book);
             }
-            if let (Some(bilingual), [path]) = (bilingual, paths.as_slice())
-                && let Some(title) = bilingual.complete_title(
-                    path.map(|choice| choice.map(|(id, _)| id)),
-                    &record.name_zh,
-                    &record.name_en,
-                )
-            {
-                let (field, value) = if record.name_zh.trim().is_empty() {
-                    ("name_zh", &mut record.name_zh)
-                } else {
-                    ("name_en", &mut record.name_en)
-                };
-                *value = title.into();
-                decisions.push(Decision::rank(
-                    format!("textbook.{}.{field}", record.unit_id),
-                    Catalog::Textbook,
-                    vec![Candidate::new(title, title, 100)],
-                    "乐学同教材、单元和课时的双语课名",
-                ));
+            if let (Some(bilingual), [path]) = (bilingual, paths.as_slice()) {
+                let scope = path.map(|choice| choice.map(|(id, _)| id));
+                let source = &draft_from_source.config.units[index];
+                let placement_from_source =
+                    matches_book(source.classification.as_ref().unwrap_or(&source_book), path)
+                        && (textbook_lesson_key(&source.lesson)
+                            == textbook_lesson_key(&record.lesson)
+                            || bilingual.documents_heading(scope, &source.lesson));
+                let names = textbook_titles::suggest(
+                    bilingual,
+                    scope,
+                    job,
+                    &draft_from_source,
+                    index,
+                    record,
+                    placement_from_source,
+                );
+                for (field, value, title) in [
+                    ("name_zh", &mut record.name_zh, names.chinese),
+                    ("name_en", &mut record.name_en, names.english),
+                ] {
+                    if let Some(title) = title {
+                        *value = title.into();
+                        decisions.push(Decision::rank(
+                            format!("textbook.{}.{field}", record.unit_id),
+                            Catalog::Textbook,
+                            vec![Candidate::new(title, title, 100)],
+                            "原文及乐学同教材、单元和课时的已发布课名",
+                        ));
+                    }
+                }
             }
             if record.name_zh.trim().is_empty() || record.name_en.trim().is_empty() {
                 waiting.get_or_insert_with(|| "请补全课文的中英文名称".into());
@@ -735,6 +744,72 @@ pub(in crate::automation) fn textbook(
 }
 
 type PathChoices<'a> = [Option<(&'a str, &'a str)>; 6];
+
+fn matches_book(book: &TextbookClassification, path: &PathChoices<'_>) -> bool {
+    [
+        &book.version,
+        &book.stage,
+        &book.grade,
+        &book.volume,
+        &book.unit,
+    ]
+    .into_iter()
+    .zip(path)
+    .enumerate()
+    .all(|(position, (value, item))| {
+        value.trim().is_empty()
+            || item.is_some_and(|(_, label)| {
+                textbook_key(position, label) == textbook_key(position, value)
+            })
+    })
+}
+
+fn source_chapter_edition<'a>(
+    config: &TextbookConfig,
+    catalog: &'a TextbookCatalog,
+) -> Option<&'a str> {
+    let book = &config.classification;
+    if !book.version.trim().is_empty()
+        || [&book.stage, &book.grade, &book.volume, &book.unit]
+            .iter()
+            .any(|value| value.trim().is_empty())
+    {
+        return None;
+    }
+    let lessons: BTreeSet<_> = config
+        .units
+        .iter()
+        .map(|record| textbook_lesson_key(&record.lesson))
+        .filter(|lesson| !lesson.is_empty())
+        .collect();
+    if lessons.len() < 2 {
+        return None;
+    }
+    let scope: Vec<_> = catalog
+        .paths
+        .iter()
+        .map(path_choices)
+        .filter(|path| matches_book(book, path))
+        .collect();
+    // Unknown aliases are checked against the title index afterwards. Matching
+    // chapters must all agree on the edition before an alias can inherit it.
+    let mut editions = lessons.iter().filter_map(|lesson| {
+        let matching: BTreeSet<_> = scope
+            .iter()
+            .filter(|path| path[5].is_some_and(|(_, label)| textbook_lesson_key(label) == *lesson))
+            .filter_map(|path| path[0].map(|(id, _)| id))
+            .collect();
+        (!matching.is_empty()).then_some(matching)
+    });
+    let mut compatible = editions.next()?;
+    for matches in editions {
+        compatible.retain(|edition| matches.contains(edition));
+    }
+    compatible
+        .first()
+        .copied()
+        .filter(|_| compatible.len() == 1)
+}
 
 fn documented_lessons<'a>(
     titles: &BilingualTitles,
@@ -764,10 +839,6 @@ fn textbook_key(position: usize, value: &str) -> String {
         5 => textbook_lesson_key(value),
         _ => key(value),
     }
-}
-
-fn chinese_char(character: char) -> bool {
-    ('\u{3400}'..='\u{9fff}').contains(&character)
 }
 
 fn path_choices(path: &TextbookCatalogPath) -> PathChoices<'_> {

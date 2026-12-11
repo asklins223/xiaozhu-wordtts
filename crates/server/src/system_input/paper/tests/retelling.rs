@@ -346,7 +346,7 @@ fn retelling_uploads_map_before_filling_wait_prompt_and_answers() -> Result<()> 
                 first: 110,
                 last: 111,
             },
-            content: ReviewFigureContent::ParagraphRange,
+            content: ReviewFigureContent::ParagraphRange { points: Vec::new() },
         },
     ];
     let preceding_questions = ReviewGroup {

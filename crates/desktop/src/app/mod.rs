@@ -1,4 +1,5 @@
 pub(crate) mod config_clipboard;
+mod extensions;
 mod history;
 pub(crate) mod workflow;
 
@@ -9,6 +10,9 @@ use std::time::Instant;
 use gpui::Window;
 use wordtts_protocol::JobProgress;
 
+pub(crate) use extensions::{
+    ExtensionRequest, ExtensionSettings, ModelImportOutcome, ModelImportStep,
+};
 pub(crate) use history::{HistoryChoice, HistoryView};
 
 #[derive(Clone, Copy, Eq, PartialEq)]

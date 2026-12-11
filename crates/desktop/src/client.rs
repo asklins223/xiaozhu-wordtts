@@ -23,6 +23,9 @@ use wordtts_protocol::{
 };
 
 mod avatar;
+mod model_import;
+
+pub(crate) use model_import::{ModelImportProgress, ModelTransfer};
 
 #[derive(Clone)]
 pub struct Client {
@@ -483,29 +486,6 @@ impl Client {
         request: &wordtts_protocol::AutomationVoiceChoiceRequest,
     ) -> Result<()> {
         self.post(&format!("/jobs/{id}/workflow/voice-choice"), request)
-    }
-
-    pub(crate) fn import_automation_model(
-        &self,
-        path: &Path,
-        slot: wordtts_protocol::AutomationModelKind,
-    ) -> Result<wordtts_protocol::ExtensionsStatus> {
-        let file = File::open(path).context("无法读取模型文件")?;
-        let size = file.metadata().context("无法读取模型文件")?.len();
-        let limit = wordtts_protocol::MAX_AUTOMATION_MODEL_BYTES as u64;
-        ensure!(size > 0 && size <= limit, "请选择有效的本机模型文件");
-        let (url, authorization) = self.target(&format!(
-            "/extensions/automation-model/import/{}",
-            slot.path_segment()
-        ));
-        let response = self
-            .agent
-            .post(url)
-            .header(header::AUTHORIZATION, authorization)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .send(file)
-            .context("无法导入本机模型")?;
-        read_json(response)
     }
 
     pub(crate) fn automation(&self, id: Uuid) -> Result<AutomationAssessment> {

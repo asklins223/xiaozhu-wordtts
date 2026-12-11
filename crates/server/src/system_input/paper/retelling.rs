@@ -1,7 +1,9 @@
 //! 信息转述把听力原文、指导语、配图与题干放在不同页面区域。
 
 use anyhow::{Context, Result, ensure};
-use wordtts_protocol::{Job, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, Segment};
+use wordtts_protocol::{
+    Job, RetellingCue, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, Segment,
+};
 
 use super::super::pacing::{self, Beat};
 use super::{
@@ -20,7 +22,7 @@ const GUIDANCE_PLAYS: &str = "题目指导文字播放次数(次)";
 const WAIT_TIME: &str = "等待时长(秒)";
 
 pub(super) fn applies(section: &ReviewGroup) -> bool {
-    matches!(section.title.as_str(), "信息转述" | "询问信息")
+    section.is_information_retelling() || section.title == "询问信息"
 }
 
 pub(super) fn fill(
@@ -49,7 +51,7 @@ fn visit(
     record: &ReviewGroup,
     group: &ReviewGroup,
 ) -> Result<()> {
-    let retelling = group.title == "信息转述";
+    let retelling = group.is_information_retelling();
     if retelling {
         ensure!(group.entries.len() == 1, "信息转述模板只能录入一题");
     }
@@ -384,23 +386,25 @@ fn material_control(segment: &Segment, cue: bool, card: &str) -> Result<Control>
     }
     let filename = segment.filename_stem.as_deref().context("指导语缺少分类")?;
     let (kind, _) = filename.rsplit_once('-').context("指导语缺少分类")?;
+    let cue = RetellingCue::from_filename_prefix(kind)
+        .with_context(|| format!("无法定位「{kind}」的录入字段"))?;
     control.text_label = Some(GUIDANCE);
     control.audio_label = GUIDANCE_AUDIO;
     control.plays_label = GUIDANCE_PLAYS;
     control.default_plays = Some(1);
-    control.scope = match kind {
-        "信息转述题目指导文字" | "询问信息题目指导文字" => {
+    control.scope = match cue {
+        RetellingCue::Directions | RetellingCue::AskingDirections => {
             guidance_scope(&page_scope(1), None)
         }
-        "信息转述播放指导文字" | "信息转述阅图指导文字" => {
+        RetellingCue::PlaybackDirections | RetellingCue::ReadingDirections => {
             guidance_scope(&recording_page, Some(false))
         }
-        "信息转述准备指导文字" => {
+        RetellingCue::PrepareRetelling => {
             control.wait =
                 duration(&segment.text).map(|seconds| (wait_input(&recording_page, true), seconds));
             guidance_scope(&recording_page, Some(true))
         }
-        "信息转述阅图提示" => {
+        RetellingCue::ReadPoints => {
             control.text_label = None;
             control.audio_label = "图片音频";
             control.plays_label = "图片音频播放次数(次)";
@@ -410,16 +414,15 @@ fn material_control(segment: &Segment, cue: bool, card: &str) -> Result<Control>
             control.wait_text = Some(labeled_input_in_scope(&first_page, &["等待提示文本"]));
             first_page
         }
-        "信息转述题干" => {
+        RetellingCue::Starter => {
             control.text_label = Some(GUIDANCE);
             control.audio_label = GUIDANCE_AUDIO;
             control.plays_label = GUIDANCE_PLAYS;
             guidance_scope(&page_scope(3), None)
         }
-        "询问信息准备指导文字" => {
+        RetellingCue::PrepareQuestion => {
             guidance_scope(&format!("({card})?.closest('.rightMiddleContent')"), None)
         }
-        _ => anyhow::bail!("无法定位「{kind}」的录入字段"),
     };
     Ok(control)
 }
@@ -588,11 +591,7 @@ fn retelling_reading_cue<'a>(entry: &ReviewEntry, job: &'a Job) -> Option<&'a Se
             .segments
             .iter()
             .find(|segment| segment.id == material.segment_id)?;
-        segment
-            .filename_stem
-            .as_deref()
-            .is_some_and(|stem| stem.starts_with("信息转述阅图提示-"))
-            .then_some(segment)
+        (RetellingCue::from_segment(segment) == Some(RetellingCue::ReadPoints)).then_some(segment)
     })
 }
 
@@ -604,7 +603,7 @@ fn retelling_images(entry: &ReviewEntry, figures: &[ReviewFigure]) -> Option<Ret
         .collect::<Vec<_>>();
     let paragraph_ranges = referenced
         .iter()
-        .filter(|figure| matches!(&figure.content, ReviewFigureContent::ParagraphRange))
+        .filter(|figure| matches!(&figure.content, ReviewFigureContent::ParagraphRange { .. }))
         .collect::<Vec<_>>();
     if let Some((prompt, mind_map)) = paragraph_ranges.iter().find_map(|prompt| {
         paragraph_ranges
@@ -625,10 +624,10 @@ fn retelling_images(entry: &ReviewEntry, figures: &[ReviewFigure]) -> Option<Ret
     }
     let mind_map = referenced
         .iter()
-        .find(|figure| !matches!(&figure.content, ReviewFigureContent::ParagraphRange))?;
+        .find(|figure| !matches!(&figure.content, ReviewFigureContent::ParagraphRange { .. }))?;
     let prompt = referenced
         .iter()
-        .find(|figure| matches!(&figure.content, ReviewFigureContent::ParagraphRange))
+        .find(|figure| matches!(&figure.content, ReviewFigureContent::ParagraphRange { .. }))
         .or_else(|| {
             referenced
                 .iter()
@@ -659,7 +658,7 @@ pub(in crate::system_input) fn preview_figure_path(
         ReviewFigureContent::Diagram { .. } => {
             super::figure_path(store, job, figure_id, true, None, None)
         }
-        ReviewFigureContent::ParagraphRange => {
+        ReviewFigureContent::ParagraphRange { .. } => {
             let entry = all_entries(&review.groups)
                 .into_iter()
                 .find(|entry| entry.figure_ids.contains(&figure_id))
@@ -800,7 +799,7 @@ mod tests {
             ReviewFigure {
                 id: 2,
                 source: SourceSpan { first: 9, last: 12 },
-                content: ReviewFigureContent::ParagraphRange,
+                content: ReviewFigureContent::ParagraphRange { points: Vec::new() },
             },
         ];
 
@@ -824,7 +823,7 @@ mod tests {
             ReviewFigure {
                 id: 1,
                 source: SourceSpan { first: 9, last: 15 },
-                content: ReviewFigureContent::ParagraphRange,
+                content: ReviewFigureContent::ParagraphRange { points: Vec::new() },
             },
             ReviewFigure {
                 id: 2,
@@ -832,7 +831,7 @@ mod tests {
                     first: 10,
                     last: 15,
                 },
-                content: ReviewFigureContent::ParagraphRange,
+                content: ReviewFigureContent::ParagraphRange { points: Vec::new() },
             },
         ];
 

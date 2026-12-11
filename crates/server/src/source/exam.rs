@@ -21,6 +21,7 @@ use answers::{
     answer_lines, numbered_answers, reference_answers, scoring_annotation, scoring_fields,
 };
 use headings::{headings, is_major_boundary, section, split_markers};
+pub(crate) use information::retelling_has_reading_stage;
 use information::{info_acquisition, info_retelling_ask};
 use record_retelling::record_retelling;
 
@@ -230,7 +231,7 @@ pub(super) fn parse(
             .filter_map(|(entry, _)| entry.number)
             .filter(|number| !seen.insert(*number))
             .collect();
-        for (entry, expects_recording) in &mut entries {
+        for (entry, expectations) in &mut entries {
             next_id += 1;
             entry.id = next_id;
             let label = entry
@@ -240,7 +241,10 @@ pub(super) fn parse(
                 && matches!(entry.prompt.as_str(), prompt if prompt.starts_with("外网") || prompt.starts_with("教材"));
             if entry.inferred_number {
                 issue(&mut issues, entry, format!("{label}题号由相邻编号推断"));
-            } else if entry.number.is_none() && !specialized_material {
+            } else if expectations.requires_number
+                && entry.number.is_none()
+                && !specialized_material
+            {
                 issue(&mut issues, entry, String::from("这道题缺少题号"));
             } else if entry
                 .number
@@ -248,7 +252,7 @@ pub(super) fn parse(
             {
                 issue(&mut issues, entry, format!("{label}有重复编号"));
             }
-            if *expects_recording
+            if expectations.requires_recording
                 && entry
                     .materials
                     .iter()
@@ -329,20 +333,27 @@ fn issue(issues: &mut Vec<ReviewIssue>, entry: &ReviewEntry, message: String) {
     });
 }
 
-fn collect_entries<'a>(group: &'a mut ReviewGroup, entries: &mut Vec<(&'a mut ReviewEntry, bool)>) {
-    let expects_recording = group.title != "询问信息";
-    entries.extend(
-        group
-            .entries
-            .iter_mut()
-            .map(|entry| (entry, expects_recording)),
-    );
+#[derive(Clone, Copy)]
+struct EntryExpectations {
+    requires_number: bool,
+    requires_recording: bool,
+}
+
+fn collect_entries<'a>(
+    group: &'a mut ReviewGroup,
+    entries: &mut Vec<(&'a mut ReviewEntry, EntryExpectations)>,
+) {
+    let expectations = EntryExpectations {
+        requires_number: !group.is_information_retelling() || group.entries.len() != 1,
+        requires_recording: group.title != "询问信息",
+    };
+    entries.extend(group.entries.iter_mut().map(|entry| (entry, expectations)));
     for group in &mut group.groups {
         collect_entries(group, entries);
     }
 }
 
-fn infer_numbers(entries: &mut [(&mut ReviewEntry, bool)]) {
+fn infer_numbers(entries: &mut [(&mut ReviewEntry, EntryExpectations)]) {
     let mut previous: Option<(usize, u16)> = None;
     for index in 0..entries.len() {
         let Some(number) = entries[index].0.number else {

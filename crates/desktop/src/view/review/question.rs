@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{ColorExt, Context, Div, FontWeight, div, prelude::*, px};
-use wordtts_protocol::{Manuscript, ReviewEntry, ReviewMaterial, ReviewScoringField};
+use wordtts_protocol::{
+    Manuscript, ReviewEntry, ReviewGroup, ReviewMaterial, ReviewScoringField, Segment,
+};
 
 use crate::Desktop;
 use crate::components::motion::revealing;
@@ -10,6 +12,8 @@ use crate::review::ReviewModel;
 
 use super::reading::align_audio_parts;
 use super::{audio_line, row_with_disclosure};
+
+mod retelling;
 
 impl Desktop {
     pub(super) fn entry_detail(
@@ -20,9 +24,8 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let section = model
-            .group(&self.review.path)
-            .map_or("文稿", |group| group.title.as_str());
+        let group = model.group(&self.review.path);
+        let section = group.map_or("文稿", |group| group.title.as_str());
         let heading = entry.number.map_or_else(
             || {
                 if entry.prompt.starts_with("外网") || entry.prompt.starts_with("教材") {
@@ -33,17 +36,9 @@ impl Desktop {
             },
             |number| format!("第 {number} 题"),
         );
+        let retelling = group.is_some_and(ReviewGroup::is_information_retelling);
         let show_prompt =
             !entry.prompt.is_empty() && entry.prompt != heading && entry.prompt != section;
-        let manuscript = &self.job.as_ref().unwrap().manuscript;
-        let mut audio = QuestionAudio::from_entry(entry, manuscript, &self.review.segment_slots);
-        let reference_in_script = entry.answers.as_slice().first().is_some_and(|answer| {
-            entry.answers.len() == 1
-                && audio
-                    .recordings
-                    .iter()
-                    .any(|line| entry.answer_source == line.material.source && *answer == line.text)
-        });
         let original = entry
             .source
             .map(|source| self.source_button(source, "题目原文", palette, cx));
@@ -77,6 +72,18 @@ impl Desktop {
                     header.child(caption(metadata.join("  ·  "), palette.muted))
                 }),
         );
+        if retelling {
+            return body.child(self.retelling_content(model, entry, palette, cx));
+        }
+        let manuscript = &self.job.as_ref().unwrap().manuscript;
+        let mut audio = QuestionAudio::from_entry(entry, manuscript, &self.review.segment_slots);
+        let reference_in_script = entry.answers.as_slice().first().is_some_and(|answer| {
+            entry.answers.len() == 1
+                && audio
+                    .recordings
+                    .iter()
+                    .any(|line| entry.answer_source == line.material.source && *answer == line.text)
+        });
         if show_prompt || !audio.stem.is_empty() {
             let prompt = if audio.stem.is_empty() {
                 passage(entry.prompt.clone(), 18., 26.)
@@ -467,22 +474,12 @@ impl<'a> QuestionAudio<'a> {
         slots: &HashMap<u32, usize>,
     ) -> Self {
         let mut audio = Self::default();
-        let mut seen = HashSet::new();
         let prompt = entry
             .prompt
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        for material in &entry.materials {
-            if !seen.insert(material.segment_id) {
-                continue;
-            }
-            let Some(segment) = slots
-                .get(&material.segment_id)
-                .and_then(|slot| manuscript.segments.get(*slot))
-            else {
-                continue;
-            };
+        for (material, segment) in question_materials(entry, manuscript, slots) {
             let text = segment
                 .text
                 .split_whitespace()
@@ -514,4 +511,22 @@ impl<'a> QuestionAudio<'a> {
         }
         audio
     }
+}
+
+fn question_materials<'entry, 'data>(
+    entry: &'entry ReviewEntry,
+    manuscript: &'data Manuscript,
+    slots: &'data HashMap<u32, usize>,
+) -> impl Iterator<Item = (&'entry ReviewMaterial, &'data Segment)> {
+    let mut seen = HashSet::new();
+    entry.materials.iter().filter_map(move |material| {
+        let id = material.segment_id;
+        if !seen.insert(id) {
+            return None;
+        }
+        let segment = slots
+            .get(&id)
+            .and_then(|slot| manuscript.segments.get(*slot))?;
+        Some((material, segment))
+    })
 }

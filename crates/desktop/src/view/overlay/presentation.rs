@@ -1,8 +1,10 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Window};
+use gpui::{Context, Div, Pixels, Window, canvas, div, prelude::*, px};
 
-use crate::components::motion::Transition;
+use crate::components::motion::{Spring, Transition};
 use crate::{Desktop, Overlay};
 
 pub(in crate::view) struct LayerFrame {
@@ -17,6 +19,62 @@ pub(in crate::view) struct OverlayMotion {
     transition: Option<Transition>,
     scrim: Option<Transition>,
     closing: bool,
+    pub(super) settings_height: SettingsHeight,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SettingsHeight(Rc<Cell<Option<Spring>>>);
+
+impl SettingsHeight {
+    pub(super) fn fit(
+        &self,
+        body: Div,
+        max_height: Pixels,
+        animate: bool,
+        loading: bool,
+        now: Instant,
+    ) -> Div {
+        let height = self.height(animate, now);
+        let motion = self.clone();
+        let measurement = canvas(
+            move |bounds, window, _| {
+                if motion.measure(bounds.size.height, animate, loading, now) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+        div()
+            .flex()
+            .flex_col()
+            .max_h(max_height)
+            .overflow_hidden()
+            .when_some(height, |viewport, height| viewport.h(height))
+            // Measure the natural size independently of the animated clip.
+            .child(body.relative().flex_none().child(measurement))
+    }
+
+    fn height(&self, animate: bool, now: Instant) -> Option<Pixels> {
+        let spring = self.0.get().filter(|_| animate)?;
+        Some(px(spring.sample(now).0.max(0.)))
+    }
+
+    fn measure(&self, height: Pixels, animate: bool, loading: bool, now: Instant) -> bool {
+        let target = f32::from(height);
+        let mut spring = self
+            .0
+            .get()
+            .filter(|_| animate)
+            .unwrap_or_else(|| Spring::at(target, now));
+        if !loading {
+            spring.retarget(target, now);
+        }
+        self.0.set(Some(spring));
+        spring.sample(now).1
+    }
 }
 
 /// Nested dialogs reuse the same sheet, so they only settle its content instead of
@@ -32,6 +90,9 @@ impl OverlayMotion {
         immediate: bool,
     ) -> (f32, f32, bool) {
         if self.current != Some(overlay) {
+            if overlay == Overlay::Settings {
+                self.settings_height.0.set(None);
+            }
             let continuing = self.current.is_some_and(Overlay::modal) && overlay.modal();
             self.current = Some(overlay);
             self.closing = false;
@@ -191,6 +252,51 @@ impl Desktop {
 mod tests {
     use super::*;
     use crate::Overlay;
+
+    #[test]
+    fn settings_resize_continues_from_the_displayed_height_when_reversed() {
+        let start = Instant::now();
+        let height = SettingsHeight::default();
+        assert_eq!(height.height(true, start), None);
+        assert!(!height.measure(px(140.), true, false, start));
+        assert!(height.measure(px(330.), true, false, start));
+        assert_eq!(height.height(true, start), Some(px(140.)));
+
+        let switching = start + Duration::from_millis(60);
+        let visible = height.height(true, switching).unwrap();
+        assert!(visible > px(140.) && visible < px(330.));
+        assert!(height.measure(px(140.), true, false, switching));
+        let reversed = height.height(true, switching).unwrap();
+        assert!(f32::from(reversed - visible).abs() < 0.01);
+        assert_eq!(
+            height.height(true, switching + Duration::from_millis(280)),
+            Some(px(140.))
+        );
+    }
+
+    #[test]
+    fn settings_resize_uses_natural_height_with_motion_disabled() {
+        let start = Instant::now();
+        let height = SettingsHeight::default();
+        height.measure(px(140.), true, false, start);
+        height.measure(px(330.), true, false, start);
+
+        assert_eq!(height.height(false, start), None);
+        assert!(!height.measure(px(240.), false, false, start));
+        assert_eq!(height.height(true, start), Some(px(240.)));
+    }
+
+    #[test]
+    fn settings_does_not_collapse_to_the_loading_message_between_tabs() {
+        let start = Instant::now();
+        let height = SettingsHeight::default();
+        height.measure(px(140.), true, false, start);
+
+        assert!(!height.measure(px(18.), true, true, start));
+        let loaded = start + Duration::from_millis(300);
+        assert_eq!(height.height(true, loaded), Some(px(140.)));
+        assert!(height.measure(px(330.), true, false, loaded));
+    }
 
     #[test]
     fn opening_a_modal_fades_panel_and_scrim_in_together() {
