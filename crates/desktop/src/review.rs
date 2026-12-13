@@ -334,6 +334,7 @@ impl ReviewModel {
 
 pub struct ReviewState {
     pub model: Option<Arc<ReviewModel>>,
+    pub(super) role_count: usize,
     pub path: Vec<usize>,
     pub collapsed: HashSet<Vec<usize>>,
     pub entry: Option<u32>,
@@ -407,6 +408,7 @@ impl Default for ReviewState {
     fn default() -> Self {
         Self {
             model: None,
+            role_count: 0,
             path: Vec::new(),
             collapsed: HashSet::new(),
             entry: None,
@@ -455,6 +457,13 @@ impl Default for ReviewState {
 impl ReviewState {
     pub fn new(manuscript: &Manuscript) -> Self {
         let mut state = Self {
+            role_count: manuscript
+                .segments
+                .iter()
+                .flat_map(Segment::utterances)
+                .map(|line| line.speaker.unwrap_or(line.slot.label()))
+                .collect::<HashSet<_>>()
+                .len(),
             model: manuscript
                 .review
                 .as_ref()

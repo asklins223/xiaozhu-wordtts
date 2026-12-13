@@ -37,9 +37,9 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let inset = if compact { 12. } else { 17. };
-        let result_width = (width * 0.31).clamp(272., 348.);
-        let gap = if compact { 14. } else { 24. };
+        let inset = 12. + 5. * super::room(width);
+        let result_width = (width * 0.31).clamp(230. + 42. * super::room(width), 348.);
+        let gap = 14. + 10. * super::room(width);
         let citation_rail = 10.;
         let reserved_width = if compact {
             citation_rail
@@ -133,7 +133,7 @@ impl Desktop {
         let label = position.map_or_else(String::new, |pos| {
             format!("{} / {}", pos + 1, entries.len())
         });
-        let active = self.overlay.is_none() && self.busy.is_none();
+        let active = self.can_browse_paper() && self.busy.is_none();
         let mut heading = div()
             .flex_none()
             .h(px(35.))
@@ -309,7 +309,7 @@ impl Desktop {
             return self.textbook_evidence(model, entry, citation, palette, cx);
         }
         let id = entry.id;
-        let active = self.overlay.is_none() && self.busy.is_none();
+        let active = self.can_browse_paper() && self.busy.is_none();
         let heading = match (model.document.kind, entry.number, entry.sheet_row) {
             (ReviewKind::Paper, Some(number), _) => format!("第 {number} 题"),
             (ReviewKind::Paper, None, _) if entry.prompt.is_empty() => "未编号".to_owned(),
@@ -780,7 +780,7 @@ impl Desktop {
                     "review-cite-paragraph",
                     icon(Icon::Paper, palette.blue, 13.),
                     Tone::Quiet,
-                    self.overlay.is_none(),
+                    self.can_browse_paper(),
                     palette,
                     cx,
                     move |this, _, cx| this.show_review_source(Some(span), cx),

@@ -542,6 +542,7 @@ fn catalog_and_voice_settings_allow_only_xunfei() -> Result<()> {
     let rejected = server.post(
         &format!("/jobs/{}/generate", job.id),
         &GenerateRequest {
+            intent: Default::default(),
             expected_version: job.version,
             segments,
             settings: settings.clone(),
@@ -990,6 +991,7 @@ fn interrupted_generation_restores_finished_audio_as_failed() -> Result<()> {
     let mut server = Server::start()?;
     let job = server.import(DOCX)?;
     let request = GenerateRequest {
+        intent: Default::default(),
         expected_version: job.version,
         segments: job
             .manuscript
@@ -1063,6 +1065,7 @@ fn generates_accepts_exports_and_records_mp3() -> Result<()> {
             .iter()
             .find(|part| part.language == Language::Chinese && part.text.starts_with("中文："));
         let request = GenerateRequest {
+            intent: Default::default(),
             expected_version: job.version,
             segments: document
                 .iter()
@@ -1265,6 +1268,7 @@ fn voice_parameters_are_saved_per_role_and_reach_generated_mp3() -> Result<()> {
     let response = server.post(
         &format!("/jobs/{}/generate", job.id),
         &GenerateRequest {
+            intent: Default::default(),
             expected_version: reopened.version,
             settings,
             segments: reopened
@@ -1334,6 +1338,7 @@ fn measures_document_fixture_generation_and_export() -> Result<()> {
         .find(|voice| voice.id == XUNFEI_XIAOYAN)
         .context("missing Xiaoyan voice")?;
     let request = GenerateRequest {
+        intent: Default::default(),
         expected_version: job.version,
         segments: job
             .manuscript

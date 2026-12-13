@@ -40,6 +40,7 @@ pub(super) struct SystemInput {
     pub(super) error: Option<String>,
     pub(super) lookup: Option<EntryLookup>,
     observing: bool,
+    previous_input: bool,
     revision: u64,
     pub(super) textbook: Option<TextbookInputDraft>,
     title_lookup: Option<title_suggestion::TitleLookup>,
@@ -56,6 +57,7 @@ pub(super) struct SystemInput {
     pub(crate) catalog: Catalog<TextbookCatalog>,
     pub(crate) paper_setup: PaperSetup,
     pub(crate) setup_scroll: ScrollHandle,
+    pub(crate) issue_anchor: Option<(SystemInputField, gpui::ScrollAnchor)>,
     pub(crate) progress_records: ListState,
     pub(crate) progress_config_scroll: ScrollHandle,
     pub(crate) batch_fields_scroll: ScrollHandle,
@@ -132,6 +134,13 @@ impl SystemInput {
             }
             TextbookBatch(_) => "textbook:batch".into(),
         }
+    }
+
+    pub(crate) fn paper_anchor(&self, field: SystemInputField) -> Option<gpui::ScrollAnchor> {
+        self.issue_anchor
+            .as_ref()
+            .filter(|(target, _)| *target == field)
+            .map(|(_, anchor)| anchor.clone())
     }
 
     pub(crate) fn setup_issue(&self) -> Option<SetupIssue> {
@@ -211,54 +220,46 @@ impl SystemInput {
             issues.extend(self.paper_template_issues());
             return issues;
         }
-        self.textbook_setup_issue().into_iter().collect()
-    }
-
-    fn textbook_setup_issue(&self) -> Option<SetupIssue> {
-        let draft = self.textbook.as_ref()?;
+        let Some(draft) = &self.textbook else {
+            return Vec::new();
+        };
         if draft.units.is_empty() {
-            return Some(SetupIssue {
+            return vec![SetupIssue {
                 message: "没有识别到可录入的记录，请在 Word 中检查章节后重新导入".into(),
                 field: None,
-            });
+            }];
         }
-        if let Some(field) = self.common_book_missing().into_iter().next() {
-            return Some(SetupIssue {
+        let mut issues: Vec<_> = self
+            .common_book_missing()
+            .into_iter()
+            .map(|field| SetupIssue {
                 message: format!("请选择共同教材的{}", field.label()),
                 field: Some(SystemInputField::TextbookClass(None, field)),
-            });
-        }
+            })
+            .collect();
         for (index, unit) in draft.units.iter().enumerate() {
-            let label = unit.title.replace(" / ", " › ");
-            if self.unit_classification_is_own(index) {
-                if let Some((name, field)) = self
-                    .unit_missing(index)
-                    .into_iter()
-                    .find(|(_, field)| matches!(field, SystemInputField::TextbookClass(Some(_), _)))
-                {
-                    return Some(SetupIssue {
-                        message: format!("请为「{label}」选择{name}"),
-                        field: Some(field),
-                    });
-                }
+            let mut missing = self.unit_missing(index);
+            if missing.is_empty() {
+                continue;
             }
-            if let Some((name, field)) = self
-                .unit_missing(index)
-                .into_iter()
-                .find(|(_, field)| !matches!(field, SystemInputField::TextbookClass(_, _)))
-            {
-                let hint = if name.contains("中文") {
-                    "（原文没有对应中文标题）"
-                } else {
-                    ""
+            missing
+                .sort_by_key(|(_, field)| !matches!(field, SystemInputField::TextbookClass(_, _)));
+            let label = unit.title.replace(" / ", " › ");
+            for (name, field) in missing {
+                let message = match field {
+                    SystemInputField::TextbookClass(_, _) => format!("请为「{label}」选择{name}"),
+                    SystemInputField::TextbookNameZh(_) => {
+                        format!("请核对「{label}」的{name}（原文没有对应中文标题）")
+                    }
+                    _ => format!("请核对「{label}」的{name}"),
                 };
-                return Some(SetupIssue {
-                    message: format!("请核对「{label}」的{name}{hint}"),
+                issues.push(SetupIssue {
+                    message,
                     field: Some(field),
                 });
             }
         }
-        None
+        issues
     }
 
     pub(super) fn paper_field_value(&self, field: SystemInputField) -> String {
@@ -386,6 +387,7 @@ impl Default for SystemInput {
             error: None,
             lookup: None,
             observing: false,
+            previous_input: false,
             revision: 0,
             textbook: None,
             title_lookup: None,
@@ -402,6 +404,7 @@ impl Default for SystemInput {
             catalog: Catalog::default(),
             paper_setup: PaperSetup::default(),
             setup_scroll: ScrollHandle::new(),
+            issue_anchor: None,
             progress_records: ListState::new(0, ListAlignment::Top, px(160.)),
             progress_config_scroll: ScrollHandle::new(),
             batch_fields_scroll: ScrollHandle::new(),
@@ -466,7 +469,9 @@ impl Desktop {
         let Some(job) = self.job.as_ref() else {
             return;
         };
-        if job.stage != Stage::Accepted || self.workflow.active() {
+        if (job.stage != Stage::Accepted && !self.workflow.show_input_draft)
+            || self.workflow.active()
+        {
             return;
         }
         self.review.entry_open = false;
@@ -483,7 +488,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn apply_workflow_draft(&mut self) {
+    pub(crate) fn apply_workflow_draft(&mut self) {
         let config = self.workflow.state.draft.as_ref().or_else(|| {
             self.system_input
                 .state
@@ -545,6 +550,17 @@ impl Desktop {
             return;
         }
         let accepted = job.stage == Stage::Accepted;
+        if accepted
+            && (self.system_input.previous_input
+                || self
+                    .system_input
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| !s.current_for(job)))
+        {
+            self.start_workflow(wordtts_protocol::AutomationGoal::Platform, cx);
+            return;
+        }
         self.workflow.show_input_draft = false;
         self.stop_audio();
         self.system_input.copied = None;
@@ -619,7 +635,7 @@ impl Desktop {
             return;
         };
         if self.system_input.observing
-            || job.stage != Stage::Accepted
+            || (job.stage != Stage::Accepted && !self.workflow.show_input_draft)
             || self.document_entry_kind().is_none()
         {
             return;
@@ -663,6 +679,20 @@ impl Desktop {
                 this.system_input.observing = false;
                 if editing_workflow != this.workflow.show_input_draft {
                     this.refresh_system_input(cx);
+                    return;
+                }
+                if !editing_workflow
+                    && let Ok((Some(state), _, _)) = &result
+                    && this.job.as_ref().is_none_or(|job| !state.current_for(job))
+                {
+                    this.system_input.loading = false;
+                    this.system_input.previous_input = true;
+                    this.system_input.state = None;
+                    this.review.entry_open = false;
+                    if this.overlay == Some(Overlay::SystemInput) {
+                        this.start_workflow(wordtts_protocol::AutomationGoal::Platform, cx);
+                    }
+                    cx.notify();
                     return;
                 }
                 if !editing_workflow
@@ -821,6 +851,7 @@ impl Desktop {
             .state
             .as_ref()
             .is_none_or(|current| current.status != state.status);
+        self.system_input.previous_input = false;
         self.system_input.state = Some(Arc::new(state));
         if outcome_changed
             && self.overlay == Some(Overlay::SystemInput)

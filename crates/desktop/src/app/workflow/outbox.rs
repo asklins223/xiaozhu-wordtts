@@ -10,10 +10,22 @@ use wordtts_protocol::{AutomationDraftRequest, AutomationVoiceChoiceRequest, dat
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) enum Choice {
-    Input(AutomationDraftRequest),
+    Input {
+        request: AutomationDraftRequest,
+        base: Option<wordtts_protocol::SystemInputConfig>,
+        attempts: u8,
+    },
     Voice(AutomationVoiceChoiceRequest),
 }
 
+impl Choice {
+    pub(super) fn id(&self) -> Uuid {
+        match self {
+            Self::Input { request, .. } => request.id,
+            Self::Voice(r) => r.id,
+        }
+    }
+}
 pub(super) type Queue = VecDeque<(Uuid, Choice)>;
 
 fn path() -> Result<PathBuf> {

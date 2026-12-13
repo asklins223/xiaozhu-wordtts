@@ -53,6 +53,7 @@ fn publish(
         fs::rename(encoded, &destination).map_err(ServiceError::internal)?;
         moved_to = Some(destination);
         latest.audio = clips;
+        latest.approval = None;
         latest.stage = Stage::Ready;
         latest.generation_paused = false;
         latest.error = None;
@@ -70,6 +71,7 @@ fn encode_clip(wav: &Path, encoded: &Path, segment_id: u32) -> Result<AudioClip>
     let mut clip = speech::verify_audio(wav, segment_id)?;
     let mp3 = encoded.join(format!("{segment_id:04}.mp3"));
     speech::encode_mp3(wav, &mp3)?;
+    clip.origin = wordtts_protocol::ClipOrigin::Imported;
     clip.format = AudioFormat::Mp3;
     clip.bytes = mp3.metadata()?.len();
     clip.sha256 = Some(speech::sha256_file(&mp3)?);

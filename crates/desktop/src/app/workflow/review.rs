@@ -10,19 +10,19 @@ use crate::{Desktop, Overlay};
 
 #[derive(Default)]
 pub(super) struct Picker {
-    target: Option<ReviewTarget>,
+    pub(super) target: Option<ReviewTarget>,
     offer: Option<AutomationReview>,
     rows: Vec<Selection>,
     focused: Option<usize>,
     options_scroll: ScrollHandle,
     id: Uuid,
-    error: Option<String>,
-    loading: bool,
+    pub(super) error: Option<String>,
+    pub(super) loading: bool,
     pub(super) applying: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct ReviewTarget {
+pub(super) struct ReviewTarget {
     job: Uuid,
     request: AutomationReviewRequest,
     draft_revision: u64,
@@ -32,6 +32,7 @@ struct ReviewTarget {
 struct Selection {
     option: Option<usize>,
     checked: bool,
+    explicit: bool,
 }
 
 impl Picker {
@@ -43,7 +44,11 @@ impl Picker {
                 (selected.checked)
                     .then_some(selected.option)
                     .flatten()
-                    .map(|option| AutomationReviewChoice { row, option })
+                    .map(|option| AutomationReviewChoice {
+                        row,
+                        option,
+                        explicit: selected.explicit,
+                    })
             })
             .collect()
     }
@@ -55,6 +60,7 @@ impl Picker {
             .map(|row| Selection {
                 option: row.recommended,
                 checked: row.recommended.is_some(),
+                explicit: false,
             })
             .collect();
         self.focused = (offer.kind == AutomationReviewKind::Voices)
@@ -79,13 +85,13 @@ impl Picker {
 }
 
 impl Desktop {
-    fn workflow_review_target(&self) -> Option<ReviewTarget> {
+    pub(super) fn workflow_review_target(&self) -> Option<ReviewTarget> {
         let job = self.job.as_ref()?;
         if job.archived
             || self.adjustments.is_some()
             || self.busy.is_some()
             || self.client.is_none()
-            || !self.workflow.choices.is_empty()
+            || self.workflow.pending()
             || self.workflow.active()
             || self.workflow.command
             || self.workflow.review.applying
@@ -96,8 +102,15 @@ impl Desktop {
             return None;
         }
         let kind = match job.stage {
+            Stage::Draft | Stage::Failed
+                if self.workflow.plan.input_suggestions && self.document_entry_kind().is_some() =>
+            {
+                AutomationReviewKind::Input
+            }
             Stage::Draft | Stage::Failed if !self.voice_ui.dirty => AutomationReviewKind::Voices,
-            Stage::Accepted if self.document_entry_kind().is_some() => AutomationReviewKind::Input,
+            Stage::Ready | Stage::Accepted if self.document_entry_kind().is_some() => {
+                AutomationReviewKind::Input
+            }
             _ => return None,
         };
         Some(ReviewTarget {
@@ -127,7 +140,7 @@ impl Desktop {
     }
 
     pub(super) fn open_workflow_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workflow_review_available() {
+        if self.workflow.review.loading || self.workflow_review_available() {
             self.present(Overlay::AutomationReview, window, cx);
             self.focus_after_render = Some("overlay-close");
         }
@@ -135,6 +148,7 @@ impl Desktop {
 
     pub(crate) fn refresh_open_workflow_review(&mut self, cx: &mut Context<Self>) {
         if self.overlay == Some(Overlay::Automation)
+            && self.workflow.review.target.is_some()
             && self.workflow.review.target != self.workflow_review_target()
         {
             self.load_workflow_review(cx);
@@ -171,13 +185,7 @@ impl Desktop {
                 }
                 this.workflow.review.loading = false;
                 match result {
-                    Ok(offer) => {
-                        let available = offer.has_candidates();
-                        this.workflow.review.load_offer(offer);
-                        if !available {
-                            this.leave_unavailable_review();
-                        }
-                    }
+                    Ok(offer) => this.workflow.review.load_offer(offer),
                     Err(error) => this.workflow.review.error = Some(error.to_string()),
                 }
             },
@@ -261,6 +269,7 @@ impl Desktop {
             AutomationReviewKind::Voices => {
                 self.voice_ui.stop_avatar_prefetch();
                 self.clear_voice_import_feedback();
+                self.workflow.plan.editing_voices = true;
                 self.overlay = Some(Overlay::ReadingSettings);
                 self.focus_after_render = Some("overlay-close");
             }
@@ -282,7 +291,14 @@ impl Desktop {
         let mode = picker.target.map(|target| target.request.kind);
         let frame = div().flex().flex_col().flex_1().min_h_0().gap(px(10.));
         if picker.loading {
-            return frame.child(caption("正在读取建议…", palette.muted));
+            let message = match mode {
+                Some(AutomationReviewKind::Voices) => "正在核对角色台词和可用音色…",
+                _ => "正在核对文稿与录入目录…",
+            };
+            return frame
+                .items_center()
+                .justify_center()
+                .child(caption(message, palette.muted));
         }
         let Some(offer) = picker.offer.as_ref() else {
             return frame
@@ -302,6 +318,43 @@ impl Desktop {
                     |this, _, cx| this.load_workflow_review(cx),
                 ));
         };
+        if !offer.has_candidates() {
+            let kind = offer.kind;
+            let message = offer
+                .message
+                .clone()
+                .unwrap_or_else(|| "没有可推荐的改动，当前设置会保留。".into());
+            let model = offer.model_required;
+            let mut details = frame
+                .items_center()
+                .justify_center()
+                .child(title("暂无建议", 17.))
+                .child(caption(message, palette.muted).max_w(px(380.)));
+            if model {
+                details = details.child(self.control(
+                    "review-model",
+                    "查看判定模型",
+                    Tone::Quiet,
+                    true,
+                    palette,
+                    cx,
+                    |this, window, cx| this.open_extension_settings(window, cx),
+                ));
+            }
+            return details.child(self.control(
+                "review-open-editor",
+                if kind == AutomationReviewKind::Voices {
+                    "朗读设置"
+                } else {
+                    "编辑录入"
+                },
+                Tone::Secondary,
+                true,
+                palette,
+                cx,
+                move |this, _, cx| this.open_review_editor(kind, cx),
+            ));
+        }
         let total = offer.rows.len();
         let selected = picker.selected().len();
         let available = picker
@@ -340,6 +393,7 @@ impl Desktop {
                 move |this, _, cx| {
                     let picker = &mut this.workflow.review;
                     for row in &mut picker.rows {
+                        row.explicit = false;
                         row.checked = !all && row.option.is_some();
                     }
                     picker.amend();
@@ -494,7 +548,16 @@ impl Desktop {
         let voice = candidate
             .and_then(|item| offer.voices.get(item.voice_id.as_deref()?))
             .cloned();
-        let value = candidate.map_or_else(|| "选择候选".into(), |item| item.label.clone());
+        let value = candidate.map_or_else(
+            || {
+                if available {
+                    "选择候选".into()
+                } else {
+                    "去朗读设置".into()
+                }
+            },
+            |item| item.label.clone(),
+        );
         let enabled = !picker.applying;
         let choice = if let Some(voice) = &voice {
             self.workflow_review_voice(voice, 25., selected.checked, palette, cx)
@@ -539,6 +602,7 @@ impl Desktop {
                     let row = &mut picker.rows[index];
                     if row.option.is_some() {
                         row.checked = !row.checked;
+                        row.explicit = true;
                         picker.amend();
                     } else {
                         picker.focused = Some(index);
@@ -644,6 +708,7 @@ impl Desktop {
                         picker.rows[index] = Selection {
                             option: Some(choice),
                             checked: true,
+                            explicit: true,
                         };
                         picker.amend();
                         cx.notify();

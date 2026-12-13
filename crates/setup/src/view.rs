@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, BoxShadow, Context, Div, FontWeight, Render, RenderImage, Rgba, Stateful, Window,
-    WindowControlArea, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
-    rgb_to_hsla,
+    AppContext, BoxShadow, Context, Div, FontWeight, Pixels, Render, RenderImage, Rgba, Stateful,
+    Window, WindowControlArea, div, img, linear_color_stop, linear_gradient, point, prelude::*, px,
+    rgb, rgb_to_hsla,
 };
 
 use super::removal::{RemovalStep, RemovalWizard};
@@ -25,22 +25,28 @@ impl Render for Wizard {
             let focus = self.focus[next].clone();
             window.on_next_frame(move |window, cx| window.focus(&focus, cx));
         }
-        wizard_root(cx, Self::cancel)
+        let radius = crate::window_shape::corner_radius(window);
+        wizard_root(cx, Self::cancel, radius)
             .child(title_bar(
                 &self.brand,
                 "安装向导",
                 self.step != Step::Installing,
                 Self::cancel,
+                radius,
                 cx,
             ))
             .child(self.page(cx))
-            .child(self.footer(cx))
+            .child(self.footer(radius, cx))
     }
 }
 
 type WizardAction<T> = fn(&mut T, &mut Window, &mut Context<T>);
 
-fn wizard_root<T: 'static>(cx: &mut Context<T>, dismiss: WizardAction<T>) -> Stateful<Div> {
+fn wizard_root<T: 'static>(
+    cx: &mut Context<T>,
+    dismiss: WizardAction<T>,
+    radius: Pixels,
+) -> Stateful<Div> {
     div()
         .id("setup")
         .relative()
@@ -48,13 +54,14 @@ fn wizard_root<T: 'static>(cx: &mut Context<T>, dismiss: WizardAction<T>) -> Sta
         .flex()
         .flex_col()
         .overflow_hidden()
+        .rounded(radius)
         .bg(rgb(PAPER))
         .text_color(rgb(INK))
         .text_size(px(14.))
         .on_action(cx.listener(|_, _: &TabNext, window, cx| window.focus_next(cx)))
         .on_action(cx.listener(|_, _: &TabPrevious, window, cx| window.focus_prev(cx)))
         .on_action(cx.listener(move |this, _: &Cancel, window, cx| dismiss(this, window, cx)))
-        .child(header_backdrop())
+        .child(header_backdrop(radius))
 }
 
 fn title_bar<T: 'static>(
@@ -62,6 +69,7 @@ fn title_bar<T: 'static>(
     label: &'static str,
     can_close: bool,
     dismiss: WizardAction<T>,
+    radius: Pixels,
     cx: &mut Context<T>,
 ) -> Div {
     div()
@@ -73,6 +81,8 @@ fn title_bar<T: 'static>(
         .px(px(CONTENT_INSET))
         .backdrop_blur(px(20.))
         .bg(tint(0xe2f4ff, 0.64))
+        .rounded_tl(radius)
+        .rounded_tr(radius)
         .border_b_1()
         .border_color(rgb(0xcde5f7))
         .child(
@@ -273,7 +283,7 @@ impl Wizard {
             })
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> Div {
+    fn footer(&self, radius: Pixels, cx: &mut Context<Self>) -> Div {
         let mut buttons = div().flex().items_center().gap(px(12.));
         buttons = match self.step {
             Step::Destination => buttons
@@ -289,7 +299,7 @@ impl Wizard {
                 .child(self.control("done", "完成", Tone::Quiet, Self::cancel, cx))
                 .child(self.control("open", "打开 WordTTS", Tone::Primary, Self::launch, cx)),
         };
-        footer_row()
+        footer_row(radius)
             .children(self.options.is_some().then(|| self.steps()))
             .child(div().flex_1())
             .child(buttons)
@@ -424,7 +434,7 @@ fn interactive<T: 'static>(
         )
 }
 
-fn footer_row() -> Div {
+fn footer_row(radius: Pixels) -> Div {
     div()
         .flex_none()
         .h(px(76.))
@@ -433,6 +443,8 @@ fn footer_row() -> Div {
         .items_center()
         .gap(px(12.))
         .bg(rgb(0xf4f9fd))
+        .rounded_bl(radius)
+        .rounded_br(radius)
         .border_t_1()
         .border_color(rgb(0xdbe9f4))
 }
@@ -443,7 +455,7 @@ enum Tone {
     Quiet,
 }
 
-fn header_backdrop() -> Div {
+fn header_backdrop(radius: Pixels) -> Div {
     div()
         .absolute()
         .left_0()
@@ -451,6 +463,8 @@ fn header_backdrop() -> Div {
         .top_0()
         .h(px(HEADER_HEIGHT))
         .overflow_hidden()
+        .rounded_tl(radius)
+        .rounded_tr(radius)
         .bg(linear_gradient(
             126.,
             linear_color_stop(rgb(0xdff3ff), 0.),
@@ -583,12 +597,14 @@ impl Render for RemovalWizard {
                     cx,
                 )),
             };
-        wizard_root(cx, Self::cancel)
+        let radius = crate::window_shape::corner_radius(window);
+        wizard_root(cx, Self::cancel, radius)
             .child(title_bar(
                 &self.brand,
                 "卸载向导",
                 self.step != RemovalStep::InProgress,
                 Self::cancel,
+                radius,
                 cx,
             ))
             .child(
@@ -637,7 +653,7 @@ impl Render for RemovalWizard {
                     ),
             )
             .child(
-                footer_row()
+                footer_row(radius)
                     .children(
                         self.target
                             .as_ref()

@@ -5,9 +5,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, DragMoveEvent, ExternalPaths, FontWeight, MouseButton,
-    PathBuilder, Pixels, Point, Render, Stateful, Window, canvas, div, img, list, point,
-    prelude::*, px,
+    AnyElement, Context, Div, DragMoveEvent, ExternalPaths, FontWeight, MouseButton, Pixels, Point,
+    Render, Stateful, Window, div, img, list, point, prelude::*, px,
 };
 use wordtts_protocol::{InputRunStatus, InputUnitStatus, SegmentKind, SourceFormat, Stage};
 
@@ -28,9 +27,13 @@ mod flow;
 mod overlay;
 mod playback;
 mod review;
+mod split;
+mod studio;
 
 #[derive(Default)]
 pub(super) struct ViewMotion {
+    cover_started: Option<Instant>,
+    split: split::Split,
     overlay: overlay::OverlayMotion,
     review: SelectionMotion,
     review_paper: review::ReviewPaperMotion,
@@ -40,12 +43,20 @@ pub(super) struct ViewMotion {
     paper_category: SelectionMotion,
     batch_mode: SelectionMotion,
     overlay_page: PageMotion,
+    pub(super) voice_detail: PageMotion,
     system_input_page: PageMotion,
     textbook_record: PageMotion,
     pub(super) voice_filter: SelectionMotion,
     selection: SelectionStates,
     reveals: RevealStates,
     playback_height: Rc<Cell<Pixels>>,
+}
+
+const PLAN_WIDTH: f32 = 376.;
+const PLAN_INSET: f32 = 18.;
+
+fn dock_plan(width: Pixels) -> bool {
+    width >= px(1000.)
 }
 
 const TITLE_BAR_HEIGHT: f32 = 52.;
@@ -115,12 +126,15 @@ pub(crate) fn window_controls(window: &Window, palette: Palette) -> Option<Div> 
                 icon(maximize, palette.muted, 15.),
                 palette,
             ))
-            .child(window_control(
-                "window-close",
-                gpui::WindowControlArea::Close,
-                icon(Icon::Close, palette.muted, 15.),
-                palette,
-            )),
+            .child(
+                window_control(
+                    "window-close",
+                    gpui::WindowControlArea::Close,
+                    icon(Icon::Close, palette.muted, 15.),
+                    palette,
+                )
+                .rounded_tr(crate::window_shape::corner_radius(window)),
+            ),
     )
 }
 
@@ -156,12 +170,27 @@ impl Render for Desktop {
             return self.startup_view(palette, window, cx);
         }
         self.begin_workflow_welcome(window, cx);
-        let narrow = window.viewport_size().width < px(860.);
+        let available = dock_plan(window.viewport_size().width);
+        let docked = available && self.overlay == Some(Overlay::Automation) && self.showing_plan();
+        let animate = available
+            && !self.appearance.reduced_motion
+            && !cx.reduce_motion()
+            && (!self.keyboard_focus || self.view_motion.split.resizing);
+        let closing = self.view_motion.overlay.closing_plan();
+        let reserved = px(self
+            .view_motion
+            .split
+            .sample(docked, closing, animate, Instant::now()));
+        if self.view_motion.split.resizing {
+            window.request_animation_frame();
+        }
+        let width = window.viewport_size().width - reserved;
         let top = self.title_bar(palette, window, cx);
         let main = if self.job.is_some() {
-            self.workspace(narrow, palette, window, cx)
+            self.view_motion.cover_started = None;
+            self.workspace(width, palette, window, cx)
         } else {
-            self.start_screen(palette, cx)
+            self.start_screen(palette, window, cx)
         };
         let footer = self.footer(window.viewport_size().width, palette, cx);
         let workflow_welcome = self.workflow_welcome_layer(window, palette, cx);
@@ -219,7 +248,9 @@ impl Render for Desktop {
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| tray::close_window(window)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !event.is_held {
-                    if this.overlay.is_some() {
+                    if this.overlay == Some(Overlay::Automation) {
+                        this.close_overlay_panel(window, cx);
+                    } else if this.overlay.is_some() {
                         this.dismiss_overlay(window, cx);
                     } else if !this.dismiss_workflow_welcome(cx) && this.review.entry_open {
                         this.leave_input_view(cx);
@@ -237,9 +268,20 @@ impl Render for Desktop {
             .on_drop(cx.listener(|this, event: &ExternalPaths, _, cx| {
                 this.receive_files(event.paths(), cx);
             }))
-            .child(backdrop(palette))
+            .child(backdrop(
+                palette,
+                crate::window_shape::corner_radius(window),
+            ))
             .child(top)
-            .child(main)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .pr(reserved)
+                    .child(main),
+            )
             .child(footer)
             .children(workflow_welcome)
             .children(layer)
@@ -462,74 +504,17 @@ impl Desktop {
         )
     }
 
-    fn start_screen(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let connected = self.client.is_some();
-        let idle = self.overlay.is_none() && self.busy.is_none();
-        let next = if connected {
-            self.control(
-                "choose-file",
-                "选择文件",
-                Tone::Primary,
-                idle,
-                palette,
-                cx,
-                |this, window, cx| this.show_files(window, cx),
-            )
-        } else {
-            self.control(
-                "connect",
-                self.busy.unwrap_or("重连后端"),
-                Tone::Primary,
-                idle,
-                palette,
-                cx,
-                |this, _, cx| this.connect(cx),
-            )
-        };
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(24.))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(550.))
-                    .min_h(px(350.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(12.))
-                    .p(px(24.))
-                    .child(
-                        surface(Surface::Dock, palette)
-                            .size(px(81.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(23.))
-                            .child(icon(Icon::Paper, palette.selected_text, 36.)),
-                    )
-                    .child(title("导入文稿", 32.))
-                    .child(caption("拖入 DOCX 或 XLSX", palette.muted).text_size(px(14.)))
-                    .child(div().pt(px(7.)).child(next.rounded_full().px(px(20.)))),
-            )
-            .into_any_element()
-    }
-
     fn workspace(
         &mut self,
-        narrow: bool,
+        width: Pixels,
         palette: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.review.model.is_some() {
-            return self.review_workspace(palette, window, cx);
+            return self.review_workspace(width.into(), palette, window, cx);
         }
+        let narrow = width < px(860.);
         let stage = self.visible_stage();
         let flow = self.flow_entry(palette, cx);
         let paper = self.manuscript_view(palette, cx);
@@ -540,7 +525,9 @@ impl Desktop {
             .min_h_0()
             .flex()
             .justify_center()
-            .px(px(if narrow { 25. } else { 53. }))
+            .px(px(
+                25. + 28. * ((f32::from(width) - 720.) / 280.).clamp(0., 1.)
+            ))
             .child(
                 div()
                     .size_full()
@@ -779,14 +766,27 @@ impl Desktop {
     }
 
     fn delivery_panel(&mut self, palette: Palette) -> Div {
-        let input = self.system_input.state.as_ref();
+        let input = self
+            .system_input
+            .state
+            .as_ref()
+            .filter(|i| self.job.as_ref().is_some_and(|j| i.current_for(j)));
         let mut panel = div().flex().flex_col().gap(px(10.)).child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .child(icon(Icon::Check, palette.success, 18.))
-                .child(title("音频已确认", 22.)),
+                .child(title(
+                    if self.job.as_ref().is_some_and(|job| {
+                        job.approval == Some(wordtts_protocol::AudioApproval::Automatic)
+                    }) {
+                        "文件已核验 · 自动"
+                    } else {
+                        "音频已确认"
+                    },
+                    22.,
+                )),
         );
         let excluded = self.job.as_ref().map_or(0, |job| {
             job.manuscript
@@ -862,10 +862,8 @@ impl Desktop {
             if status.is_none() {
                 let note = match stage {
                     Stage::Draft | Stage::Failed => {
-                        match self.job.as_ref().unwrap().manuscript.format {
-                            SourceFormat::Docx => "文稿有改动时，请在 Word 保存后重新导入".into(),
-                            SourceFormat::Xlsx => "词表有改动时，请在 Excel 保存后重新导入".into(),
-                        }
+                        let all = self.job.as_ref().unwrap().manuscript.segments.len();
+                        format!("已选 {selected} / {all} 段音频")
                     }
                     Stage::Generating => "生成中".into(),
                     Stage::Ready => format!("{selected} 段可试听"),
@@ -890,7 +888,7 @@ impl Desktop {
                     let goal = wordtts_protocol::AutomationGoal::Platform;
                     let automatic = self.workflow_resume_goal() == Some(goal);
                     let label = if automatic {
-                        "自动继续录入".to_owned()
+                        "核对录入计划".to_owned()
                     } else if state.status == InputRunStatus::Ready {
                         "开始录入".to_owned()
                     } else if state.status == InputRunStatus::Cancelled {
@@ -907,7 +905,7 @@ impl Desktop {
                         "system-input-run",
                         label,
                         Tone::Primary,
-                        idle && (!automatic || self.can_resume_workflow(goal)),
+                        idle && (!automatic || self.can_resume_workflow()),
                         palette,
                         cx,
                         move |this, _, cx| {
@@ -960,8 +958,8 @@ impl Desktop {
                         }
                         primary = Some(self.control(
                             "reading-settings",
-                            row_with_icon("朗读设置", Icon::Arrow, palette.on_action),
-                            Tone::Primary,
+                            "朗读设置",
+                            Tone::Secondary,
                             idle,
                             palette,
                             cx,
@@ -985,13 +983,18 @@ impl Desktop {
                         );
                         if can_enter {
                             secondary = Some(export);
-                            let label =
-                                match self.system_input.state.as_ref().map(|state| state.status) {
-                                    Some(status) if status.is_active() => "录入进度",
-                                    Some(InputRunStatus::Succeeded) => "录入结果",
-                                    Some(_) => "查看录入任务",
-                                    None => "系统录入",
-                                };
+                            let label = match self
+                                .system_input
+                                .state
+                                .as_ref()
+                                .filter(|i| self.job.as_ref().is_some_and(|j| i.current_for(j)))
+                                .map(|state| state.status)
+                            {
+                                Some(status) if status.is_active() => "录入进度",
+                                Some(InputRunStatus::Succeeded) => "录入结果",
+                                Some(_) => "查看录入任务",
+                                None => "系统录入",
+                            };
                             primary = Some(self.control(
                                 "system-input",
                                 label,
@@ -1038,22 +1041,58 @@ impl Desktop {
         if let Some(message) = self.workflow_message() {
             status = Some((message, palette.muted));
         }
-        if let Some(goal) = self.workflow_resume_goal()
-            && matches!(self.visible_stage(), Stage::Draft | Stage::Failed)
-        {
-            secondary = Some(self.control(
-                "automation-continue",
-                "自动继续",
-                Tone::Secondary,
-                idle && self.can_resume_workflow(goal),
+        let plan_button = (!self.workflow.active()
+            && self.job.as_ref().is_some_and(|j| !j.archived)
+            && matches!(
+                self.visible_stage(),
+                Stage::Draft | Stage::Failed | Stage::Ready | Stage::Accepted
+            )
+            && !self.review.entry_open
+            && self.audio_import_state.is_none())
+        .then(|| {
+            let draft = matches!(self.visible_stage(), Stage::Draft | Stage::Failed);
+            self.control(
+                "execution-plan",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(crate::components::document_mark::mark(
+                        if !idle {
+                            palette.muted
+                        } else if draft {
+                            palette.on_action
+                        } else {
+                            palette.selected_text
+                        },
+                        16.,
+                    ))
+                    .child(self.plan_button_label(compact)),
+                if draft {
+                    Tone::Primary
+                } else {
+                    Tone::Secondary
+                },
+                idle,
                 palette,
                 cx,
-                move |this, _, cx| this.start_workflow(goal, cx),
-            ));
-        }
+                |this, window, cx| this.present(Overlay::Automation, window, cx),
+            )
+            .rounded_full()
+        });
         if self.workflow.active() {
-            primary = None;
-            secondary = None;
+            if self.visible_stage() != Stage::Generating {
+                secondary = None;
+            }
+            primary = Some(self.control(
+                "workflow-progress",
+                "查看进度",
+                Tone::Secondary,
+                true,
+                palette,
+                cx,
+                |this, window, cx| this.present(Overlay::Automation, window, cx),
+            ));
         }
         let reconnect = idle
             && self.error.is_some()
@@ -1127,7 +1166,8 @@ impl Desktop {
                 button
                     .rounded_full()
                     .px(px(if compact { 10. } else { 15. }))
-            }));
+            }))
+            .children(plan_button);
         let has_workflow = workflow.is_some();
         div()
             .px(px(if compact { 12. } else { 25. }))
@@ -1154,89 +1194,6 @@ impl Desktop {
                     .child(dock)
                     .children(workflow),
             )
-    }
-
-    fn document_import_layer(
-        &mut self,
-        palette: Palette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let importing = self.document_import.as_ref()?;
-        let elapsed = importing.started.elapsed().as_secs_f32();
-        let filename = importing.filename.clone();
-        let reduced = self.appearance.reduced_motion;
-        let opacity = if reduced {
-            1.
-        } else {
-            ease_out(elapsed / 0.14)
-        };
-        let rotation = if reduced {
-            -90.
-        } else {
-            (elapsed * 240.) % 360.
-        };
-        if !reduced {
-            window.request_animation_frame();
-        }
-        let focus = self.focus_item("document-import-loading", cx);
-        let spinner = div()
-            .size(px(34.))
-            .flex_none()
-            .rounded_full()
-            .bg(palette.selected)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        paint_loading_arc(bounds, rotation, palette, window)
-                    },
-                )
-                .size_full(),
-            );
-        Some(
-            div()
-                .id("document-import-loading")
-                .track_focus(&focus)
-                .absolute()
-                .inset_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(palette.scrim)
-                        .opacity(opacity),
-                )
-                .child(
-                    surface(Surface::Sheet, palette)
-                        .w(px(340.))
-                        .max_w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(17.))
-                        .py(px(14.))
-                        .opacity(opacity)
-                        .child(spinner)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(title(crate::READING_DOCUMENT, 16.))
-                                .child(caption(filename, palette.muted).truncate()),
-                        ),
-                )
-                .into_any_element(),
-        )
     }
 
     fn notice_layer(&mut self, palette: Palette, window: &Window) -> Option<AnyElement> {
@@ -1318,27 +1275,6 @@ impl Desktop {
                             | Overlay::SystemInputReconcile(_)
                     )
                 ))
-    }
-}
-
-fn paint_loading_arc(bounds: Bounds<Pixels>, rotation: f32, palette: Palette, window: &mut Window) {
-    let center = bounds.center();
-    let radius = bounds.size.width * 0.34;
-    let mut path = PathBuilder::stroke(px(2.4));
-    for step in 0..=28 {
-        let angle = (rotation + step as f32 * 4.5).to_radians();
-        let point = point(
-            center.x + angle.cos() * radius,
-            center.y + angle.sin() * radius,
-        );
-        if step == 0 {
-            path.move_to(point);
-        } else {
-            path.line_to(point);
-        }
-    }
-    if let Ok(path) = path.build() {
-        window.paint_path(path, palette.blue);
     }
 }
 

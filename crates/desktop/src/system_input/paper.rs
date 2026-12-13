@@ -265,6 +265,24 @@ impl SystemInput {
             .unzip();
     }
 
+    pub(crate) fn can_locate_paper_field(&self, field: SystemInputField) -> bool {
+        use SystemInputField::*;
+        match field {
+            PaperSectionTemplate(i) | PaperSectionName(i)
+                if self.paper_revision_locks_section(i) =>
+            {
+                false
+            }
+            PaperSectionTemplate(_) | PaperSectionName(_) => {
+                self.paper_choice_hint(field).is_none()
+            }
+            _ if self.paper_revision_scope_locked() => false,
+            _ if field.is_paper_search() => self.paper_choice_hint(field).is_none(),
+            _ if field.is_paper_choice() => !self.paper_choices(field).is_empty(),
+            _ => matches!(field, PaperYear | PaperName | PaperDuration),
+        }
+    }
+
     pub(crate) fn paper_choice_hint(&self, field: SystemInputField) -> Option<&'static str> {
         use SystemInputField::*;
         let paper = &self.paper;
@@ -714,6 +732,37 @@ impl Desktop {
         self.system_input.expanded_catalog = None;
         self.focus_after_render = Some(return_focus);
         cx.notify();
+    }
+
+    pub(crate) fn locate_paper_issue(
+        &mut self,
+        field: SystemInputField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use SystemInputField::*;
+        if !self.system_input.can_locate_paper_field(field) || !self.finish_active_field(cx) {
+            return;
+        }
+        if matches!(field, PaperStage | PaperGrade | PaperYear) {
+            self.system_input.paper_setup.details_open = true;
+        }
+        if let Some(anchor) = self.system_input.paper_anchor(field) {
+            anchor.scroll_to(window, cx);
+        }
+        if field.is_paper_search() {
+            self.open_paper_search(field, window, cx);
+        } else if field.is_paper_choice() {
+            self.system_input.close_editor();
+            self.system_input.expanded_catalog = Some(field);
+            if let Some(id) = field.paper_focus_id() {
+                window.focus(&self.focus_item(id, cx), cx);
+            }
+            cx.notify();
+        } else {
+            let value = self.system_input.paper_field_value(field);
+            self.start_inline_field_edit(field, value, window, cx);
+        }
     }
 
     pub(crate) fn open_paper_search(

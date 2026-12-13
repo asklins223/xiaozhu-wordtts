@@ -1,17 +1,42 @@
 use wordtts_protocol::{
     AutomationBlocker, AutomationGoal, AutomationPhase, AutomationRun, AutomationStatus,
-    InputRunStatus, Stage, SystemInputState,
+    InputRunStatus, Stage, SystemInputState, WorkflowAction,
 };
 
 use crate::components::workflow_orb::OrbMood;
 use crate::{Desktop, STOPPING_GENERATION};
 
 impl Desktop {
+    pub(super) fn next_workflow_action(&self) -> Option<WorkflowAction> {
+        self.workflow
+            .state
+            .primary_action(self.workflow_input().map(|input| input.status))
+    }
+
+    pub(crate) fn plan_button_label(&self, compact: bool) -> &'static str {
+        if let Some(id) = self.workflow.job_id {
+            if self.workflow.conflicts.contains_key(&id) {
+                return "核对草稿";
+            }
+            if self.workflow.failed_choices.contains(&id) {
+                return "重试保存";
+            }
+        }
+        match self.next_workflow_action() {
+            Some(WorkflowAction::CheckSpeech) => "核对合成",
+            Some(WorkflowAction::CheckPlatform) => "核对录入",
+            Some(WorkflowAction::StopInput) | None => "录入进度",
+            _ if compact => "执行计划",
+            _ => "智能执行计划",
+        }
+    }
+
     pub(super) fn workflow_input(&self) -> Option<&SystemInputState> {
         let job = self.job.as_ref()?;
-        self.system_input.state.as_deref().filter(|input| {
-            job.stage == Stage::Accepted && input.plan.audio_revision == job.generation
-        })
+        self.system_input
+            .state
+            .as_deref()
+            .filter(|input| input.current_for(job))
     }
 
     pub(super) fn current_workflow_run(&self) -> Option<&AutomationRun> {
@@ -20,11 +45,6 @@ impl Desktop {
         let input_version = self.workflow_input().map(|input| input.version);
         (self.workflow.job_id == Some(job.id) && current(run, job.version, input_version))
             .then_some(run)
-    }
-
-    pub(super) fn workflow_voice_blocked(&self) -> bool {
-        self.current_workflow_run()
-            .is_some_and(|run| run.blocker == Some(AutomationBlocker::Voices))
     }
 
     pub(super) fn workflow_input_blocked(&self) -> bool {

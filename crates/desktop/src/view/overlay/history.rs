@@ -8,7 +8,7 @@ use wordtts_protocol::{InputRunStatus, JobSummary, Stage};
 use super::ago;
 use crate::Desktop;
 use crate::app::HistoryChoice;
-use crate::components::material::{Surface, surface};
+use crate::components::material::{Surface, alpha, surface};
 use crate::components::motion::revealing;
 use crate::components::segmented::Segmented;
 use crate::components::{Icon, Palette, Tone, caption, icon, title};
@@ -107,6 +107,13 @@ impl Desktop {
                 .max_h(height),
             );
         }
+        let body = self.view_motion.overlay.history_height.fit(
+            div().child(body),
+            height,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
+            self.history.loading,
+            std::time::Instant::now(),
+        );
         div()
             .flex()
             .flex_col()
@@ -160,54 +167,68 @@ impl Desktop {
             job.title.clone()
         };
         let (stage_text, stage_color) = history_stage(job.stage, job.entry_status, palette);
+        let format = job
+            .filename
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_uppercase())
+            .filter(|ext| matches!(ext.as_str(), "DOCX" | "XLSX"));
+        let mut context = Vec::new();
+        if current {
+            context.push("当前文稿".into());
+        }
+        if label != job.filename {
+            context.push(job.filename.clone());
+        } else if let Some(format) = format {
+            context.push(format);
+        }
+        context.push(ago(job.created_at));
         let body = div()
             .w_full()
             .flex()
             .items_center()
             .gap(px(11.))
-            .child(icon(Icon::Paper, palette.muted, 17.))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(34.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if current {
+                        palette.selected
+                    } else {
+                        palette.field
+                    })
+                    .child(icon(
+                        Icon::Paper,
+                        if current {
+                            palette.selected_text
+                        } else {
+                            palette.muted
+                        },
+                        17.,
+                    )),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .gap(px(2.))
                     .child(title(label, 14.).truncate())
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(palette.muted)
-                                    .child(job.filename.clone()),
-                            )
-                            .child(div().flex_none().text_color(palette.muted).child(" · "))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(stage_color)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(stage_text),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(palette.muted)
-                                    .child(format!(" · {}", ago(job.created_at))),
-                            ),
-                    ),
+                    .child(caption(context.join("  ·  "), palette.muted).truncate()),
             )
-            .children(current.then(|| {
-                caption("当前文稿", palette.selected_text)
+            .child(
+                caption(stage_text, stage_color)
                     .font_weight(FontWeight::MEDIUM)
                     .flex_none()
-            }));
+                    .bg(alpha(stage_color, 0.09))
+                    .rounded_full()
+                    .px(px(9.))
+                    .py(px(3.)),
+            );
         let open = self
             .control(
                 &format!("job-{id}"),
@@ -393,7 +414,7 @@ fn history_stage(
         Stage::Draft => ("待生成", palette.muted),
         Stage::Generating => ("生成中", palette.selected_text),
         Stage::Ready => ("音频待确认", palette.selected_text),
-        Stage::Accepted => entry.map_or(("音频已交付", palette.success), |status| {
+        Stage::Accepted => entry.map_or(("音频已确认", palette.success), |status| {
             let color = match status {
                 InputRunStatus::Succeeded => palette.success,
                 InputRunStatus::Ready | InputRunStatus::Running | InputRunStatus::Cancelling => {

@@ -4,7 +4,10 @@ pub(super) mod model;
 mod paper_scope;
 mod runtime;
 mod suggestions;
+pub(super) mod training;
 pub(super) mod workflow;
+
+pub(crate) use decision_readout::CONTRACT as DECISION_CONTRACT;
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -51,7 +54,7 @@ pub fn assess(job: &Job) -> AutomationAssessment {
     if let Some(kind) = entry_kind {
         if kind == EntryKind::Paper {
             facts.extend(paper_category_fact(job));
-            facts.push(paper_type_fact(job));
+            facts.extend(paper_type_fact(job));
         }
         facts.push(fact(
             "entry.kind",
@@ -112,6 +115,7 @@ pub fn assess(job: &Job) -> AutomationAssessment {
 }
 
 const PAPER_CATEGORY_CONFLICT: &str = "title_structure_conflict";
+const PAPER_TYPE_CONFLICT: &str = "paper_type_conflict";
 
 fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
     let manuscript = &job.manuscript;
@@ -120,10 +124,7 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
         .groups
         .iter()
         .map(|suite| {
-            suite
-                .groups
-                .iter()
-                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
+            suite_questions(suite)
                 .map(|group| group.title.as_str())
                 .collect::<BTreeSet<_>>()
         })
@@ -135,9 +136,17 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
         .into_iter()
         .chain(review.groups.iter().map(|suite| suite.title.as_str()));
     let named_exam = headings.clone().any(|title| {
-        ["听说测试", "听说考试", "听说试卷", "综合套卷"]
-            .iter()
-            .any(|marker| title.contains(marker))
+        [
+            "听说测试",
+            "听说考试",
+            "听说试卷",
+            "听说模拟卷",
+            "听说综合卷",
+            "综合套卷",
+            "听说整卷",
+        ]
+        .iter()
+        .any(|marker| title.contains(marker))
     });
     let named_practice = headings.clone().any(|title| title.contains("专项"));
     let sections = paper_sections(job);
@@ -172,14 +181,20 @@ fn paper_category_fact(job: &Job) -> Option<AutomationFact> {
 }
 
 fn question_groups(job: &Job) -> impl Iterator<Item = &wordtts_protocol::ReviewGroup> {
-    job.manuscript.review.iter().flat_map(|review| {
-        review.groups.iter().flat_map(|suite| {
-            suite
-                .groups
-                .iter()
-                .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
-        })
-    })
+    job.manuscript
+        .review
+        .iter()
+        .flat_map(|review| &review.groups)
+        .flat_map(suite_questions)
+}
+
+fn suite_questions(
+    suite: &wordtts_protocol::ReviewGroup,
+) -> impl Iterator<Item = &wordtts_protocol::ReviewGroup> {
+    suite
+        .groups
+        .iter()
+        .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
 }
 
 fn paper_preamble(job: &Job) -> impl Iterator<Item = &str> {
@@ -213,22 +228,13 @@ fn paper_field_value<'a>(line: &'a str, names: &[&str]) -> Option<&'a str> {
     (names.contains(&label.trim()) && !value.is_empty()).then_some(value)
 }
 
-fn paper_type_fact(job: &Job) -> AutomationFact {
-    let metadata = format!("{} {}", job.manuscript.filename, job.manuscript.title);
-    let normalized = normalize_metadata(&metadata);
-    let (value, confidence, source) = if normalized.contains("期末") {
-        ("期末模拟题", 95, "title")
-    } else if ["阶段", "期中", "月考", "周测", "周练"]
-        .iter()
-        .any(|marker| normalized.contains(marker))
-    {
-        ("阶段测试题", 95, "title")
-    } else if normalized.contains("单元") || extract_unit(&normalized).is_some() {
-        ("单元测试题", 95, "title_or_unit")
-    } else {
-        ("阶段测试题", 60, "generic_default")
+fn paper_type_fact(job: &Job) -> Option<AutomationFact> {
+    let (value, confidence, source) = match paper_scope::paper_type(job) {
+        paper_scope::PaperTypeHint::Confirmed(kind, source) => (kind.label(), 95, source),
+        paper_scope::PaperTypeHint::NeedsReview => ("待确认", 0, PAPER_TYPE_CONFLICT),
+        paper_scope::PaperTypeHint::Unspecified => return None,
     };
-    fact("entry.paper_type", value, confidence, source)
+    Some(fact("entry.paper_type", value, confidence, source))
 }
 
 fn roles_len(job: &Job) -> usize {
@@ -408,6 +414,7 @@ mod tests {
             generation: 0,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: Vec::new(),
             error: None,
         }

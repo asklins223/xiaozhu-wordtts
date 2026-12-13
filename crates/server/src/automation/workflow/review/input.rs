@@ -7,6 +7,7 @@ use wordtts_protocol::{
 };
 
 use super::{Base, Edit, Plan, Row};
+use crate::automation::suggestions::Decision;
 use crate::automation::suggestions::input::{self, InputSuggestion};
 use crate::error::ServiceError;
 use crate::store::Store;
@@ -195,6 +196,13 @@ pub(super) fn plan(
                 _ => input::blank_paper(),
             };
             rows.extend(PaperField::ALL.into_iter().filter_map(|field| {
+                if matches!(field, PaperField::Year | PaperField::Duration)
+                    && !decisions.iter().any(|d| {
+                        d.applied && d.field.strip_prefix("paper.") == Some(field.keys()[0])
+                    })
+                {
+                    return None;
+                }
                 let label = field.label().into();
                 let before = field.display(&current);
                 let after = field.display(paper);
@@ -204,6 +212,13 @@ pub(super) fn plan(
                         .iter()
                         .any(|decision| decision.field == "paper.category" && decision.applied)
                         .then(|| Row::recommended(label, before, after, edit))
+                } else if matches!(field, PaperField::Type) && after.is_empty() {
+                    decisions
+                        .iter()
+                        .find(|decision| {
+                            decision.field == "paper.type" && !decision.candidates.is_empty()
+                        })
+                        .map(|decision| paper_choices(label, &before, decision, Edit::PaperType))
                 } else {
                     Row::one(label, before, after, edit)
                 }
@@ -211,35 +226,12 @@ pub(super) fn plan(
             if let Some(templates) = decisions.iter().find(|decision| {
                 decision.field == "paper.template" && !decision.candidates.is_empty()
             }) {
-                let recommended = templates
-                    .accepted()
-                    .and_then(|id| templates.candidates.iter().position(|item| item.id == id));
-                rows.push(Row {
-                    public: AutomationReviewRow {
-                        label: "试卷模板".into(),
-                        current: (!current.template_name.is_empty())
-                            .then(|| current.template_name.clone()),
-                        candidates: templates
-                            .candidates
-                            .iter()
-                            .map(|item| AutomationReviewCandidate {
-                                label: item.label.clone(),
-                                voice_id: None,
-                            })
-                            .collect(),
-                        recommended,
-                    },
-                    options: templates
-                        .candidates
-                        .iter()
-                        .map(|item| {
-                            Edit::Template(PaperChoice {
-                                id: item.id.clone(),
-                                label: item.label.clone(),
-                            })
-                        })
-                        .collect(),
-                });
+                rows.push(paper_choices(
+                    "试卷模板".into(),
+                    &current.template_name,
+                    templates,
+                    Edit::Template,
+                ));
             }
             SystemInputConfig::Paper(current)
         }
@@ -276,6 +268,41 @@ pub(super) fn plan(
     })
 }
 
+fn paper_choices(
+    label: String,
+    current: &str,
+    decision: &Decision,
+    edit: fn(PaperChoice) -> Edit,
+) -> Row {
+    Row {
+        public: AutomationReviewRow {
+            label,
+            current: (!current.is_empty()).then(|| current.to_owned()),
+            candidates: decision
+                .candidates
+                .iter()
+                .map(|item| AutomationReviewCandidate {
+                    label: item.label.clone(),
+                    voice_id: None,
+                })
+                .collect(),
+            recommended: decision
+                .accepted()
+                .and_then(|id| decision.candidates.iter().position(|item| item.id == id)),
+        },
+        options: decision
+            .candidates
+            .iter()
+            .map(|item| {
+                edit(PaperChoice {
+                    id: item.id.clone(),
+                    label: item.label.clone(),
+                })
+            })
+            .collect(),
+    }
+}
+
 pub(super) fn apply(
     store: &Store,
     current: &SystemInputConfig,
@@ -287,15 +314,26 @@ pub(super) fn apply(
             let mut next = current.clone();
             let mut category_confirmed = false;
             let mut template = None;
+            let mut paper_type = None;
             for edit in selected {
                 match edit {
                     Edit::Paper(field) => {
                         field.copy(&mut next, proposed);
                         category_confirmed |= matches!(field, PaperField::Category);
                     }
+                    Edit::PaperType(choice) => paper_type = Some(choice),
                     Edit::Template(choice) => template = Some(choice),
                     _ => return Err(ServiceError::invalid("所选候选与试卷不符")),
                 }
+            }
+            if let Some(choice) = paper_type {
+                if next.category != PaperCategory::ListeningExam || !next.entry_mode.is_whole() {
+                    return Err(ServiceError::conflict(
+                        "试卷类型适用于听说考试，请一并确认试卷分类",
+                    ));
+                }
+                next.paper_type_id = Some(choice.id.clone());
+                next.paper_type_label = Some(choice.label.clone());
             }
             if category_confirmed && next.category == PaperCategory::QuestionPractice {
                 next.paper_type_id = None;

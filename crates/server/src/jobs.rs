@@ -47,7 +47,41 @@ pub fn prepare(
     request: GenerateRequest,
     voices: &[Voice],
 ) -> Result<Job, ServiceError> {
-    let mut job = store.read(id)?;
+    let job = store.read(id)?;
+    let (job, resume_generation) = preview(store, job, request, voices)?;
+    commit_preview(store, job, resume_generation)
+}
+
+pub(crate) fn commit_preview(
+    store: &Store,
+    job: Job,
+    resume_generation: bool,
+) -> Result<Job, ServiceError> {
+    let version = job.version;
+    let id = job.id;
+    if job.stage != Stage::Generating {
+        return Ok(job);
+    }
+    let _input = store.input_write.lock().unwrap();
+    ensure_input_idle(store, id)?;
+    let job = store.modify(id, Some(version), |latest| {
+        if !resume_generation {
+            reuse::seed(store, latest, &job).map_err(ServiceError::internal)?;
+        }
+        *latest = job;
+        Ok(())
+    })?;
+    clear_live_progress(id);
+    Ok(job)
+}
+
+pub(crate) fn preview(
+    store: &Store,
+    mut job: Job,
+    request: GenerateRequest,
+    voices: &[Voice],
+) -> Result<(Job, bool), ServiceError> {
+    use wordtts_protocol::GenerationIntent;
     if job.version != request.expected_version {
         return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
     }
@@ -70,6 +104,32 @@ pub fn prepare(
     if !request.segments.iter().any(|edit| edit.included) {
         return Err(ServiceError::invalid("请至少选一段文字"));
     }
+    let same_selection = request
+        .segments
+        .iter()
+        .zip(&job.manuscript.segments)
+        .all(|(edit, segment)| edit.included == segment.included);
+    if matches!(job.stage, Stage::Ready | Stage::Accepted)
+        && same_selection
+        && (request.intent == GenerationIntent::FillMissing
+            || (job.settings == request.settings
+                && request.intent == GenerationIntent::RefreshChanged))
+        && verify_delivery(store, &job).is_ok()
+    {
+        return Ok((job, false));
+    }
+    // 恢复原作品沿用生成时的音色快照，即使刷新后的目录缺少旧音色。
+    let original_snapshot = job.voice_snapshot.clone();
+    let voices = if job.stage == Stage::Failed
+        && same_selection
+        && job.settings == request.settings
+        && request.intent == GenerationIntent::RefreshChanged
+        && !original_snapshot.is_empty()
+    {
+        &original_snapshot
+    } else {
+        voices
+    };
     let mut settings = request.settings;
     crate::source::speakers::populate(&mut job.manuscript);
     keep_document_roles(&job, &mut settings);
@@ -118,23 +178,31 @@ pub fn prepare(
         }
         settings.set_voice(slot, Some(selected.id.clone()));
     }
-    let same_selection = request
-        .segments
-        .iter()
-        .zip(&job.manuscript.segments)
-        .all(|(edit, segment)| edit.included == segment.included);
     let same_settings = job.settings == settings;
     let resume_generation = job.stage == Stage::Failed
         && same_selection
         && same_settings
-        && !job.voice_snapshot.is_empty();
-    let regenerate =
-        matches!(job.stage, Stage::Ready | Stage::Accepted) && same_selection && same_settings;
-    job.audio = if regenerate {
-        Vec::new()
-    } else {
-        reuse::unchanged_clips(store, &job, &request.segments, &settings)
-    };
+        && !job.voice_snapshot.is_empty()
+        && request.intent == GenerationIntent::RefreshChanged;
+    let pending = composite::submit::outstanding(&store.root, job.id)
+        .map_err(|e| ServiceError::conflict(e.to_string()))?;
+    if pending
+        .iter()
+        .any(|item| item.works_id.is_none() || !resume_generation)
+    {
+        return Err(ServiceError::conflict(
+            "有未完成的讯飞作品，请先核对或按原设置继续下载",
+        ));
+    }
+    let clips = reuse::unchanged_clips(store, &job, &request.segments, &settings, request.intent);
+    if matches!(job.stage, Stage::Ready | Stage::Accepted)
+        && same_selection
+        && clips.len() == job.audio.len()
+        && verify_delivery(store, &job).is_ok()
+    {
+        return Ok((job, false));
+    }
+    job.audio = clips;
     for (edit, segment) in request.segments.iter().zip(&mut job.manuscript.segments) {
         segment.included = edit.included;
     }
@@ -147,17 +215,8 @@ pub fn prepare(
     job.generation_paused = false;
     job.generation_stopped = false;
     job.error = None;
-    let _input = store.input_write.lock().unwrap();
-    ensure_input_idle(store, id)?;
-    let job = store.modify(id, Some(request.expected_version), |latest| {
-        if !resume_generation {
-            reuse::seed(store, latest, &job).map_err(ServiceError::internal)?;
-        }
-        *latest = job;
-        Ok(())
-    })?;
-    clear_live_progress(id);
-    Ok(job)
+    job.approval = None;
+    Ok((job, resume_generation))
 }
 
 fn validate_voice_settings(settings: &VoiceSettings) -> Result<(), ServiceError> {
@@ -198,6 +257,12 @@ pub fn save_voice_settings(
     request: VoiceSettingsRequest,
 ) -> Result<Job, ServiceError> {
     validate_voice_settings(&request.settings)?;
+    if !composite::submit::outstanding(&store.root, id)
+        .map_err(|e| ServiceError::conflict(e.to_string()))?
+        .is_empty()
+    {
+        return Err(ServiceError::conflict("请先核对或继续下载已有讯飞作品"));
+    }
     let _input = store.input_write.lock().unwrap();
     ensure_input_idle(store, id)?;
     store.modify(id, Some(request.expected_version), |job| {
@@ -210,6 +275,7 @@ pub fn save_voice_settings(
         if job.settings != settings {
             job.settings = settings;
             job.stage = Stage::Draft;
+            job.approval = None;
             job.error = None;
             job.generation_stopped = false;
         }
@@ -270,23 +336,34 @@ pub fn generate(store: &Store, job: &Job) {
     }
 }
 
-fn generate_clips(store: &Store, job: &Job) -> Result<()> {
-    let directory = store.generation_dir(job);
-    fs::create_dir_all(&directory)?;
-    let overall_total = job
-        .manuscript
-        .segments
-        .iter()
-        .filter(|segment| segment.included)
-        .count();
+pub(crate) fn planned_batches(store: &Store, job: &Job, resume: bool) -> Result<Vec<Vec<u32>>> {
     let completed = job
         .audio
         .iter()
-        .filter(|clip| clip_valid(store, job, clip))
         .map(|clip| clip.segment_id)
         .collect::<HashSet<_>>();
-    let already = completed.len();
-    let seeded = reuse::seeded(&directory)?;
+    if job
+        .manuscript
+        .segments
+        .iter()
+        .all(|s| !s.included || completed.contains(&s.id))
+    {
+        return Ok(vec![]);
+    }
+    let seeded = if resume {
+        reuse::seeded(&store.generation_dir(job))?
+    } else {
+        completed.clone()
+    };
+    let works = planned_works(job, &seeded, &completed)?;
+    composite::submit::new_batches(&store.root, job.id, job.generation, &works)
+}
+
+fn planned_works(
+    job: &Job,
+    seeded: &HashSet<u32>,
+    completed: &HashSet<u32>,
+) -> Result<Vec<composite::plan::Work>> {
     let mut items = Vec::new();
     for segment in job.manuscript.segments.iter().filter(|segment| {
         segment.included && (!seeded.contains(&segment.id) || !completed.contains(&segment.id))
@@ -308,17 +385,42 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
         }
         items.push(composite::plan::Item::new(segment.id, rows)?);
     }
+    // Plan against the full selection so a partially published work keeps its
+    // submission key and cuts even when some of its clips already exist.
+    let mut works = composite::plan::plan(items)?
+        .into_iter()
+        .filter(|work| work.item_ids().any(|id| !completed.contains(&id)))
+        .collect::<Vec<_>>();
+    for work in &mut works {
+        let key = composite::submit::submission_key(job.id, job.generation, work);
+        work.name = format!("wordtts_{}_{}", &key[..16], job.generation);
+    }
+    Ok(works)
+}
+
+fn generate_clips(store: &Store, job: &Job) -> Result<()> {
+    let directory = store.generation_dir(job);
+    fs::create_dir_all(&directory)?;
+    let overall_total = job
+        .manuscript
+        .segments
+        .iter()
+        .filter(|segment| segment.included)
+        .count();
+    let completed = job
+        .audio
+        .iter()
+        .filter(|clip| clip_valid(store, job, clip))
+        .map(|clip| clip.segment_id)
+        .collect::<HashSet<_>>();
+    let already = completed.len();
+    let seeded = reuse::seeded(&directory)?;
+    ensure!(
+        completed.len() == job.audio.len(),
+        "复用文件发生变化，请重新预检"
+    );
     if already < overall_total {
-        // Plan against the full selection so a partially published work keeps its
-        // submission key and cuts even when some of its clips already exist.
-        let mut works = composite::plan::plan(items)?
-            .into_iter()
-            .filter(|work| work.item_ids().any(|id| !completed.contains(&id)))
-            .collect::<Vec<_>>();
-        for work in &mut works {
-            let key = composite::submit::submission_key(job.id, job.generation, work);
-            work.name = format!("wordtts_{}", &key[..16]);
-        }
+        let works = planned_works(job, &seeded, &completed)?;
         let total = overall_total - already;
         let merged_dir = directory.join("composite");
         let gate = || Ok(store.wait_for_generation(job));
@@ -384,6 +486,10 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
     if !store.wait_for_generation(job) {
         return Ok(());
     }
+    let delivered = store.read(job.id)?;
+    check_generation(&delivered, job.generation)?;
+    verify_delivery(store, &delivered)?;
+    composite::submit::finish_delivered(&store.root, job.id, &delivered.audio)?;
     store.modify(job.id, None, |latest| {
         check_generation(latest, job.generation)?;
         latest.stage = Stage::Ready;
@@ -490,17 +596,32 @@ fn check_generation(job: &Job, generation: u64) -> Result<(), ServiceError> {
 }
 
 pub fn accept(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError> {
+    approve(store, id, version, wordtts_protocol::AudioApproval::Manual)
+}
+
+pub(crate) fn approve(
+    store: &Store,
+    id: Uuid,
+    version: u64,
+    approval: wordtts_protocol::AudioApproval,
+) -> Result<Job, ServiceError> {
     // sha256 只读快照，避免在 store.modify 的全局写锁内计算大文件摘要。
     let snapshot = store.read(id)?;
     if snapshot.version != version {
         return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
     }
-    if snapshot.stage != Stage::Ready {
+    let can_confirm = |job: &Job| {
+        job.stage == Stage::Ready
+            || job.stage == Stage::Accepted
+                && approval == wordtts_protocol::AudioApproval::Manual
+                && job.approval == Some(wordtts_protocol::AudioApproval::Automatic)
+    };
+    if !can_confirm(&snapshot) {
         return Err(ServiceError::conflict("音频生成完毕后才能确认"));
     }
     let verified = verify_delivery(store, &snapshot)?;
     store.modify(id, Some(version), |job| {
-        if job.stage != Stage::Ready {
+        if !can_confirm(job) {
             return Err(ServiceError::conflict("音频生成完毕后才能确认"));
         }
         for (segment_id, hash, bytes) in &verified {
@@ -520,6 +641,7 @@ pub fn accept(store: &Store, id: Uuid, version: u64) -> Result<Job, ServiceError
             }
             job.audio[index].sha256 = Some(hash.clone());
         }
+        job.approval = Some(approval);
         job.stage = Stage::Accepted;
         Ok(())
     })

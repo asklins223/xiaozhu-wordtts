@@ -1,5 +1,5 @@
 use gpui::{
-    Background, BoxShadow, ColorExt, Div, Rgba, WindowAppearance, div, linear_color_stop,
+    Background, BoxShadow, ColorExt, Div, Pixels, Rgba, WindowAppearance, div, linear_color_stop,
     linear_gradient, point, prelude::*, px, rgb, rgb_to_hsla,
 };
 
@@ -112,7 +112,7 @@ impl Palette {
         self.glass_alpha >= 1.
     }
 
-    pub(super) fn is_dark(self) -> bool {
+    pub(crate) fn is_dark(self) -> bool {
         self.dark
     }
 }
@@ -132,12 +132,13 @@ fn gradient(angle: f32, start: Rgba, end: Rgba, stop: f32) -> Background {
     )
 }
 
-pub(crate) fn backdrop(palette: Palette) -> Div {
+pub(crate) fn backdrop(palette: Palette, radius: Pixels) -> Div {
     div()
         .absolute()
         .inset_0()
+        .rounded(radius)
         .bg(gradient(132., palette.tint, palette.canvas, 0.70))
-        .child(div().absolute().inset_0().bg(gradient(
+        .child(div().absolute().inset_0().rounded(radius).bg(gradient(
             324.,
             alpha(palette.ambient, 0.56),
             alpha(palette.ambient, 0.),

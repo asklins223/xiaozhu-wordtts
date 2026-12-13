@@ -2,31 +2,59 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ServiceError;
 
+pub(super) use super::decision_readout::{Input, Task};
+
 pub(super) mod input;
 pub(super) mod voice;
 
-/// 本机模型负责的训练任务。证据不足时模型会要求人工确认。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Task {
-    Voice,
-    City,
-    Grade,
-    PaperCategory,
-    PaperType,
-    PaperTemplate,
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum Answer {
     Selected { index: usize, confidence: u8 },
     Unsure,
 }
 
 pub(super) trait Decider {
-    fn choose(&self, task: Task, evidence: &str, options: &[&str]) -> Result<Answer, ServiceError>;
+    fn choose(&self, input: &Input) -> Result<Inference, ServiceError>;
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone)]
+pub(super) struct Inference {
+    pub(super) answer: Answer,
+    pub(super) model_sha256: String,
+}
+
+pub(super) struct Assessment {
+    input: Input,
+    inference: Option<Inference>,
+    error: Option<String>,
+}
+
+impl Assessment {
+    pub(super) fn evaluate(input: Option<Input>, decider: Option<&dyn Decider>) -> Option<Self> {
+        let input = input?;
+        let mut failure = None;
+        let inference = decider.and_then(|decider| match decider.choose(&input) {
+            Ok(inference) => Some(inference),
+            Err(error) => {
+                eprintln!("本机判定模型未能判断 {:?}：{error}", input.task);
+                failure = Some(error.message);
+                None
+            }
+        });
+        Some(Self {
+            input,
+            inference,
+            error: failure,
+        })
+    }
+
+    pub(super) fn answer(&self) -> Option<Answer> {
+        self.inference.as_ref().map(|inference| inference.answer)
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Catalog {
     Voice,
@@ -34,7 +62,7 @@ pub(super) enum Catalog {
     Textbook,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct Decision {
     pub(super) field: String,
     pub(super) catalog: Catalog,
@@ -44,13 +72,19 @@ pub(super) struct Decision {
     pub(super) applied: bool,
     pub(super) model: Option<String>,
     pub(super) evidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_input: Option<Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_answer: Option<Answer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) inference_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) catalog_context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) input_context: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct Candidate {
     pub(super) id: String,
     pub(super) label: String,
@@ -93,6 +127,9 @@ impl Decision {
             applied,
             model: None,
             evidence: evidence.into(),
+            model_input: None,
+            model_answer: None,
+            inference_error: None,
             catalog_context: None,
             input_context: None,
         }
@@ -107,15 +144,31 @@ impl Decision {
         Some(value.is_some_and(|value| value == candidate.id || value == candidate.label))
     }
 
+    pub(super) fn requires_voice_confirmation(&self) -> bool {
+        !self.applied || self.model.as_deref() == Some("english-name-gender-v1")
+    }
+
     pub(super) fn accepted(&self) -> Option<&str> {
         self.suggested.as_deref().filter(|_| self.applied)
     }
 
-    fn attribute_to_model(&mut self, confidence: Option<u8>) {
-        self.model = Some(super::model::model_id(super::model::Slot::Decision).into());
-        self.confidence = confidence;
-        if confidence.is_none() {
+    fn record_assessment(&mut self, assessment: Option<Assessment>) {
+        if let Some(assessment) = assessment {
+            self.model_input = Some(assessment.input);
+            self.inference_error = assessment.error;
+            if let Some(inference) = assessment.inference {
+                self.model = Some(format!("sha256:{}", inference.model_sha256));
+                self.model_answer = Some(inference.answer);
+                if let Answer::Selected { confidence, .. } = inference.answer
+                    && self.applied
+                {
+                    self.confidence = Some(confidence);
+                }
+            }
+        }
+        if !self.applied {
             self.suggested = None;
+            self.confidence = None;
         }
     }
 
@@ -123,6 +176,7 @@ impl Decision {
         unit_id: &str,
         suggestion: &wordtts_protocol::TextbookTitleSuggestion,
         input_context: String,
+        model_sha256: Option<String>,
     ) -> Self {
         use wordtts_protocol::{Language, TextbookTitleOrigin};
         let field = match suggestion.language {
@@ -132,7 +186,7 @@ impl Decision {
         let (model, evidence) = match suggestion.origin {
             TextbookTitleOrigin::Published => (None, "乐学已发布课名"),
             TextbookTitleOrigin::LocalTranslation => (
-                Some(super::model::model_id(super::model::Slot::Translation).into()),
+                model_sha256.map(|sha256| format!("sha256:{sha256}")),
                 "本机课名译稿",
             ),
         };
@@ -146,6 +200,9 @@ impl Decision {
             applied: false,
             model,
             evidence: evidence.into(),
+            model_input: None,
+            model_answer: None,
+            inference_error: None,
             catalog_context: None,
             input_context: Some(input_context),
         }

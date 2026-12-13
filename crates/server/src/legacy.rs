@@ -111,6 +111,7 @@ pub fn import_session(session: &Path, root: &Path) -> Result<Uuid> {
         generation: 0,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio: Vec::new(),
         error: None,
     };

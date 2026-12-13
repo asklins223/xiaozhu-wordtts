@@ -15,11 +15,10 @@ use ureq::http::{Response, header};
 use uuid::Uuid;
 use wordtts_protocol::{
     API_VERSION, ApiError, AudioClip, AutomationAssessment, CatalogSync, ENDPOINT_FILE, Endpoint,
-    EntryLookup, EntryLookupRequest, GenerateRequest, Health, Job, JobPage, JobProgress,
-    MAX_JSON_RESPONSE_BYTES, MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog,
-    ReconcileRequest, RecordingImport, ReviewImageFormat, SystemInputRequest, SystemInputState,
-    TextbookCatalog, TextbookInputDraft, VersionRequest, Voice, VoiceAssetKind,
-    VoiceSettingsRequest, data_dir,
+    EntryLookup, EntryLookupRequest, Health, Job, JobPage, JobProgress, MAX_JSON_RESPONSE_BYTES,
+    MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog, ReconcileRequest, RecordingImport,
+    ReviewImageFormat, SystemInputRequest, SystemInputState, TextbookCatalog, TextbookInputDraft,
+    VersionRequest, Voice, VoiceAssetKind, VoiceSettingsRequest, data_dir,
 };
 
 mod avatar;
@@ -245,8 +244,9 @@ impl Client {
         self.get("/collection/status")
     }
 
-    pub fn export_collection(&self, target: &Path) -> Result<()> {
-        let record: wordtts_protocol::CollectionExport = self.post("/collection/export", &())?;
+    pub fn export_collection(&self, full: bool, target: &Path) -> Result<()> {
+        let record: wordtts_protocol::CollectionExport =
+            self.post(&format!("/collection/export?full={full}"), &())?;
         let response = self.get_response(&format!("/collection/exports/{}", record.id))?;
         write_response(response, target, Some((record.bytes, Some(&record.sha256))))
     }
@@ -291,7 +291,11 @@ impl Client {
         self.get(&format!("/jobs/{id}/progress"))
     }
 
-    pub fn import(&self, path: &Path) -> Result<Job> {
+    pub fn import_phase(&self, id: Uuid) -> Result<Option<wordtts_protocol::DocumentPhase>> {
+        self.get(&format!("/imports/{id}"))
+    }
+
+    pub fn import(&self, path: &Path, import_id: Uuid) -> Result<Job> {
         let filename = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -306,6 +310,7 @@ impl Client {
             .agent
             .post(url)
             .query("filename", filename)
+            .query("import_id", import_id.to_string())
             .header(header::AUTHORIZATION, authorization)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CONTENT_LENGTH, bytes.to_string())
@@ -314,8 +319,19 @@ impl Client {
         read_json(response)
     }
 
-    pub fn generate(&self, id: Uuid, request: &GenerateRequest) -> Result<Job> {
-        self.post(&format!("/jobs/{id}/generate"), request)
+    pub(crate) fn workflow_plan(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::AutomationRunRequest,
+    ) -> Result<wordtts_protocol::WorkflowPlan> {
+        self.post(&format!("/jobs/{id}/workflow/plan"), request)
+    }
+    pub(crate) fn speech_check(
+        &self,
+        id: Uuid,
+        request: &wordtts_protocol::SpeechCheck,
+    ) -> Result<Option<String>> {
+        self.post(&format!("/jobs/{id}/workflow/speech-check"), request)
     }
 
     pub fn save_voice_settings(&self, id: Uuid, request: &VoiceSettingsRequest) -> Result<Job> {

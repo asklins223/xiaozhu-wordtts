@@ -107,6 +107,7 @@ pub fn verify_generated_audio(
     );
     let bytes = path.metadata()?.len();
     Ok(AudioClip {
+        origin: wordtts_protocol::ClipOrigin::Synthesized,
         segment_id,
         duration_ms: u64::from(frames) * 1000 / u64::from(info.sample_rate),
         bytes,

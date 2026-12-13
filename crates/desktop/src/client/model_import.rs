@@ -82,6 +82,9 @@ impl Client {
         let response = self
             .agent
             .post(url)
+            .config()
+            .timeout_global(Some(std::time::Duration::from_secs(900)))
+            .build()
             .header(header::AUTHORIZATION, authorization)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CONTENT_LENGTH, size.to_string())

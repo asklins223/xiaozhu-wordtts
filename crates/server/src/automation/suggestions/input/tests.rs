@@ -39,7 +39,9 @@ fn job(title: &str, kind: ReviewKind, groups: Vec<ReviewGroup>) -> Job {
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio: vec![AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id: 1,
             duration_ms: 100,
             bytes: 100,
@@ -185,6 +187,40 @@ fn paper_defaults_and_document_facts_fill_uncertain_fields() -> Result<()> {
 }
 
 #[test]
+fn paper_type_distinguishes_unit_ranges_from_versions_and_leaves_conflicts_open() -> Result<()> {
+    let options = paper_options::options()?;
+    let mut source = job("英语听说录入稿", ReviewKind::Paper, Vec::new());
+    for (filename, title, expected) in [
+        ("外研八上-Us1-4 2A.docx", "Unit 1 英语听说测试", Some("1")),
+        ("七下-U7-2.docx", "第2套听说测试", Some("3")),
+        ("英语 Units 3–6.docx", "跨课听说作业", Some("1")),
+        ("模仿朗读-U4～U7.docx", "英语口语检测", Some("1")),
+        ("英语 Module 2 至 Module 4.docx", "英语口语检测", Some("1")),
+        ("适用第3—5单元.docx", "录入稿", Some("1")),
+        ("Us1-4.docx", "八年级学期末口试模拟", Some("2")),
+        ("期中测试.docx", "八年级期末口试", None),
+        ("听说录入稿.docx", "听说测试题", None),
+    ] {
+        source.manuscript.filename = filename.into();
+        source.manuscript.title = title.into();
+        let draft = SystemInputConfig::Paper(blank_paper());
+        let result = paper(&source, Some(draft), true, options, None, None)?;
+        let SystemInputConfig::Paper(config) = result.config else {
+            panic!("expected paper");
+        };
+        assert_eq!(config.paper_type_id.as_deref(), expected, "{filename}");
+        if expected.is_none() {
+            assert!(
+                result
+                    .waiting
+                    .is_some_and(|message| message.contains("试卷类型"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn preamble_declarations_distinguish_entry_scope_from_reference_material() -> Result<()> {
     let mut source = job("英语期中听说考试", ReviewKind::Paper, Vec::new());
     let notes = |lines: &[&str]| {
@@ -256,12 +292,7 @@ fn conflicting_title_fields_are_kept_for_manual_confirmation() -> Result<()> {
     struct UnexpectedModel;
 
     impl Decider for UnexpectedModel {
-        fn choose(
-            &self,
-            _task: Task,
-            _evidence: &str,
-            _options: &[&str],
-        ) -> Result<Answer, ServiceError> {
+        fn choose(&self, _input: &Input) -> Result<super::super::Inference, ServiceError> {
             panic!("conflicting source metadata must wait for a user choice");
         }
     }
@@ -566,7 +597,7 @@ fn selects_foshan_new_templates_from_the_retelling_reading_stage() -> Result<()>
             expected.unwrap_or_default(),
             "{filename}"
         );
-        let review = paper_template::review(&source, &catalog, &config, None);
+        let (review, _) = paper_template::review(&source, &catalog, &config, None);
         assert_eq!(review.choices.len(), 2, "{filename}");
         assert_eq!(
             review.recommended.as_ref().map(|choice| choice.id.as_str()),
@@ -587,6 +618,7 @@ fn selects_foshan_new_templates_from_the_retelling_reading_stage() -> Result<()>
                 paper_choice("信息转述及询问", "信息转述及询问");
             assert!(
                 paper_template::review(&source, &mismatched_catalog, &config, None)
+                    .0
                     .recommended
                     .is_none(),
                 "模板名称标新但没有新版转述题型"
@@ -619,6 +651,7 @@ fn selects_foshan_new_templates_from_the_retelling_reading_stage() -> Result<()>
             suites.push(without_map);
             assert!(
                 paper_template::review(&mixed, &catalog, &config, None)
+                    .0
                     .recommended
                     .is_none(),
                 "同一文档中每套试卷都要有新版流程的线索"
@@ -627,6 +660,7 @@ fn selects_foshan_new_templates_from_the_retelling_reading_stage() -> Result<()>
             source.manuscript.filename = "佛山七上U6（旧题型）.docx".into();
             assert!(
                 paper_template::review(&source, &catalog, &config, None)
+                    .0
                     .recommended
                     .is_none(),
                 "旧题型标记与阅图流程冲突"
@@ -725,6 +759,7 @@ fn uses_another_chapter_to_scope_a_published_alias_when_the_edition_is_missing()
         .iter()
         .filter(|segment| segment.included)
         .map(|segment| AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id: segment.id,
             ..sample_audio.clone()
         })

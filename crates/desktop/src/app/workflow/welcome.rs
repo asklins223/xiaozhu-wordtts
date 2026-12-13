@@ -97,7 +97,7 @@ impl Desktop {
         let through = self.control(
             "workflow-welcome-continue",
             if has_document {
-                "查看自动流程"
+                "查看执行计划"
             } else {
                 "选择文稿"
             },
@@ -139,12 +139,12 @@ impl Desktop {
                         .flex_col()
                         .gap(px(7.))
                         .p(px(12.))
-                        .child(title("嗨，试试全流程自动执行", 15.))
+                        .child(title("先看执行计划", 15.))
                         .child(caption(
                             if has_document {
-                                "点小球可自动生成音频，也可以接着录入乐学。"
+                                "生成前先核对段落、计费批次和录入目标。可随时点小球查看进度。"
                             } else {
-                                "导入文稿后，点小球就能自动生成音频并录入乐学。"
+                                "导入文稿后，打开执行计划查看待生成的段落和录入目标。"
                             },
                             palette.muted,
                         ))

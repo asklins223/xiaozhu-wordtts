@@ -1,5 +1,5 @@
 use gpui::{Context, Div, FontWeight, Rgba, Stateful, Window, div, prelude::*, px};
-use wordtts_protocol::{AutomationGoal, InputRunStatus, InputUnitStatus, Stage};
+use wordtts_protocol::{InputRunStatus, InputUnitStatus, Stage};
 
 use crate::components::timeline::progress_track;
 use crate::components::workflow_orb::OrbMood;
@@ -7,7 +7,18 @@ use crate::components::{Icon, Palette, Tone, caption, icon};
 use crate::{Desktop, Overlay};
 
 impl Desktop {
-    pub(crate) fn workflow_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn showing_plan(&self) -> bool {
+        self.job.is_some()
+            && !self.workflow.active()
+            && self.next_workflow_action() == Some(wordtts_protocol::WorkflowAction::Plan)
+    }
+
+    pub(crate) fn workflow_panel(
+        &mut self,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if self.job.is_none() {
             return div()
                 .flex()
@@ -31,12 +42,34 @@ impl Desktop {
                     },
                 ));
         }
+        if self.showing_plan() {
+            return self.plan_panel(palette, window, cx);
+        }
         let mood = self.workflow_mood();
         let mut panel = div().flex().flex_col().gap(px(2.));
         if let Some(status) = self.workflow_panel_status(mood, palette) {
             panel = panel.child(status);
         }
         if self.workflow.active() {
+            if let Some(job) = &self.job
+                && job.stage == Stage::Generating
+            {
+                let paused = job.generation_paused;
+                panel = panel.child(self.workflow_action(
+                    "plan-pause",
+                    if paused {
+                        "继续生成"
+                    } else {
+                        "暂停生成"
+                    },
+                    if paused { Icon::Play } else { Icon::Pause },
+                    palette.blue,
+                    mood != OrbMood::Stopping,
+                    palette,
+                    cx,
+                    move |this, _, cx| this.set_generation_paused(!paused, cx),
+                ));
+            }
             return panel.child(self.workflow_action(
                 "automation-stop",
                 "停止自动执行",
@@ -51,21 +84,8 @@ impl Desktop {
         if self.workflow.command {
             return panel;
         }
-        if !self.workflow.choices.is_empty() {
-            return panel.child(self.workflow_action(
-                "automation-save-choices",
-                if self.workflow.saving {
-                    "正在保存选择"
-                } else {
-                    "重试保存选择"
-                },
-                Icon::Reset,
-                palette.blue,
-                !self.workflow.saving,
-                palette,
-                cx,
-                |this, _, cx| this.flush_choices(cx),
-            ));
+        if self.workflow.pending() {
+            return panel.child(self.pending_choices(palette, cx));
         }
 
         let input = self.workflow_input().map(|state| state.status);
@@ -81,169 +101,124 @@ impl Desktop {
                 |this, _, cx| this.stop_system_input(cx),
             ));
         }
-        let needs_reconcile = input == Some(InputRunStatus::Ambiguous);
-        let can_configure = self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.stage == Stage::Accepted)
-            && self.workflow.state.draft.is_some();
-        let has_entry = self.document_entry_kind().is_some();
-        let can_start = self.busy.is_none();
-        let voice_blocked = self.workflow_voice_blocked();
-        let input_blocked = self.workflow_input_blocked();
-        if self.workflow_review_available() {
-            panel = panel.child(self.workflow_action(
-                "automation-review",
-                "挑选建议",
-                Icon::Check,
-                palette.blue,
-                can_start,
-                palette,
-                cx,
-                |this, window, cx| this.open_workflow_review(window, cx),
-            ));
-        } else if voice_blocked {
-            panel = panel.child(self.workflow_action(
-                "automation-adjust-voices",
-                "调整角色音色",
-                Icon::Waveform,
-                palette.blue,
-                can_start,
-                palette,
-                cx,
-                |this, window, cx| this.present(Overlay::ReadingSettings, window, cx),
-            ));
-            if self.workflow_review_needs_model() {
-                panel = panel.child(self.workflow_action(
-                    "automation-import-model",
-                    "导入本机判定模型",
-                    Icon::Gear,
-                    palette.muted,
-                    can_start,
-                    palette,
-                    cx,
-                    |this, window, cx| this.open_extension_settings(window, cx),
-                ));
-            }
-        } else if self.workflow_review_needs_model() {
-            panel = panel.child(self.workflow_action(
-                "automation-import-model",
-                "导入本机判定模型",
-                Icon::Gear,
-                if input_blocked {
-                    palette.muted
-                } else {
-                    palette.blue
-                },
-                can_start,
-                palette,
-                cx,
-                |this, window, cx| this.open_extension_settings(window, cx),
-            ));
-        }
-        if needs_reconcile || can_configure || input_blocked {
-            panel = panel.child(self.workflow_action(
-                "automation-edit-input",
-                if needs_reconcile {
-                    "核对平台记录"
-                } else if input_blocked {
-                    "处理录入待办"
-                } else {
-                    "编辑录入配置"
-                },
-                if needs_reconcile {
-                    Icon::Paper
-                } else {
-                    Icon::Gear
-                },
-                if needs_reconcile {
-                    palette.warning
-                } else if input_blocked {
-                    palette.warning
-                } else {
-                    palette.muted
-                },
-                can_start,
-                palette,
-                cx,
-                move |this, _, cx| {
-                    if needs_reconcile {
-                        this.show_system_input(cx);
-                    } else {
-                        this.open_workflow_draft(cx);
-                    }
-                },
-            ));
-        }
-        let stage = self.job.as_ref().map(|job| job.stage);
-        let audio_ready = matches!(stage, Some(Stage::Ready | Stage::Accepted));
-        let resume_goal = self.workflow_resume_goal();
-        if resume_goal == Some(AutomationGoal::Audio) || !audio_ready {
-            panel = panel.child(self.workflow_action(
-                "automation-goal-audio",
-                if resume_goal == Some(AutomationGoal::Audio) {
-                    "自动继续音频任务"
-                } else {
-                    "只生成音频"
-                },
-                Icon::Waveform,
-                palette.muted,
-                can_start,
-                palette,
-                cx,
-                |this, _, cx| this.start_workflow(AutomationGoal::Audio, cx),
-            ));
-        } else if stage == Some(Stage::Ready) {
-            panel = panel.child(self.workflow_action(
-                "automation-confirm-audio",
-                "确认现有音频",
-                Icon::Waveform,
-                palette.muted,
-                can_start && !self.workflow.command,
-                palette,
-                cx,
-                |this, _, cx| this.confirm_workflow_audio(cx),
-            ));
-        }
-        if has_entry {
-            panel = panel.child(self.workflow_action(
-                "automation-goal-platform",
-                if resume_goal == Some(AutomationGoal::Platform) {
-                    "自动继续全流程"
-                } else if audio_ready {
-                    "继续录入乐学"
-                } else {
-                    "生成音频并录入乐学"
-                },
-                Icon::Arrow,
-                if voice_blocked || input_blocked {
-                    palette.muted
-                } else {
-                    palette.blue
-                },
-                self.can_resume_workflow(AutomationGoal::Platform),
-                palette,
-                cx,
-                |this, _, cx| this.start_workflow(AutomationGoal::Platform, cx),
-            ));
-        }
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.stage == Stage::Generating)
+        if let Some(work) = self
+            .workflow
+            .state
+            .pending_speech
+            .iter()
+            .find(|w| w.works_id.is_none())
+            .cloned()
         {
-            panel = panel.child(self.workflow_action(
-                "automation-stop-generation",
-                "停止生成",
-                Icon::Stop,
-                palette.error,
-                can_start,
+            return panel.child(self.pending_panel(work, palette, cx));
+        }
+        if input == Some(InputRunStatus::Ambiguous) {
+            return panel.child(self.workflow_action(
+                "automation-reconcile",
+                "核对乐学原记录",
+                Icon::Paper,
+                palette.warning,
+                true,
                 palette,
                 cx,
-                |this, _, cx| this.stop_generation(cx),
+                |this, _, cx| this.show_system_input(cx),
             ));
         }
         panel
+    }
+
+    pub(super) fn pending_choices(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let panel = div().flex().flex_col().gap(px(9.));
+        if let Some(id) = self.workflow.job_id
+            && let Some((remote, diffs)) = self.workflow.conflicts.get(&id)
+        {
+            let heading = if diffs.changed_again {
+                "草稿仍在更新，已暂停自动合并"
+            } else {
+                "有同时修改的字段"
+            };
+            let revision = remote.draft_revision;
+            if diffs.fields.is_empty() {
+                return panel
+                    .child(caption(heading, palette.warning))
+                    .child(caption(
+                        format!("已读取服务器第 {revision} 版，独立修改可以合并。"),
+                        palette.muted,
+                    ))
+                    .child(self.control(
+                        "retry-merge",
+                        "继续合并",
+                        Tone::Secondary,
+                        true,
+                        palette,
+                        cx,
+                        move |this, _, cx| {
+                            this.resolve_conflict(id, super::draft::Resolution::Server, cx)
+                        },
+                    ));
+            }
+            let rows = diffs
+                .fields
+                .iter()
+                .map(|line| caption(line.clone(), palette.ink).py(px(4.)))
+                .collect::<Vec<_>>();
+            return panel
+                .child(caption(heading, palette.warning).font_weight(FontWeight::SEMIBOLD))
+                .child(caption(
+                    format!("服务器第 {revision} 版 · 其他独立修改将自动合并"),
+                    palette.muted,
+                ))
+                .children(rows)
+                .child(self.control(
+                    "choose-server",
+                    "冲突项用服务器值",
+                    Tone::Secondary,
+                    true,
+                    palette,
+                    cx,
+                    move |this, _, cx| {
+                        this.resolve_conflict(id, super::draft::Resolution::Server, cx)
+                    },
+                ))
+                .child(self.control(
+                    "choose-local",
+                    "冲突项用本机值",
+                    Tone::Quiet,
+                    true,
+                    palette,
+                    cx,
+                    move |this, _, cx| {
+                        this.resolve_conflict(id, super::draft::Resolution::Local, cx)
+                    },
+                ));
+        }
+
+        let saving = self.workflow.saving || self.workflow.writing;
+        panel
+            .children(
+                self.workflow
+                    .error
+                    .clone()
+                    .map(|error| caption(error, palette.error)),
+            )
+            .child(self.workflow_action(
+                "automation-save-choices",
+                if saving {
+                    "正在保存选择…"
+                } else {
+                    "重试保存选择"
+                },
+                Icon::Reset,
+                palette.blue,
+                !saving,
+                palette,
+                cx,
+                |this, _, cx| {
+                    if let Some(id) = this.workflow.job_id {
+                        this.workflow.failed_choices.remove(&id);
+                    }
+                    this.persist_choices(cx);
+                },
+            ))
     }
 
     fn workflow_panel_status(&self, mood: OrbMood, palette: Palette) -> Option<Div> {
@@ -253,6 +228,8 @@ impl Desktop {
         let input = self.workflow_input();
         let reason = if self.workflow.command {
             None
+        } else if let Some(message) = &self.workflow.connection_error {
+            Some(message.clone())
         } else if self.workflow_input_blocked() {
             Some(if self.workflow.show_input_draft {
                 let count = self.system_input.setup_issues().len();
@@ -262,7 +239,7 @@ impl Desktop {
                     format!("录入配置还剩 {count} 项，请打开待办清单处理。")
                 }
             } else {
-                "录入配置待处理，点击「处理录入待办」查看全部项目。".to_owned()
+                "录入配置待处理，请在执行计划中核对目录与配置。".to_owned()
             })
         } else {
             match mood {
@@ -333,10 +310,14 @@ impl Desktop {
         let title = div()
             .flex()
             .items_center()
-            .justify_between()
             .gap(px(6.))
+            .child(crate::components::document_mark::mark(
+                palette.selected_text,
+                15.,
+            ))
             .child(
                 div()
+                    .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.ink)
                     .child(label),

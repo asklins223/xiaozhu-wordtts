@@ -1,7 +1,7 @@
 //! 导入模型的本机推理：判定模型读候选字母的 logits，翻译模型按训练格式生成译稿。
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
@@ -15,10 +15,10 @@ use serde_json::json;
 use uuid::Uuid;
 use wordtts_protocol::Language;
 
-use super::decision_readout::Readout;
-use super::model::{self, Slot};
+use super::decision_readout::{CONTEXT_TOKENS, Readout};
+use super::model::{self, Identity, Slot};
 use super::runtime;
-use super::suggestions::{Answer, Decider, Task};
+use super::suggestions::{Decider, Inference, Input};
 use crate::browser::ManagedProcess;
 use crate::error::ServiceError;
 use crate::store::{FileRevision, Store, file_revision};
@@ -31,7 +31,41 @@ pub(super) fn exclusive() -> Result<MutexGuard<'static, ()>, ServiceError> {
         .map_err(|_| ServiceError::conflict("正在使用本机模型，请稍后重试"))
 }
 
-struct LocalModel {
+pub(super) fn self_test(root: &Path, slot: Slot, file: &Path) -> Result<(), ServiceError> {
+    let runtime = runtime::ensure(root)?;
+    let session = launch(exclusive()?, slot, &runtime, file).map_err(|error| {
+        ServiceError::conflict(format!("模型启动自检失败，原模型未替换 · {error}"))
+    })?;
+    match slot {
+        Slot::Decision => {
+            let case = Input::new(
+                super::decision_readout::Task::Voice,
+                "Tom: Hello!",
+                [("male", "男声"), ("female", "女声")],
+            )
+            .expect("valid model probe");
+            session
+                .readout(&mut HashMap::new())
+                .choose(&case)
+                .map_err(|e| {
+                    ServiceError::conflict(format!("判定自检失败，原模型未替换 · {}", e.message))
+                })?;
+        }
+        Slot::Translation => {
+            let result = session
+                .infer("把教材课名翻译成简体中文，只输出译文。A Little Bridge", 72)
+                .map_err(|error| {
+                    ServiceError::conflict(format!("翻译自检失败，原模型未替换 · {error}"))
+                })?;
+            if !result.chars().any(|c| ('一'..='鿿').contains(&c)) {
+                return Err(ServiceError::conflict("翻译自检未返回中文，原模型未替换"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct LocalModel {
     // 字段按声明顺序析构。等子进程退出后，下一种模型才可以启动。
     _process: ManagedProcess,
     _guard: MutexGuard<'static, ()>,
@@ -41,20 +75,33 @@ struct LocalModel {
 }
 
 impl LocalModel {
-    fn start(root: &Path, slot: Slot) -> Result<Self, ServiceError> {
-        let guard = exclusive()?;
-        if !model::installed(root, slot) {
+    fn start(store: &Store, slot: Slot) -> Result<(Self, Identity), ServiceError> {
+        let guard = SLOT_LOCK
+            .lock()
+            .map_err(|_| ServiceError::conflict("本机模型运行时暂不可用，请重启后重试"))?;
+        let model_file = model::path(&store.root, slot);
+        if model::validate(&model_file, slot).is_err() {
             return Err(ServiceError::conflict(match slot {
                 Slot::Decision => model::MODEL_REQUIRED,
                 Slot::Translation => model::TRANSLATION_REQUIRED,
             }));
         }
-        let executable = runtime::ensure(root)?;
-        let model_file = model::path(root, slot);
-        launch(guard, slot, &executable, &model_file).map_err(|error| {
+        let identity = model::identity(store, slot)?;
+        let executable = runtime::ensure(&store.root)?;
+        let session = launch(guard, slot, &executable, &model_file).map_err(|error| {
             eprintln!("本机模型启动失败：{error:#}");
             ServiceError::conflict("本机模型暂不可用，请重试")
-        })
+        })?;
+        Ok((session, identity))
+    }
+
+    pub(super) fn for_evaluation(executable: &Path, model: &Path) -> Result<Self> {
+        let guard = exclusive().map_err(|error| anyhow::anyhow!("{error}"))?;
+        launch(guard, Slot::Decision, executable, model)
+    }
+
+    pub(super) fn readout<'a>(&'a self, ids: &'a mut HashMap<u8, u32>) -> Readout<'a> {
+        Readout::new(&self.agent, &self.base, &self.key, ids)
     }
 
     fn infer(&self, prompt: &str, max_tokens: u32) -> Result<String> {
@@ -98,21 +145,17 @@ impl LocalModel {
 
 const CACHED_ANSWERS: usize = 256;
 
-/// 保留同一模型对相同证据的判定，使挑选和采用建议使用同一个结果。
+/// 按模型文件版本缓存判定和译名。预览和采用建议使用同一个推理结果。
 #[derive(Default)]
-pub(crate) struct ModelAnswers(Mutex<VecDeque<(FileRevision, Question, Answer)>>);
-
-#[derive(PartialEq, Eq)]
-struct Question {
-    task: Task,
-    evidence: String,
-    options: Vec<String>,
+pub(crate) struct ModelAnswers {
+    decisions: Mutex<VecDeque<(FileRevision, Input, Inference)>>,
+    translations: Mutex<VecDeque<(FileRevision, Language, String, Translation)>>,
 }
 
 pub(super) struct DecisionModel<'a> {
     store: &'a Store,
-    session: OnceCell<Result<LocalModel, String>>,
-    letter_ids: RefCell<Vec<u32>>,
+    session: OnceCell<Result<(LocalModel, Identity), String>>,
+    letter_ids: RefCell<HashMap<u8, u32>>,
 }
 
 impl<'a> DecisionModel<'a> {
@@ -126,50 +169,67 @@ impl<'a> DecisionModel<'a> {
 }
 
 impl Decider for DecisionModel<'_> {
-    fn choose(&self, task: Task, evidence: &str, options: &[&str]) -> Result<Answer, ServiceError> {
+    fn choose(&self, input: &Input) -> Result<Inference, ServiceError> {
         let path = model::path(&self.store.root, Slot::Decision);
-        let question = Question {
-            task,
-            evidence: evidence.into(),
-            options: options.iter().map(|value| (*value).into()).collect(),
-        };
-        let cache = &self.store.decision_answers.0;
+        let cache = &self.store.model_answers.decisions;
         if let Some(revision) = file_revision(&path)
             && let Some((_, _, answer)) = cache
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(file, previous, _)| *file == revision && *previous == question)
+                .find(|(file, previous, _)| *file == revision && previous == input)
         {
-            return Ok(*answer);
+            return Ok(answer.clone());
         }
-        let session = self
+        let (session, identity) = self
             .session
             .get_or_init(|| {
-                LocalModel::start(&self.store.root, Slot::Decision).map_err(|error| error.message)
+                LocalModel::start(self.store, Slot::Decision).map_err(|error| error.message)
             })
             .as_ref()
             .map_err(|message| ServiceError::conflict(message.clone()))?;
         let mut letter_ids = self.letter_ids.borrow_mut();
-        let answer = Readout::new(&session.agent, &session.base, &session.key, &mut letter_ids)
-            .choose(instruction(task), evidence, options)?;
-        if let Some(revision) = file_revision(&path) {
-            let mut answers = cache.lock().unwrap();
-            if answers.len() == CACHED_ANSWERS {
-                answers.pop_front();
-            }
-            answers.push_back((revision, question, answer));
+        let answer = session.readout(&mut letter_ids).choose(input)?;
+        check_revision(&path, identity)?;
+        let inference = Inference {
+            answer,
+            model_sha256: identity.sha256.clone(),
+        };
+        let mut answers = cache.lock().unwrap();
+        if answers.len() == CACHED_ANSWERS {
+            answers.pop_front();
         }
-        Ok(answer)
+        answers.push_back((identity.revision, input.clone(), inference.clone()));
+        Ok(inference)
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Translation {
+    pub(crate) text: String,
+    pub(crate) model_sha256: String,
+}
+
 pub(crate) fn translate(
-    root: &Path,
+    store: &Store,
     source: &str,
     language: Language,
-) -> Result<String, ServiceError> {
-    let session = LocalModel::start(root, Slot::Translation)?;
+) -> Result<Translation, ServiceError> {
+    let path = model::path(&store.root, Slot::Translation);
+    let cache = &store.model_answers.translations;
+    if let Some(revision) = file_revision(&path)
+        && let Some((_, _, _, result)) =
+            cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(file, target, title, _)| {
+                    *file == revision && *target == language && title == source
+                })
+    {
+        return Ok(result.clone());
+    }
+    let (session, identity) = LocalModel::start(store, Slot::Translation)?;
     // 两种指令在 74 组乐学真实课名上实测各占优一个方向：中译英用旧版指令
     // （完全命中 16 对 13），英译中用续训指令（16 对 11）。
     let prompt = match language {
@@ -180,7 +240,7 @@ pub(crate) fn translate(
             "把教材或读物课名翻译成简体中文。保留人物、数字和标点语气，只写译文。\n课名：{source}"
         ),
     };
-    session
+    let text = session
         .infer(&prompt, 72)
         .map(|content| {
             content
@@ -192,30 +252,25 @@ pub(crate) fn translate(
         .map_err(|error| {
             eprintln!("本机课名翻译失败：{error:#}");
             ServiceError::conflict("本机课名翻译暂不可用，请重试或手动填写")
-        })
+        })?;
+    check_revision(&path, &identity)?;
+    let result = Translation {
+        text,
+        model_sha256: identity.sha256,
+    };
+    let mut answers = cache.lock().unwrap();
+    if answers.len() == CACHED_ANSWERS {
+        answers.pop_front();
+    }
+    answers.push_back((identity.revision, language, source.into(), result.clone()));
+    Ok(result)
 }
 
-fn instruction(task: Task) -> &'static str {
-    match task {
-        Task::Voice => {
-            "判断目标说话者的配音性别。把人物描述归给正确的人。单凭台词提及别人、配音演员的称谓或有矛盾的资料无法判断。只有姓名时，常用性别不明确就待确认。"
-        }
-        Task::City => {
-            "填写试卷适用的地级市。以文稿的考区或明确的录入要求为准。正文地点、作者驻地和旧记录不能单独确定考区。"
-        }
-        Task::Grade => {
-            "填写试卷面向的一个年级。检查文件名、题头或明确的录入要求。理解汉字、阿拉伯数字、G 和 Grade 简写。若写了不同年级且没有哪一项适用的依据，待确认。"
-        }
-        Task::PaperCategory => {
-            "判断文稿是完整的听说考试还是单一题型专项。综合多个不同题型的大题应选择听说考试；只有一种题型且标题指向专项时选择题型专项。依据标题和已解析的大题，不要把正文里的地点或普通练习提示当成考试类型。"
-        }
-        Task::PaperType => {
-            "判断试卷类型。标题包含期末时选期末模拟题；明确的单元名、U数字或Unit数字表示单元测试题；阶段、期中、月考和周测表示阶段测试题。没有更具体证据时选通用的阶段测试题。"
-        }
-        Task::PaperTemplate => {
-            "从已按地区、年级和题型筛选的候选中，选择最适合这份文稿的乐学模板。结合文稿标题、教材册别单元和题型结构。若证据无法区分候选，选择待确认。"
-        }
+fn check_revision(path: &Path, identity: &Identity) -> Result<(), ServiceError> {
+    if file_revision(path) != Some(identity.revision) {
+        return Err(ServiceError::conflict("本机模型文件已变更，请重试"));
     }
+    Ok(())
 }
 
 fn launch(
@@ -238,9 +293,10 @@ fn launch(
         .build()
         .new_agent();
     let context_size = match slot {
-        Slot::Decision => "2048",
-        Slot::Translation => "1024",
-    };
+        Slot::Decision => CONTEXT_TOKENS,
+        Slot::Translation => 1024,
+    }
+    .to_string();
     let mut command = Command::new(executable);
     command
         .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
@@ -252,7 +308,7 @@ fn launch(
             "--no-webui",
             "--no-webui-mcp-proxy",
             "--ctx-size",
-            context_size,
+            &context_size,
             "--parallel",
             "1",
             "--threads",

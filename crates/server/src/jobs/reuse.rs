@@ -15,6 +15,7 @@ pub(super) fn unchanged_clips(
     job: &Job,
     selection: &[SegmentEdit],
     settings: &VoiceSettings,
+    intent: wordtts_protocol::GenerationIntent,
 ) -> Vec<AudioClip> {
     let included: HashMap<_, _> = job
         .manuscript
@@ -30,7 +31,15 @@ pub(super) fn unchanged_clips(
             let Some(segment) = included.get(&clip.segment_id) else {
                 return false;
             };
-            if clip.voices.is_empty() {
+            use wordtts_protocol::{ClipOrigin, GenerationIntent};
+            if intent == GenerationIntent::RegenerateAll {
+                return false;
+            }
+            if clip.origin == ClipOrigin::Imported && intent == GenerationIntent::ReplaceRecordings
+            {
+                return false;
+            }
+            if clip.origin == ClipOrigin::Imported || intent == GenerationIntent::FillMissing {
                 return super::clip_valid(store, job, clip);
             }
             let mut expected = Vec::new();
@@ -154,6 +163,7 @@ mod tests {
             generation: 1,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: Vec::new(),
             error: None,
         };
@@ -166,6 +176,7 @@ mod tests {
         for (id, role, voice) in [(1, "Emma", XUNFEI_AMANDA), (2, "Ethan", XUNFEI_GEORGE)] {
             let clip = b"test clip bytes";
             job.audio.push(AudioClip {
+                origin: wordtts_protocol::ClipOrigin::Synthesized,
                 segment_id: id,
                 duration_ms: 1000,
                 bytes: clip.len() as u64,
@@ -214,6 +225,7 @@ mod tests {
             &store,
             job.id,
             GenerateRequest {
+                intent: Default::default(),
                 expected_version: saved.version,
                 settings,
                 segments: vec![

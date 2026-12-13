@@ -22,14 +22,30 @@ use crate::source::{ExtractedImage, render::ReviewPageAsset};
 pub struct Store {
     pub root: PathBuf,
     pub(super) input_write: Mutex<()>,
-    pub(super) automation_write: Mutex<()>,
-    pub(super) decision_answers: crate::automation::local_model::ModelAnswers,
+    automation_write: Mutex<HashSet<Uuid>>,
+    workflow_changed: Condvar,
+    pub(crate) workflow_cache: Mutex<BTreeMap<Uuid, wordtts_protocol::AutomationState>>,
+    pub(crate) workflow_pages: Mutex<crate::automation::workflow::PageCache>,
+    pub(super) model_answers: crate::automation::local_model::ModelAnswers,
+    pub(super) model_identities: crate::automation::model::Identities,
     pub(super) input_runs: Mutex<BTreeMap<Uuid, Arc<crate::system_input::RunControl>>>,
+    pub(super) collection_files: Mutex<()>,
     pub(super) collection_events: Mutex<crate::collection::EventLog>,
     job_write: Mutex<()>,
     states: Mutex<BTreeMap<Uuid, JobStatus>>,
-    input_statuses: Mutex<BTreeMap<Uuid, InputRunStatus>>,
+    input_statuses: Mutex<BTreeMap<Uuid, (u64, InputRunStatus)>>,
     generation_changed: Condvar,
+}
+
+pub(crate) struct WorkflowGuard<'a> {
+    store: &'a Store,
+    id: Uuid,
+}
+impl Drop for WorkflowGuard<'_> {
+    fn drop(&mut self) {
+        self.store.automation_write.lock().unwrap().remove(&self.id);
+        self.store.workflow_changed.notify_all();
+    }
 }
 
 struct JobStatus {
@@ -168,9 +184,14 @@ impl Store {
         let store = Self {
             root,
             input_write: Mutex::new(()),
-            automation_write: Mutex::new(()),
-            decision_answers: Default::default(),
+            automation_write: Mutex::default(),
+            workflow_changed: Condvar::new(),
+            workflow_cache: Mutex::default(),
+            workflow_pages: Mutex::default(),
+            model_answers: Default::default(),
+            model_identities: Default::default(),
             input_runs: Mutex::new(BTreeMap::new()),
+            collection_files: Mutex::default(),
             collection_events: Mutex::default(),
             job_write: Mutex::new(()),
             states: Mutex::new(BTreeMap::new()),
@@ -181,6 +202,16 @@ impl Store {
         let mut states = store.states.lock().unwrap();
         for directory in fs::read_dir(store.root.join("jobs"))? {
             let directory = directory?;
+            if let Some(id) = directory
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(".deleted-")
+                .and_then(|s| Uuid::parse_str(s).ok())
+                && directory.file_type()?.is_dir()
+            {
+                store.finish_deletion(id, &directory.path())?;
+                continue;
+            }
             let Ok(id) = directory.file_name().to_string_lossy().parse::<Uuid>() else {
                 continue;
             };
@@ -229,7 +260,11 @@ impl Store {
                 JobStatus::from_summary(summary)
             };
             match crate::system_input::recover_file(&crate::system_input::state_path(&store, id)) {
-                Ok(Some(status)) => store.note_input_status(id, status),
+                Ok(Some(_)) => {
+                    if let Ok(Some(input)) = crate::system_input::load(&store, id) {
+                        store.note_input_status(id, &input);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => eprintln!("无法恢复系统录入状态 {id}：{error:#}"),
             }
@@ -287,6 +322,31 @@ impl Store {
             }
             Err(error) => Err(ServiceError::internal(error)),
         }
+    }
+
+    /// Polling only needs the cached controls, never the manuscript or unit payloads.
+    pub(super) fn workflow_controls(
+        &self,
+        id: Uuid,
+    ) -> Result<(Stage, bool, Option<InputRunStatus>), ServiceError> {
+        let (stage, paused, generation) = {
+            let states = self.states.lock().unwrap();
+            let job = states
+                .get(&id)
+                .ok_or_else(|| ServiceError::not_found("任务不存在"))?;
+            (job.progress.stage, job.paused, job.generation)
+        };
+        let input = if stage == Stage::Accepted {
+            self.input_statuses
+                .lock()
+                .unwrap()
+                .get(&id)
+                .filter(|(revision, _)| *revision == generation)
+                .map(|(_, status)| *status)
+        } else {
+            None
+        };
+        Ok((stage, paused, input))
     }
 
     pub fn status(&self, id: Uuid) -> Result<(JobProgress, u64), ServiceError> {
@@ -358,6 +418,14 @@ impl Store {
         Ok(true)
     }
 
+    pub(crate) fn workflow_lock(&self, id: Uuid) -> WorkflowGuard<'_> {
+        let mut active = self.automation_write.lock().unwrap();
+        while !active.insert(id) {
+            active = self.workflow_changed.wait(active).unwrap();
+        }
+        WorkflowGuard { store: self, id }
+    }
+
     pub(crate) fn job_versions(&self) -> Vec<(Uuid, u64)> {
         self.states
             .lock()
@@ -367,8 +435,13 @@ impl Store {
             .collect()
     }
 
-    pub(super) fn note_input_status(&self, id: Uuid, status: InputRunStatus) {
-        self.input_statuses.lock().unwrap().insert(id, status);
+    pub(super) fn note_input_status(&self, id: Uuid, state: &wordtts_protocol::SystemInputState) {
+        let mut statuses = self.input_statuses.lock().unwrap();
+        if state.consistent() {
+            statuses.insert(id, (state.plan.audio_revision, state.status));
+        } else {
+            statuses.remove(&id);
+        }
     }
 
     pub fn create(
@@ -537,7 +610,12 @@ impl Store {
                 created_at: summary.created_at,
                 version: summary.version,
                 archived: summary.archived,
-                entry_status: input_statuses.get(&summary.id).copied(),
+                entry_status: input_statuses
+                    .get(&summary.id)
+                    .filter(|(generation, _)| {
+                        summary.stage == Stage::Accepted && *generation == summary.generation
+                    })
+                    .map(|(_, status)| *status),
             })
             .collect();
         Ok(JobPage {
@@ -573,14 +651,29 @@ impl Store {
         ) {
             return Err(ServiceError::conflict("已完成或生成中的任务不能删除"));
         }
+        if !crate::speech::composite::submit::outstanding(&self.root, id)
+            .map_err(ServiceError::internal)?
+            .is_empty()
+        {
+            return Err(ServiceError::conflict(
+                "请先核对或下载未完成的讯飞作品，再删除任务",
+            ));
+        }
+        let _files = self.collection_files.lock().unwrap();
         let removed = self.job_dir(id).with_file_name(format!(".deleted-{id}"));
         fs::rename(self.job_dir(id), &removed).map_err(ServiceError::internal)?;
         self.states.lock().unwrap().remove(&id);
         self.input_statuses.lock().unwrap().remove(&id);
         drop(write);
-        if let Err(error) = fs::remove_dir_all(removed) {
-            eprintln!("清理已删除任务 {id} 失败：{error}");
-        }
+        self.workflow_cache.lock().unwrap().remove(&id);
+        self.workflow_pages.lock().unwrap().remove_job(id);
+        self.finish_deletion(id, &removed)
+            .map_err(ServiceError::internal)
+    }
+
+    fn finish_deletion(&self, id: Uuid, removed: &Path) -> Result<()> {
+        crate::collection::remove_snapshot(&self.root, id)?;
+        fs::remove_dir_all(removed)?;
         Ok(())
     }
 
@@ -741,11 +834,25 @@ pub(super) fn write_cache_json(path: &Path, value: &impl Serialize) -> Result<()
 }
 
 fn replace_json(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
+    replace_file(path, durable, |writer| {
+        Ok(serde_json::to_writer(writer, value)?)
+    })
+}
+
+pub(super) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file(path, true, |writer| Ok(writer.write_all(bytes)?))
+}
+
+fn replace_file(
+    path: &Path,
+    durable: bool,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("文件缺少父目录")?;
     let staged = parent.join(format!(".{}.part", Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut writer = BufWriter::new(private_file(&staged)?);
-        serde_json::to_writer(&mut writer, value)?;
+        write(&mut writer)?;
         writer.flush()?;
         if durable {
             writer.get_ref().sync_all()?;
@@ -783,6 +890,7 @@ mod archive_tests {
             generation: 0,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: Vec::new(),
             error: None,
         }
@@ -809,6 +917,7 @@ mod archive_tests {
         fs::create_dir(&audio)?;
         let staged = audio.join("clip.part");
         let clip = AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id: 1,
             duration_ms: 1,
             bytes: 3,
@@ -920,9 +1029,17 @@ mod archive_tests {
         store.modify(job.id, None, |_| Ok(()))?;
         let paused = crate::jobs::pause(&store, job.id, job.version)?;
         assert!(paused.generation_paused);
+        assert_eq!(
+            store.workflow_controls(job.id)?,
+            (Stage::Generating, true, None)
+        );
         store.modify(job.id, None, |_| Ok(()))?;
         let resumed = crate::jobs::resume(&store, job.id, paused.version)?;
         assert!(!resumed.generation_paused);
+        assert_eq!(
+            store.workflow_controls(job.id)?,
+            (Stage::Generating, false, None)
+        );
         let stopped = crate::jobs::stop(&store, job.id, resumed.version)?;
         assert_eq!(stopped.stage, Stage::Failed);
         let retry = store.modify(job.id, Some(stopped.version), |job| {
@@ -936,12 +1053,48 @@ mod archive_tests {
     }
 
     #[test]
+    fn controls_only_expose_input_for_the_accepted_audio_revision() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        for stage in [Stage::Ready, Stage::Accepted] {
+            let job = make_job(stage);
+            store.create(&job, Vec::new(), None, None)?;
+            for revision in [job.generation, job.generation + 1] {
+                store
+                    .input_statuses
+                    .lock()
+                    .unwrap()
+                    .insert(job.id, (revision, InputRunStatus::Ambiguous));
+                let expected = (stage == Stage::Accepted && revision == job.generation)
+                    .then_some(InputRunStatus::Ambiguous);
+                assert_eq!(store.workflow_controls(job.id)?.2, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deletes_unfinished_but_not_finished_jobs() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().to_path_buf()).unwrap();
         let failed = make_job(Stage::Failed);
         store.create(&failed, Vec::new(), None, None).unwrap();
+        let copy = store
+            .root
+            .join("collection/jobs")
+            .join(format!("{}.json", failed.id));
+        crate::collection::capture(&store, &failed);
+        assert!(copy.exists());
         assert!(store.delete(failed.id, 1).is_ok());
+        assert!(!copy.exists());
+        let tombstone = store
+            .root
+            .join("jobs")
+            .join(format!(".deleted-{}", failed.id));
+        fs::create_dir(&tombstone).unwrap();
+        fs::write(&copy, b"private").unwrap();
+        Store::open(store.root.clone()).unwrap();
+        assert!(!copy.exists() && !tombstone.exists());
         assert!(store.read(failed.id).is_err());
         assert!(!store.job_dir(failed.id).exists());
 

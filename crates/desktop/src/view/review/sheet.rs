@@ -111,7 +111,7 @@ impl Desktop {
                 horizontal.set_offset(point(px(-(left - ROW_LABEL_WIDTH).max(0.)), px(0.)));
             }
         }
-        let enabled = self.overlay.is_none();
+        let enabled = self.can_browse_paper();
         let mut toolbar = div()
             .flex_none()
             .flex()
@@ -313,7 +313,7 @@ impl Desktop {
             .ok()
             .map_or(sheet.row_height, |index| sheet.custom_rows[index].1);
         let name = sheet.name.clone();
-        let active = self.overlay.is_none();
+        let active = self.can_browse_paper();
         let keyboard_focus = self.keyboard_focus;
         let focus = self.focus_item(&format!("review-sheet-row-{number}"), cx);
         let focus_on_click = focus.clone();

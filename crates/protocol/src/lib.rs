@@ -19,7 +19,18 @@ pub use recordings::*;
 pub use review::*;
 pub use system_input::*;
 
-pub const API_VERSION: u16 = 12;
+pub const API_VERSION: u16 = 13;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentPhase {
+    Receiving,
+    Reading,
+    Analyzing,
+    Rendering,
+    Saving,
+}
+
 pub const MAX_JSON_RESPONSE_BYTES: u64 = 12 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 300 * 1024 * 1024;
 pub const MAX_SEGMENTS: usize = 2_000;
@@ -494,6 +505,8 @@ impl AudioFormat {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AudioClip {
+    #[serde(default)]
+    pub origin: ClipOrigin,
     pub segment_id: u32,
     pub duration_ms: u64,
     pub bytes: u64,
@@ -531,6 +544,8 @@ pub struct Job {
     pub generation_paused: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generation_stopped: bool,
+    #[serde(default)]
+    pub approval: Option<AudioApproval>,
     pub audio: Vec<AudioClip>,
     pub error: Option<String>,
 }
@@ -587,6 +602,8 @@ pub struct SegmentEdit {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct GenerateRequest {
+    #[serde(default)]
+    pub intent: GenerationIntent,
     pub expected_version: u64,
     pub segments: Vec<SegmentEdit>,
     pub settings: VoiceSettings,

@@ -2,9 +2,9 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui::{Bounds, Div, Pixels, Stateful, canvas, fill, point, prelude::*, px, size};
 
-use super::Palette;
 use super::material::{Surface, surface};
 use super::motion::Spring;
+use super::{Palette, Tone};
 
 #[derive(Clone, Default)]
 pub(crate) struct SelectionMotion(Rc<Cell<Option<Selection>>>);
@@ -39,6 +39,15 @@ impl Segmented {
             measured: Rc::default(),
             palette,
             animate,
+        }
+    }
+
+    // A selected quiet button would paint its hover fill over the sliding indicator.
+    pub fn tone(&self, id: &str) -> Tone {
+        if self.selected == id {
+            Tone::Bare
+        } else {
+            Tone::Quiet
         }
     }
 

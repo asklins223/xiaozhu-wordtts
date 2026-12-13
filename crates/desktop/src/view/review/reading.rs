@@ -15,7 +15,7 @@ impl Desktop {
         &mut self,
         model: &ReviewModel,
         group: &ReviewGroup,
-        compact: bool,
+        space: f32,
         scroll_inset: Pixels,
         palette: Palette,
         cx: &mut Context<Self>,
@@ -62,7 +62,7 @@ impl Desktop {
                 return div().into_any_element();
             };
             entity.update(app, |this, cx| {
-                this.reading_row(&model, entry, kind, compact, palette, cx)
+                this.reading_row(&model, entry, kind, space, palette, cx)
                     .into_any_element()
             })
         })
@@ -91,10 +91,7 @@ impl Desktop {
                             .items_center()
                             .flex_wrap()
                             .gap(px(8.))
-                            .child(
-                                title(section_name, if compact { 18. } else { 21. })
-                                    .line_height(px(27.)),
-                            )
+                            .child(title(section_name, 18. + 3. * space).line_height(px(27.)))
                             .children(heading_audio),
                     ),
             )
@@ -113,7 +110,7 @@ impl Desktop {
         model: &ReviewModel,
         entry: &ReviewEntry,
         kind: ReviewKind,
-        compact: bool,
+        space: f32,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -190,13 +187,11 @@ impl Desktop {
                     .text_size(px(
                         if matches!(part, Some((_, Some(VocabularyPart::Example)))) {
                             14.
-                        } else if compact {
-                            15.
                         } else {
-                            17.
+                            15. + 2. * space
                         },
                     ))
-                    .line_height(px(if compact { 23. } else { 25. }))
+                    .line_height(px(23. + 2. * space))
                     .when(
                         standalone && !matches!(part, Some((_, Some(VocabularyPart::Example)))),
                         |text| text.font_weight(FontWeight::SEMIBOLD),
@@ -228,7 +223,7 @@ impl Desktop {
                     &format!("review-source-row-{id}"),
                     icon(Icon::Paper, palette.muted, 13.),
                     Tone::Quiet,
-                    self.overlay.is_none(),
+                    self.can_browse_paper(),
                     palette,
                     cx,
                     move |this, _, cx| {

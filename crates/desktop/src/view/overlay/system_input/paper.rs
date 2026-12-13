@@ -235,7 +235,7 @@ impl Desktop {
         );
         paper_practice_row(
             Some(heading),
-            name,
+            self.anchor_paper_issue(field, name),
             self.paper_template_control(template, palette, cx),
             roomy,
         )
@@ -399,6 +399,17 @@ impl Desktop {
         Some(section)
     }
 
+    fn anchor_paper_issue(&self, field: SystemInputField, body: Div) -> Div {
+        let Some(anchor) = self.system_input.paper_anchor(field) else {
+            return body;
+        };
+        div().w_full().child(
+            body.id("paper-next-field")
+                .w_full()
+                .anchor_scroll(Some(anchor)),
+        )
+    }
+
     fn paper_value_field(
         &mut self,
         field: SystemInputField,
@@ -406,14 +417,15 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.inline_value_field(
+        let field_view = self.inline_value_field(
             field.paper_focus_id().expect("paper text field"),
             field,
             self.system_input.paper_field_value(field),
             suffix,
             palette,
             cx,
-        )
+        );
+        self.anchor_paper_issue(field, field_view)
     }
 
     fn paper_region_field(
@@ -474,7 +486,7 @@ impl Desktop {
             .w_full()
             .rounded(px(10.))
             .bg(palette.field)
-            .child(button)
+            .child(self.anchor_paper_issue(field, button))
             .children(popover)
     }
 
@@ -535,7 +547,7 @@ impl Desktop {
             .w_full()
             .rounded(px(10.))
             .bg(palette.field)
-            .child(button)
+            .child(self.anchor_paper_issue(field, button))
             .children(popover)
     }
 
@@ -685,7 +697,7 @@ impl Desktop {
             .w_full()
             .rounded(px(10.))
             .bg(palette.field)
-            .child(button)
+            .child(self.anchor_paper_issue(field, button))
             .children(popover)
     }
 

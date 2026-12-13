@@ -10,6 +10,7 @@ use super::{grade_mentions, grade_pattern, normalize_metadata, paper_field_value
 
 const GRADE_FIELDS: &[&str] = &["年级", "适用年级", "录入年级", "考试年级"];
 const REGION_FIELDS: &[&str] = &["考区", "适用考区", "录入地区", "考试地区", "来源地区"];
+const PAPER_TYPE_FIELDS: &[&str] = &["试卷类型", "考试类型", "录入类型"];
 
 pub(super) enum Grade {
     Unspecified,
@@ -21,6 +22,108 @@ pub(super) enum Region<'a> {
     Unspecified,
     Declared(Vec<&'a str>),
     NeedsReview,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PaperType {
+    Stage,
+    Final,
+    Unit,
+}
+
+impl PaperType {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Stage => "阶段测试题",
+            Self::Final => "期末模拟题",
+            Self::Unit => "单元测试题",
+        }
+    }
+}
+
+pub(super) enum PaperTypeHint {
+    Confirmed(PaperType, &'static str),
+    NeedsReview,
+    Unspecified,
+}
+
+pub(super) fn type_declarations(job: &Job) -> impl Iterator<Item = &str> {
+    paper_preamble(job).filter_map(|line| paper_field_value(line, PAPER_TYPE_FIELDS))
+}
+
+pub(super) fn paper_type(job: &Job) -> PaperTypeHint {
+    use PaperType::{Final, Stage, Unit};
+    use PaperTypeHint::{Confirmed, NeedsReview, Unspecified};
+
+    let headings = [
+        normalize_metadata(&job.manuscript.filename),
+        normalize_metadata(&job.manuscript.title),
+    ];
+    let period = |value| headings.iter().any(|heading| heading.contains(value));
+    let final_exam = period("期末");
+    let stage_exam = ["阶段", "期中", "月考", "周测", "周练"]
+        .into_iter()
+        .any(period);
+    if final_exam && stage_exam || headings.iter().any(|heading| uncertain(heading)) {
+        return NeedsReview;
+    }
+    let titled = if final_exam {
+        Some(Final)
+    } else {
+        stage_exam.then_some(Stage)
+    };
+    let mut declared = None;
+    for value in type_declarations(job) {
+        let kind = match value.trim() {
+            "阶段测试题" | "阶段测试" | "期中" | "月考" => Stage,
+            "期末模拟题" | "期末模拟" | "期末" => Final,
+            "单元测试题" | "单元测试" | "单元" => Unit,
+            _ => return NeedsReview,
+        };
+        if declared.is_some_and(|previous| previous != kind)
+            || titled.is_some_and(|from_title| from_title != kind)
+        {
+            return NeedsReview;
+        }
+        declared = Some(kind);
+    }
+    if let Some(kind) = declared {
+        Confirmed(kind, "declared_paper_type")
+    } else if let Some(kind) = titled {
+        Confirmed(kind, "title")
+    } else if headings.iter().any(|heading| spans_units(heading)) {
+        Confirmed(Stage, "unit_range")
+    } else if headings.iter().any(|heading| names_unit(heading)) {
+        Confirmed(Unit, "title_or_unit")
+    } else {
+        Unspecified
+    }
+}
+
+fn spans_units(heading: &str) -> bool {
+    static UNITS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?ix)(?-u:\b)(?:u|unit|module)\s*(\d{1,2})\s*(?:[-–—~至到]|to)\s*(?:u|unit|module)\s*(\d{1,2})(?-u:\b)",
+        r"|(?-u:\b)(?:us|units|modules)\s*(\d{1,2})\s*(?:[-–—~至到]|to)\s*(\d{1,2})(?-u:\b)",
+        r"|(?:第\s*)?(\d{1,2})\s*(?:单元)?\s*[-–—~至到]\s*(?:第\s*)?(\d{1,2})\s*单元",
+    )).unwrap()
+    });
+    UNITS.captures_iter(heading).any(|captures| {
+        let mut ends = captures.iter().skip(1).flatten();
+        ends.next().zip(ends.next()).is_some_and(|(start, end)| {
+            start.as_str().parse::<u8>().ok() != end.as_str().parse::<u8>().ok()
+        })
+    })
+}
+
+fn names_unit(heading: &str) -> bool {
+    static UNIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?-u:\b)(?:u|unit|us|units|module|modules|s|g[789]\s*-)\s*[0-9]{1,2}(?-u:\b)",
+        )
+        .unwrap()
+    });
+    heading.contains("单元") || UNIT.is_match(heading)
 }
 
 pub(super) fn grade(job: &Job) -> Grade {

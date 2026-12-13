@@ -98,6 +98,13 @@ pub fn capture(store: &Store, job: &Job) {
     }
 }
 
+pub(super) fn remove_snapshot(data: &Path, id: Uuid) -> Result<()> {
+    match fs::remove_file(jobs_dir(data).join(format!("{id}.json"))) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => Ok(other?),
+    }
+}
+
 fn capture_inner(store: &Store, job: &Job) -> Result<()> {
     let data = &store.root;
     fs::create_dir_all(jobs_dir(data))?;
@@ -160,7 +167,14 @@ fn capture_inner(store: &Store, job: &Job) -> Result<()> {
         "system_input": system_input,
         "error": job.error,
     });
-    write_json(&jobs_dir(data).join(format!("{}.json", job.id)), &snapshot)?;
+    {
+        let _files = store.collection_files.lock().unwrap();
+        ensure!(
+            store.status(job.id)?.0.version == job.version,
+            "任务已变化，请重试"
+        );
+        write_json(&jobs_dir(data).join(format!("{}.json", job.id)), &snapshot)?;
+    }
     record_event(
         store,
         "job_snapshot",
@@ -191,7 +205,8 @@ fn grade(store: &Store, job: &Job) -> (Grade, Option<CheckedAudio>) {
         .ok()
         .flatten()
         .is_some_and(|state| {
-            state.status == InputRunStatus::Succeeded
+            state.current_for(job)
+                && state.status == InputRunStatus::Succeeded
                 && !state.units.is_empty()
                 && state.units.iter().all(|unit| {
                     unit.status == InputUnitStatus::Confirmed
@@ -323,7 +338,7 @@ pub fn status(store: &Store) -> Result<CollectionStatus> {
         };
         present.insert(id);
         status.tasks += 1;
-        status.automation_events += crate::automation::workflow::event_count(store, id);
+        status.automation_events += crate::automation::workflow::event_count(store, id)?;
         match grade {
             Grade::Eligible => status.eligible += 1,
             Grade::Weak => status.weak += 1,
@@ -366,11 +381,12 @@ fn export_index(data: &Path) -> Vec<CollectionExport> {
     read_json::<Vec<CollectionExport>>(&path).unwrap_or_default()
 }
 
-pub fn export(store: &Store) -> Result<CollectionExport> {
+pub fn export(store: &Store, full: bool) -> Result<CollectionExport> {
     let data = &store.root;
-    let jobs = store.all_jobs()?;
+    let mut jobs = store.all_jobs()?;
+    jobs.retain(|job| full || !job.archived);
     ensure!(!jobs.is_empty(), "还没有可导出的采集数据");
-    for job in &jobs {
+    for job in jobs.iter().filter(|_| full) {
         capture_inner(store, job)?;
     }
     fs::create_dir_all(exports_dir(data))?;
@@ -382,7 +398,7 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let mut manifest = Vec::new();
-        for job in &jobs {
+        for job in jobs.iter().filter(|_| full) {
             let name = format!("jobs/{}.json", job.id);
             add_file(
                 &mut zip,
@@ -393,51 +409,48 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
             )?;
         }
         let mut training = Vec::new();
+        let mut decision_labels = Vec::new();
         for job in &jobs {
             let prefix = format!("jobs/{}", job.id);
-            add_file(
-                &mut zip,
-                &mut manifest,
-                format!("{prefix}/job.json"),
-                &store.job_path(job.id),
-                options,
-            )?;
-            let layout = store.review_layout_path(job.id);
-            if layout.is_file() {
-                add_file(
-                    &mut zip,
-                    &mut manifest,
-                    format!("{prefix}/review-layout.json"),
-                    &layout,
-                    options,
-                )?;
-            }
             let source = store.source_path(job.id, job.manuscript.format);
-            add_file(
-                &mut zip,
-                &mut manifest,
-                format!("{prefix}/source.{}", job.manuscript.format.extension()),
-                &source,
-                options,
-            )?;
-            let source_sha256 = manifest
-                .last()
-                .and_then(|file| file["sha256"].as_str())
-                .unwrap_or("")
-                .to_owned();
-            let input = crate::system_input::state_path(store, job.id);
-            if input.is_file() {
+            let source_sha256 = crate::speech::sha256_file(&source)?;
+            if full {
                 add_file(
                     &mut zip,
                     &mut manifest,
-                    format!("{prefix}/system-input.json"),
-                    &input,
+                    format!("{prefix}/job.json"),
+                    &store.job_path(job.id),
                     options,
                 )?;
+                let layout = store.review_layout_path(job.id);
+                if layout.is_file() {
+                    add_file(
+                        &mut zip,
+                        &mut manifest,
+                        format!("{prefix}/review-layout.json"),
+                        &layout,
+                        options,
+                    )?;
+                }
+                add_file(
+                    &mut zip,
+                    &mut manifest,
+                    format!("{prefix}/source.{}", job.manuscript.format.extension()),
+                    &source,
+                    options,
+                )?;
+                let input = crate::system_input::state_path(store, job.id);
+                if input.is_file() {
+                    add_file(
+                        &mut zip,
+                        &mut manifest,
+                        format!("{prefix}/system-input.json"),
+                        &input,
+                        options,
+                    )?;
+                }
             }
             {
-                let _automation = store.automation_write.lock().unwrap();
-                let coverage = crate::automation::workflow::training_coverage(store, job.id)?;
                 let normalized: Vec<String> = job
                     .manuscript
                     .segments
@@ -451,15 +464,32 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
                     })
                     .collect();
                 let source_text_sha256 = sha256(&serde_json::to_vec(&normalized)?);
+                let snapshot = crate::automation::workflow::export_data(
+                    store,
+                    job.id,
+                    &source_text_sha256,
+                    &mut decision_labels,
+                    full,
+                )?;
                 training.push(json!({
                     "job": job.id,
                     "source_sha256": source_sha256,
                     "source_text_sha256": source_text_sha256,
                     "review_kind": job.manuscript.review.as_ref().map(|review| review.kind),
                     "grade": grade(store, job).0,
-                    "coverage": coverage,
+                    "decision_examples": snapshot.decision_examples,
+                    "coverage": snapshot.coverage,
                 }));
-                for (name, path) in crate::automation::workflow::export_paths(store, job.id)? {
+                if let Some(bytes) = snapshot.journal {
+                    add_bytes(
+                        &mut zip,
+                        &mut manifest,
+                        &format!("{prefix}/automation.json"),
+                        &bytes,
+                        options,
+                    )?;
+                }
+                for (name, path) in snapshot.files {
                     add_file(
                         &mut zip,
                         &mut manifest,
@@ -469,7 +499,7 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
                     )?;
                 }
             }
-            for clip in &job.audio {
+            for clip in job.audio.iter().filter(|_| full) {
                 let path = store.clip_path(job, clip.segment_id);
                 add_file(
                     &mut zip,
@@ -483,7 +513,7 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
                 )?;
             }
         }
-        {
+        if full {
             let _events = store.collection_events.lock().unwrap();
             for name in EVENT_FILES {
                 let path = root(data).join(name);
@@ -493,15 +523,19 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
             }
         }
         let coverage = serde_json::to_vec(&json!({
-            "version": 1,
+            "version": 2,
+            "decision_contract": crate::automation::DECISION_CONTRACT,
             "tasks": training,
         }))?;
-        let name = "training/coverage.json";
-        zip.start_file(name, options)?;
-        zip.write_all(&coverage)?;
-        manifest.push(json!({"name": name, "bytes": coverage.len(), "sha256": sha256(&coverage)}));
+        for (name, data) in [
+            ("training/coverage.json", coverage),
+            ("training/decisions.jsonl", decision_labels),
+        ] {
+            add_bytes(&mut zip, &mut manifest, name, &data, options)?;
+        }
         let manifest_bytes = serde_json::to_vec_pretty(&json!({
             "version": 3,
+            "scope": if full {"full"}else{"training"},
             "tasks": jobs.len(),
             "files": manifest,
         }))?;
@@ -514,12 +548,22 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
         let _ = fs::remove_file(staged);
         return Err(error);
     }
+    let hash = crate::speech::sha256_file(&staged)?;
+    let _files = store.collection_files.lock().unwrap();
+    if jobs.iter().any(|job| {
+        !store
+            .status(job.id)
+            .is_ok_and(|(p, _)| p.version == job.version)
+    }) {
+        fs::remove_file(&staged)?;
+        anyhow::bail!("导出期间任务已变化，请重试");
+    }
     fs::rename(&staged, &zip_path)?;
     let record = CollectionExport {
         id,
         created_at: now(),
         bytes: fs::metadata(&zip_path)?.len(),
-        sha256: crate::speech::sha256_file(&zip_path)?,
+        sha256: hash,
         tasks: jobs.len(),
     };
     let mut index = export_index(data);
@@ -531,6 +575,19 @@ pub fn export(store: &Store) -> Result<CollectionExport> {
         json!({"tasks": record.tasks, "bytes": record.bytes}),
     )?;
     Ok(record)
+}
+
+fn add_bytes(
+    zip: &mut ZipWriter<fs::File>,
+    manifest: &mut Vec<Value>,
+    name: &str,
+    data: &[u8],
+    options: SimpleFileOptions,
+) -> Result<()> {
+    zip.start_file(name, options)?;
+    zip.write_all(data)?;
+    manifest.push(json!({"name": name, "bytes": data.len(), "sha256": sha256(data)}));
+    Ok(())
 }
 
 fn add_file(
@@ -611,7 +668,9 @@ mod tests {
             generation: 0,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: vec![wordtts_protocol::AudioClip {
+                origin: wordtts_protocol::ClipOrigin::Synthesized,
                 segment_id: 1,
                 duration_ms: 100,
                 bytes: 3,
@@ -672,13 +731,19 @@ mod tests {
         let status = status(&store).unwrap();
         assert_eq!(status.tasks, 1);
         assert!(status.events >= 1);
-        let record = export(&store).unwrap();
+        let record = export(&store, true).unwrap();
         assert!(record.bytes > 0);
         assert!(export_path(&store, &record.id).unwrap().exists());
         let zip = fs::read(export_path(&store, &record.id).unwrap()).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
         assert!(archive.by_name("manifest.json").is_ok());
         assert!(archive.by_name("jobs/").is_err());
+        let minimal = export(&store, false)?;
+        let zip = zip::ZipArchive::new(fs::File::open(export_path(&store, &minimal.id)?)?)?;
+        assert_eq!(zip.len(), 3);
+        assert!(zip.file_names().all(|name| {
+            name.is_ok_and(|name| name == "manifest.json" || name.starts_with("training/"))
+        }));
         Ok(())
     }
 
@@ -690,7 +755,7 @@ mod tests {
         let source = directory.path().join("source.docx");
         fs::write(&source, b"docx")?;
         store.create(&job, Vec::new(), None, Some((&source, SourceFormat::Docx)))?;
-        assert!(export(&store).is_err());
+        assert!(export(&store, true).is_err());
         assert_eq!(fs::read_dir(exports_dir(&store.root))?.count(), 0);
         Ok(())
     }

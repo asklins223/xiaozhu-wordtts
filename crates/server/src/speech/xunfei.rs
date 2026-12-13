@@ -239,6 +239,20 @@ pub(crate) fn download_work_audio(
         .with_context(|| format!("直连下载失败：{failed}"))
 }
 
+pub(crate) fn account_scope(page: &mut Page<'_>, context: &RequestContext) -> Result<String> {
+    let credentials = page.eval(&format!("({GET_CREDENTIALS})()"))?;
+    let user = credentials
+        .get("userId")
+        .and_then(work_id)
+        .or_else(|| work_id(&context.base["userId"]))
+        .filter(|user| !user.is_empty())
+        .context("无法确认讯飞账号，请重新登录再继续")?;
+    Ok(<sha2::Sha256 as sha2::Digest>::digest(user.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 pub(crate) fn lookup_work_by_name(
     page: &mut Page<'_>,
     request_context: &RequestContext,
@@ -255,7 +269,20 @@ pub(crate) fn lookup_work_by_name(
             "needCount": 1, "pageIndex": 1, "pageSize": 50, "worksName": name,
         }),
     )?;
-    Ok(unique_named_work(&data, name))
+    let rows = data["data"]["userWorksList"]
+        .as_array()
+        .context("无法读取作品清单，请稍后核对")?;
+    if rows.is_empty()
+        && ["total", "totalCount"].iter().all(|key| {
+            let count = &data["data"][*key];
+            count.is_null() || work_id(count).is_some_and(|value| value == "0")
+        })
+    {
+        return Ok(None);
+    }
+    unique_named_work(&data, name)
+        .map(Some)
+        .context("作品清单不完整或存在同名记录，请在讯飞核对后再查询")
 }
 
 fn unique_named_work(response: &Value, name: &str) -> Option<String> {

@@ -52,6 +52,7 @@ fn mcp_http_requires_auth_and_accepts_both_protocol_versions() -> Result<()> {
         for name in [
             "wordtts_import_document",
             "wordtts_start_workflow",
+            "wordtts_check_speech",
             "wordtts_download_audio",
             "wordtts_prepare_input",
             "wordtts_run_input",
@@ -82,6 +83,16 @@ fn mcp_http_requires_auth_and_accepts_both_protocol_versions() -> Result<()> {
     )?)?;
     assert_eq!(imported["job"]["filename"], XLSX);
     assert_eq!(imported["job"]["entry_kind"], Value::Null);
+    let planned = tool_value(http_tool(
+        &server,
+        "wordtts_start_workflow",
+        json!({
+            "job_id":imported["job"]["job_id"], "expected_version":imported["job"]["version"],
+            "request_id":Uuid::new_v4(),"preview":true,"goal":"audio","intent":"fill_missing"
+        }),
+    )?)?;
+    assert_eq!(planned["plan"]["plan_id"].as_str().unwrap().len(), 64);
+    assert!(planned["plan"]["units"].as_array().unwrap().is_empty());
     let platform = http_tool(
         &server,
         "wordtts_start_workflow",

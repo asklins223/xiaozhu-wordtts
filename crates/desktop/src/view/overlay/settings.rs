@@ -7,7 +7,7 @@ use crate::components::motion::translated;
 use crate::components::segmented::Segmented;
 use crate::components::{Icon, Palette, Tone, caption, icon, title};
 use crate::startup::{UpdateState, installer_hint};
-use crate::{Desktop, SettingsTab};
+use crate::{Desktop, SettingsTab, Theme};
 
 mod resources;
 
@@ -29,7 +29,7 @@ impl Desktop {
             _ => false,
         };
         let (content, footer) = match self.settings_tab {
-            SettingsTab::General => (self.settings_appearance(palette, cx), None),
+            SettingsTab::General => (self.settings_appearance(palette, window, cx), None),
             SettingsTab::Extensions => (self.settings_resources(palette, cx), None),
             SettingsTab::Data => (self.settings_collection(palette, cx), None),
             SettingsTab::Version => {
@@ -97,47 +97,152 @@ impl Desktop {
         !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion()
     }
 
-    fn settings_appearance(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
-        let themes = self.theme_picker(palette, cx).max_w(px(256.));
-        let transparency = self.appearance.solid;
-        let reduced_motion = self.appearance.reduced_motion;
-        let toggle = |state| toggle_label("", state, palette).w(px(34.));
-        preference_group(palette)
-            .child(preference_row("主题", palette).child(themes))
-            .child(
-                self.control(
-                    "settings-solid",
-                    preference_row("降低透明度", palette).child(toggle(transparency)),
-                    Tone::Neutral,
-                    true,
-                    palette,
-                    cx,
-                    |this, _, cx| {
+    fn settings_appearance(
+        &mut self,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let themes = [Theme::System, Theme::Light, Theme::Dark].map(|theme| {
+            let selected = theme == self.appearance.theme;
+            let preview = Palette::new(theme, window.appearance(), true);
+            let alternate = Palette::new(
+                if !preview.is_dark() {
+                    Theme::Dark
+                } else {
+                    Theme::Light
+                },
+                window.appearance(),
+                true,
+            );
+            let stage = div()
+                .relative()
+                .w_full()
+                .h(px(80.))
+                .overflow_hidden()
+                .rounded(px(8.))
+                .bg(preview.canvas)
+                .when(theme == Theme::System, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .top(px(9.))
+                            .left(px(28.))
+                            .right(px(12.))
+                            .bottom(px(-12.))
+                            .child(theme_window(alternate)),
+                    )
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .top(px(if theme == Theme::System { 20. } else { 14. }))
+                        .left(px(13.))
+                        .right(px(if theme == Theme::System { 30. } else { 13. }))
+                        .bottom(px(-6.))
+                        .child(theme_window(preview)),
+                );
+            let body = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(8.))
+                .child(stage)
+                .child(
+                    div()
+                        .px(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_color(if selected {
+                            palette.selected_text
+                        } else {
+                            palette.ink
+                        })
+                        .child(theme.label())
+                        .when(selected, |d| d.child(icon(Icon::Check, palette.blue, 14.))),
+                );
+            self.control(
+                theme.label(),
+                body,
+                Tone::Neutral,
+                true,
+                palette,
+                cx,
+                move |this, _, cx| this.set_theme(theme, cx),
+            )
+            .flex_1()
+            .h(px(126.))
+            .px(px(5.))
+            .rounded(px(13.))
+            .border_1()
+            .border_color(if selected {
+                palette.blue
+            } else {
+                palette.border
+            })
+            .when(selected, |d| d.bg(palette.selected))
+        });
+        let options = [
+            (
+                "settings-solid",
+                "降低透明度",
+                "让面板和工具栏的背景更清晰",
+                self.appearance.solid,
+            ),
+            (
+                "settings-motion",
+                "减少动态",
+                "减少面板缩放和页面切换时的移动",
+                self.appearance.reduced_motion,
+            ),
+        ]
+        .map(|(id, name, detail, enabled)| {
+            let row = div()
+                .w_full()
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(title(name, 14.))
+                        .child(caption(detail, palette.muted).truncate()),
+                )
+                .child(toggle_label("", enabled, palette).w(px(34.)));
+            self.control(
+                id,
+                row,
+                Tone::Neutral,
+                true,
+                palette,
+                cx,
+                move |this, _, cx| {
+                    if id == "settings-solid" {
                         this.appearance.solid = !this.appearance.solid;
-                        this.save_appearance(cx);
-                    },
-                )
-                .h(px(48.))
-                .px_0()
-                .w_full(),
-            )
-            .child(
-                self.control(
-                    "settings-motion",
-                    preference_row("减少动态", palette).child(toggle(reduced_motion)),
-                    Tone::Neutral,
-                    true,
-                    palette,
-                    cx,
-                    |this, _, cx| {
+                    } else {
                         this.appearance.reduced_motion = !this.appearance.reduced_motion;
-                        this.save_appearance(cx);
-                    },
-                )
-                .h(px(48.))
-                .px_0()
-                .w_full(),
+                    }
+                    this.save_appearance(cx);
+                },
             )
+            .w_full()
+            .h(px(62.))
+            .px_0()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(div().flex().gap(px(10.)).children(themes))
+            .child(preference_group(palette).children(options))
     }
 
     fn settings_collection(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
@@ -174,13 +279,13 @@ impl Desktop {
                                 if self.collection_busy {
                                     "正在导出…"
                                 } else {
-                                    "导出数据包"
+                                    "导出训练样本"
                                 },
                                 Tone::Secondary,
                                 !self.collection_busy && data.tasks > 0,
                                 palette,
                                 cx,
-                                |this, _, cx| this.export_collection(cx),
+                                |this, _, cx| this.export_collection(false, cx),
                             )
                             .bg(palette.glass),
                         ),
@@ -197,7 +302,9 @@ impl Desktop {
                     .px(px(12.))
                     .pb(px(10.)),
                 );
-            content = content.child(overview);
+            content = content.child(overview)
+                .child(caption("训练样本包含原文片段和人工选择，排除归档任务。完整包还包含归档、原件、音频和平台记录。",palette.muted))
+                .child(self.control("settings-full-export","另存完整包（含原件）",Tone::Secondary,!self.collection_busy && data.tasks>0,palette,cx,|this,_,cx|this.export_collection(true,cx)));
             if !data.exports_recent.is_empty() {
                 content = content.child(title("导出记录", 14.));
                 for entry in data.exports_recent.iter().rev() {
@@ -481,4 +588,57 @@ fn preference_row(label: &str, palette: Palette) -> Div {
 
 fn preference_group(palette: Palette) -> Div {
     div().flex().flex_col().rounded(px(14.)).bg(palette.field)
+}
+
+/// A small document window in the actual palette, including the current accent.
+fn theme_window(p: Palette) -> Div {
+    let line = |width: f32| {
+        div()
+            .h(px(3.))
+            .w(px(width))
+            .rounded_full()
+            .bg(p.muted)
+            .opacity(0.38)
+    };
+    div()
+        .size_full()
+        .flex()
+        .overflow_hidden()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(p.outline)
+        .bg(p.paper)
+        .child(
+            div()
+                .w(px(25.))
+                .h_full()
+                .bg(p.track)
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(9.))
+                .gap(px(6.))
+                .child(line(12.))
+                .child(div().w(px(18.)).h(px(7.)).rounded(px(2.)).bg(p.selected))
+                .child(line(12.)),
+        )
+        .child(
+            div()
+                .p(px(10.))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(div().w(px(34.)).h(px(5.)).rounded_full().bg(p.ink))
+                .child(line(59.))
+                .child(line(43.))
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .w(px(24.))
+                        .h(px(8.))
+                        .rounded_full()
+                        .bg(p.action),
+                ),
+        )
 }

@@ -48,6 +48,17 @@ pub struct ParsedSource {
 }
 
 pub fn parse(path: &Path, filename: String, format: SourceFormat) -> Result<ParsedSource> {
+    parse_with_progress(path, filename, format, |_| {})
+}
+
+pub(super) fn parse_with_progress(
+    path: &Path,
+    filename: String,
+    format: SourceFormat,
+    mut report: impl FnMut(wordtts_protocol::DocumentPhase),
+) -> Result<ParsedSource> {
+    use wordtts_protocol::DocumentPhase;
+    report(DocumentPhase::Reading);
     let fallback_title = Path::new(&filename)
         .file_stem()
         .and_then(|title| title.to_str())
@@ -67,6 +78,7 @@ pub fn parse(path: &Path, filename: String, format: SourceFormat) -> Result<Pars
                         || exam::is_paper_title(&p.text))
             });
             let title = title.map_or(fallback_title, |p| p.text.as_str()).to_owned();
+            report(DocumentPhase::Analyzing);
             let mut review = exam::parse(&document, &title, &mut segments)?;
             if review.is_none() {
                 review = textbook::parse(&document.paragraphs, &title, &mut segments)?;
@@ -97,6 +109,7 @@ pub fn parse(path: &Path, filename: String, format: SourceFormat) -> Result<Pars
                     review.figures = document.figures;
                 }
                 images = document.images;
+                report(DocumentPhase::Rendering);
                 pages = match render::render(
                     path,
                     review,

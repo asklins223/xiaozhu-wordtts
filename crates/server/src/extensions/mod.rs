@@ -74,7 +74,7 @@ pub fn status(store: &Store) -> ExtensionsStatus {
                 &store.root,
                 crate::automation::model::Slot::Decision,
             ),
-            detail: "Jev-Style v2 校准版 GGUF · 角色音色和试卷录入建议".into(),
+            detail: "WordTTS 判定契约 GGUF · 角色音色和试卷录入建议".into(),
             ..Default::default()
         },
         translation_model: ExtensionItem {

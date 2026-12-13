@@ -28,7 +28,7 @@ impl Desktop {
         }
         self.overlay = Some(layer);
         if layer == Overlay::Automation {
-            self.load_workflow_review(cx);
+            self.begin_plan(cx);
         }
         if let Overlay::Voices(target) = layer {
             self.begin_voice_picker(target, cx);
@@ -66,9 +66,16 @@ impl Desktop {
             Overlay::Automation => "automation-open",
             Overlay::AutomationReview => {
                 self.voice_ui.stop_avatar_prefetch();
-                "automation-open"
+                self.overlay = Some(Overlay::Automation);
+                self.focus_workflow_menu();
+                cx.notify();
+                return;
             }
             Overlay::ReadingSettings => {
+                if self.editing_plan_voices() {
+                    self.return_from_reading(cx);
+                    return;
+                }
                 self.save_reading_settings(cx);
                 "reading-settings"
             }
@@ -97,10 +104,14 @@ impl Desktop {
                 "review-mode-entry"
             }
             Overlay::SystemInput => {
-                self.workflow.show_input_draft = false;
+                let from_plan = std::mem::take(&mut self.workflow.show_input_draft);
                 self.system_input.close_editor();
                 self.system_input.expanded_catalog = None;
                 self.system_input.paper_picker = None;
+                if from_plan {
+                    self.return_to_plan(cx);
+                    return;
+                }
                 if self.system_input.paper_edit_version.take().is_some() {
                     self.system_input.error = None;
                     self.refresh_system_input(cx);
@@ -155,7 +166,7 @@ impl Desktop {
             Overlay::Flow => self.flow_panel(palette, cx),
             Overlay::Automation => unreachable!("workflow has its own popover"),
             Overlay::AutomationReview => self.automation_review_panel(palette, cx),
-            Overlay::ReadingSettings => self.reading_settings(palette, cx),
+            Overlay::ReadingSettings => self.reading_settings(palette, window, cx),
             Overlay::Voices(target) => self.voices_panel(target, palette, cx),
             Overlay::AudioImport => self.audio_import_panel(palette, window, cx),
             Overlay::SystemInput => self.system_input_panel(
@@ -187,7 +198,7 @@ impl Desktop {
                 scope,
                 key,
                 order,
-                !self.appearance.reduced_motion && !self.keyboard_focus,
+                !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
                 Instant::now(),
             );
             if frame.moving {
@@ -264,10 +275,42 @@ impl Desktop {
             Overlay::SystemInput => 520.,
             _ => 552.,
         };
+        let preferred_width = if overlay == Overlay::SpeechLogin {
+            428.
+        } else if overlay == Overlay::AudioImport {
+            616.
+        } else if overlay == Overlay::SystemInput && preferred_height < 260. {
+            464.
+        } else if paper_setup {
+            672.
+        } else if overlay == Overlay::SystemInput {
+            704.
+        } else if overlay == Overlay::Settings {
+            620.
+        } else if matches!(overlay, Overlay::SystemInputReconcile(_)) {
+            516.
+        } else if overlay == Overlay::History {
+            580.
+        } else if overlay == Overlay::SystemInputBatch {
+            760.
+        } else if wide {
+            640.
+        } else {
+            286.
+        };
+        let (preferred_width, preferred_height) = self.view_motion.overlay.size(
+            (preferred_width, preferred_height),
+            stable_height,
+            !self.keyboard_focus && !self.appearance.reduced_motion && !cx.reduce_motion(),
+            window,
+        );
         let back = matches!(
             overlay,
             Overlay::SystemInputReconcile(_) | Overlay::SystemInputBatch
-        ) || (matches!(overlay, Overlay::Voices(_)) && self.return_to_settings);
+        ) || (matches!(overlay, Overlay::Voices(_)) && self.return_to_settings)
+            || overlay == Overlay::AutomationReview
+            || (overlay == Overlay::SystemInput && self.workflow.show_input_draft)
+            || (overlay == Overlay::ReadingSettings && self.editing_plan_voices());
         let navigation = match overlay {
             Overlay::History => Some(self.history_filter(palette, cx)),
             Overlay::Settings => Some(self.settings_navigation(palette, cx)),
@@ -286,6 +329,7 @@ impl Desktop {
                     div()
                         .absolute()
                         .inset_0()
+                        .rounded(crate::window_shape::corner_radius(window))
                         .bg(palette.scrim)
                         .opacity(frame.scrim),
                 )
@@ -317,29 +361,7 @@ impl Desktop {
                 .w_full()
                 .when(stable_height, |sheet| sheet.h(px(preferred_height)))
                 .min_h_0()
-                .max_w(px(if overlay == Overlay::SpeechLogin {
-                    428.
-                } else if overlay == Overlay::AudioImport {
-                    616.
-                } else if overlay == Overlay::SystemInput && preferred_height < 260. {
-                    464.
-                } else if paper_setup {
-                    672.
-                } else if overlay == Overlay::SystemInput {
-                    704.
-                } else if overlay == Overlay::Settings {
-                    620.
-                } else if matches!(overlay, Overlay::SystemInputReconcile(_)) {
-                    516.
-                } else if overlay == Overlay::History {
-                    580.
-                } else if overlay == Overlay::SystemInputBatch {
-                    760.
-                } else if wide {
-                    640.
-                } else {
-                    286.
-                }))
+                .max_w(px(preferred_width))
                 .max_h_full()
                 .flex()
                 .flex_col()
@@ -405,7 +427,76 @@ impl Desktop {
         let margin = if width < px(720.) { px(12.) } else { px(25.) };
         let right = anchor_right(width);
         let focus = self.focus_item("automation-menu", cx);
-        let body = self.workflow_panel(palette, cx);
+        let body = self.workflow_panel(palette, window, cx);
+        if self.showing_plan() {
+            let docked = self.view_motion.split.docked;
+            let split = &self.view_motion.split;
+            let panel = surface(
+                if docked {
+                    Surface::Paper
+                } else {
+                    Surface::Popover
+                },
+                palette,
+            )
+            .id("automation-menu")
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.move_plan_view(&event.keystroke.key, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .tab_group()
+            .track_focus(&focus)
+            .size_full()
+            .max_w(px(super::PLAN_WIDTH))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .opacity(if docked {
+                split.progress.sqrt()
+            } else {
+                frame.opacity
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.resume_overlay_panel(cx)),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(body);
+            let container = div()
+                .id("plan-frame")
+                .absolute()
+                .flex()
+                .justify_end()
+                .occlude();
+            let container = if docked {
+                container
+                    .right(px(split.right()))
+                    .top(px(super::TITLE_BAR_HEIGHT + 1.))
+                    .bottom(px(78.))
+                    .w(px(super::PLAN_WIDTH))
+            } else {
+                container
+                    .inset_0()
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(palette.scrim)
+                            .opacity(frame.scrim),
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.close_overlay_panel(window, cx)),
+                    )
+            };
+            return container
+                .child(translated(
+                    panel,
+                    point(px(if docked { 0. } else { frame.lift }), px(0.)),
+                ))
+                .into_any_element();
+        }
         div()
             .id("workflow-popover-layer")
             .absolute()
@@ -426,10 +517,10 @@ impl Desktop {
                     .track_focus(&focus)
                     .tab_group()
                     .w_full()
-                    .max_w(px(226.))
+                    .max_w(px(372.))
                     .max_h_full()
                     .overflow_y_scroll()
-                    .p(px(5.))
+                    .p(px(13.))
                     .opacity(frame.opacity)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -476,7 +567,7 @@ impl Desktop {
     ) -> Stateful<Div> {
         rail.item(
             id,
-            self.control(id, label, Tone::Quiet, true, palette, cx, action),
+            self.control(id, label, rail.tone(id), true, palette, cx, action),
         )
     }
 
@@ -520,7 +611,7 @@ impl Desktop {
             self.appearance.theme.label(),
             self.view_motion.theme.clone(),
             palette,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
         );
         rail.track()
             .w_full()

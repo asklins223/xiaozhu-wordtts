@@ -13,9 +13,8 @@ mod system_input;
 mod tray;
 mod view;
 mod voices;
-#[cfg(windows)]
-#[path = "../../shared/windows_frame.rs"]
-mod windows_frame;
+#[path = "../../shared/window_shape.rs"]
+mod window_shape;
 #[cfg(windows)]
 #[path = "../../shared/windows_installation.rs"]
 mod windows_installation;
@@ -33,10 +32,7 @@ use gpui::{
     size,
 };
 use uuid::Uuid;
-use wordtts_protocol::{
-    GenerateRequest, Job, JobProgress, SegmentEdit, SpeechLoginChallenge, Stage, Voice,
-    VoiceSettings,
-};
+use wordtts_protocol::{Job, JobProgress, SpeechLoginChallenge, Stage, Voice, VoiceSettings};
 
 pub(crate) use app::{HistoryView, Notice, NoticeKind, fraction};
 use client::Client;
@@ -80,6 +76,8 @@ struct ReviewChanges {
 }
 
 struct DocumentImport {
+    token: Uuid,
+    phase: wordtts_protocol::DocumentPhase,
     filename: String,
     started: Instant,
 }
@@ -149,8 +147,6 @@ struct Desktop {
 
 impl Desktop {
     fn new(pending_document: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        #[cfg(windows)]
-        windows_frame::install(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let appearance_observer = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
@@ -438,6 +434,9 @@ impl Desktop {
                 this.history.mutating = false;
                 match result {
                     Ok(()) => {
+                        if deleted {
+                            this.discard_queued_choices(id, cx);
+                        }
                         if deleted && this.job.as_ref().is_some_and(|job| job.id == id) {
                             this.close_recording_review(cx);
                             this.stop_audio();
@@ -501,7 +500,7 @@ impl Desktop {
         );
     }
 
-    fn export_collection(&mut self, cx: &mut Context<Self>) {
+    fn export_collection(&mut self, full: bool, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -510,15 +509,21 @@ impl Desktop {
         }
         self.collection_busy = true;
         self.settings_data_error = None;
-        let receiver =
-            cx.prompt_for_new_path(&app::download_directory(), Some("WordTTS 数据包.zip"));
+        let receiver = cx.prompt_for_new_path(
+            &app::download_directory(),
+            Some(if full {
+                "WordTTS 原件和音频.zip"
+            } else {
+                "WordTTS 训练样本.zip"
+            }),
+        );
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |desktop, cx| match result {
                 Ok(Ok(Some(path))) => {
                     Self::request(
                         cx,
-                        move || client.export_collection(&path),
+                        move || client.export_collection(full, &path),
                         |this, result, cx| {
                             this.collection_busy = false;
                             match result {
@@ -589,7 +594,10 @@ impl Desktop {
         self.close_recording_review(cx);
         self.overlay = None;
         self.busy = Some(READING_DOCUMENT);
+        let token = Uuid::new_v4();
         self.document_import = Some(DocumentImport {
+            token,
+            phase: wordtts_protocol::DocumentPhase::Receiving,
             filename: path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -597,11 +605,42 @@ impl Desktop {
             started: Instant::now(),
         });
         self.focus_after_render = Some("document-import-loading");
+        let meter = client.clone();
+        cx.spawn(async move |this, cx| {
+            let bg = cx.background_executor().clone();
+            loop {
+                bg.timer(Duration::from_millis(450)).await;
+                if !this
+                    .read_with(cx, |desktop, _| {
+                        desktop
+                            .document_import
+                            .as_ref()
+                            .is_some_and(|d| d.token == token)
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                let client = meter.clone();
+                let result = bg.spawn(async move { client.import_phase(token) }).await;
+                let _ = this.update(cx, |desktop, cx| {
+                    if let Some(doc) = desktop.document_import.as_mut()
+                        && doc.token == token
+                    {
+                        if let Ok(Some(phase)) = result {
+                            doc.phase = phase;
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         self.error = None;
         self.stop_audio();
         Self::request(
             cx,
-            move || client.import(&path),
+            move || client.import(&path, token),
             |this, result, cx| {
                 this.document_import = None;
                 if result.is_err() {
@@ -687,7 +726,7 @@ impl Desktop {
             && previous.is_none_or(|(id, _, stage)| id != job.id || stage != job.stage)
         {
             self.focus_after_render = match job.stage {
-                Stage::Draft | Stage::Failed => Some("reading-settings"),
+                Stage::Draft | Stage::Failed => Some("execution-plan"),
                 Stage::Ready | Stage::Accepted => Some(
                     if self.client.is_some()
                         && job
@@ -871,35 +910,6 @@ impl Desktop {
                 }
             },
         );
-    }
-
-    fn generate(&mut self, cx: &mut Context<Self>) {
-        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
-            return;
-        };
-        let id = job.id;
-        let request = GenerateRequest {
-            expected_version: job.version,
-            segments: job
-                .manuscript
-                .segments
-                .iter()
-                .map(|segment| SegmentEdit {
-                    id: segment.id,
-                    included: segment.included,
-                })
-                .collect(),
-            settings: job.settings.clone(),
-        };
-        self.stop_audio();
-        self.busy = Some("正在开始生成");
-        self.error = None;
-        Self::request(
-            cx,
-            move || client.generate(id, &request),
-            Self::on_command_result,
-        );
-        cx.notify();
     }
 
     fn set_generation_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
@@ -1298,6 +1308,7 @@ fn main() {
                             .then(|| point(px(16.), px(17.))),
                     }),
                     window_min_size: Some(size(px(570.), px(560.))),
+                    window_background: window_shape::window_background(),
                     app_owns_titlebar_drag: cfg!(target_os = "macos"),
                     ..Default::default()
                 },

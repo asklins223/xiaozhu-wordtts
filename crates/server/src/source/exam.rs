@@ -344,7 +344,9 @@ fn collect_entries<'a>(
     entries: &mut Vec<(&'a mut ReviewEntry, EntryExpectations)>,
 ) {
     let expectations = EntryExpectations {
-        requires_number: !group.is_information_retelling() || group.entries.len() != 1,
+        // 单篇模仿朗读和单篇转述常按大题计分，正文不另编号。
+        requires_number: group.entries.len() != 1
+            || !(group.is_information_retelling() || group.is_imitation()),
         requires_recording: group.title != "询问信息",
     };
     entries.extend(group.entries.iter_mut().map(|entry| (entry, expectations)));

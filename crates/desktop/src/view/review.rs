@@ -11,6 +11,7 @@ use wordtts_protocol::{
 };
 
 use crate::Desktop;
+use crate::components::document_mark;
 use crate::components::material::{Surface, surface};
 use crate::components::motion::{revealing, translated};
 use crate::components::{Icon, Palette, Tone, caption, disclosure_arrow, icon, title};
@@ -38,15 +39,23 @@ fn audio_line(body: Div, tag: Option<AnyElement>) -> Div {
         .children(tag.map(|tag| div().flex_none().pt(px(2.)).child(tag)))
 }
 
+fn room(width: f32) -> f32 {
+    ((width - 660.) / 292.).clamp(0., 1.)
+}
+
 impl Desktop {
+    fn can_browse_paper(&self) -> bool {
+        self.overlay.is_none() || self.view_motion.split.docked
+    }
+
     pub(super) fn review_workspace(
         &mut self,
+        viewport_width: f32,
         palette: Palette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let model = self.review.model.clone().unwrap();
-        let viewport_width: f32 = window.viewport_size().width.into();
         let compact = viewport_width < 800.;
         let has_entry = self.review.entry_open && self.system_input.state.is_some();
         let source_open = self.review.source_open;
@@ -60,18 +69,24 @@ impl Desktop {
         } else {
             ReviewMode::Result
         };
-        let inset = if compact { 12. } else { 28. };
+        let inset = 12. + 16. * room(viewport_width);
         let target_width = (viewport_width - 2. * inset).min(if mode == ReviewMode::Source {
             1240.
         } else {
             952.
         });
+        let now = Instant::now();
+        if self.view_motion.split.resizing {
+            self.view_motion
+                .review_paper
+                .follow_split(target_width, now);
+        }
         let frame = self.view_motion.review_paper.sample(
             self.job.as_ref().unwrap().id,
             mode,
             target_width,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
-            Instant::now(),
+            !self.appearance.reduced_motion && !cx.reduce_motion() && !self.keyboard_focus,
+            now,
         );
         if frame.moving {
             window.request_animation_frame();
@@ -201,19 +216,26 @@ impl Desktop {
             ReviewMode::Source
                 if self.review.layout_status().is_none() && model.has_source_layout() =>
             {
-                self.comparison(model, width, compact, palette, window, cx)
+                // The comparison must not jump from horizontal to vertical mid-slide.
+                self.comparison(
+                    model,
+                    width,
+                    window.viewport_size().width < px(800.),
+                    palette,
+                    window,
+                    cx,
+                )
             }
             _ => {
                 let comparing = mode == ReviewMode::Source;
-                let header = self.review_header(model, compact, palette, cx);
+                let header = self.review_header(model, room(width), palette, cx);
                 let directory =
-                    (!comparing).then(|| self.review_directory(model, compact, palette, cx));
+                    (!comparing).then(|| self.review_directory(model, room(width), palette, cx));
                 let player = (!comparing && (self.loading_audio || self.player.is_some()))
                     .then(|| self.scrubber(palette, cx))
                     .flatten();
                 let scroll_inset = player.as_ref().map_or(px(0.), |dock| dock.scroll_inset);
-                let detail =
-                    self.review_detail(model, compact, comparing, scroll_inset, palette, cx);
+                let detail = self.review_detail(model, width, comparing, scroll_inset, palette, cx);
                 surface(Surface::Paper, palette)
                     .relative()
                     .flex_1()
@@ -221,7 +243,7 @@ impl Desktop {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .p(px(if compact { 19. } else { 26. }))
+                    .p(px(19. + 7. * room(width)))
                     .child(header)
                     .child(
                         div()
@@ -229,7 +251,7 @@ impl Desktop {
                             .min_h_0()
                             .w_full()
                             .flex()
-                            .gap(px(if compact { 16. } else { 29. }))
+                            .gap(px(16. + 13. * room(width)))
                             .children(directory)
                             .child(detail),
                     )
@@ -241,7 +263,7 @@ impl Desktop {
     fn review_header(
         &mut self,
         model: &ReviewModel,
-        compact: bool,
+        space: f32,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -258,6 +280,27 @@ impl Desktop {
             review_summary(document.kind, &counts, major_count)
         };
         let title_text = self.job.as_ref().unwrap().manuscript.title.clone();
+        let kind = match document.kind {
+            ReviewKind::Paper => "试卷",
+            ReviewKind::Textbook => "课文",
+            ReviewKind::Vocabulary => "词表",
+        };
+        let roles = self.review.role_count;
+        let analysis = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(document_mark::mark(palette.selected_text, 14.))
+            .child(
+                caption(format!("已识别{kind}"), palette.selected_text)
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .when(roles > 0, |row| {
+                row.child(caption(
+                    format!("·  全文 {roles} 个朗读角色"),
+                    palette.muted,
+                ))
+            });
         let scope_picker = (paper && document.groups.len() > 1).then(|| {
             let scope = self.review.path.first().copied();
             div().flex().flex_wrap().gap(px(5.)).children(
@@ -285,7 +328,7 @@ impl Desktop {
                             } else {
                                 Tone::Quiet
                             },
-                            self.overlay.is_none(),
+                            self.can_browse_paper(),
                             palette,
                             cx,
                             move |this, _, cx| this.review_group(vec![index], cx),
@@ -331,14 +374,14 @@ impl Desktop {
                                     format!("{} 处待核对", issues.len())
                                 },
                                 reveal.progress,
-                                palette.blue,
+                                palette.warning,
                             ),
                             if expanded {
                                 Tone::Selected
                             } else {
                                 Tone::Quiet
                             },
-                            self.overlay.is_none(),
+                            self.can_browse_paper(),
                             palette,
                             cx,
                             |this, _, _| this.review.issues_open = !this.review.issues_open,
@@ -346,7 +389,7 @@ impl Desktop {
                         .h(px(26.))
                         .px(px(5.))
                         .justify_start()
-                        .max_w(px(139.)),
+                        .max_w_full(),
                     )
                     .when(reveal.visible(), |pane| {
                         pane.child(revealing(
@@ -376,10 +419,11 @@ impl Desktop {
             .flex_col()
             .gap(px(8.))
             .pb(px(15.))
+            .child(analysis)
             .child(
-                title(title_text, if compact { 23. } else { 28. })
+                title(title_text, 23. + 5. * space)
                     .w_full()
-                    .line_height(px(if compact { 29. } else { 34. }))
+                    .line_height(px(29. + 5. * space))
                     .line_clamp(2),
             )
             .children(scope_picker)
@@ -415,16 +459,20 @@ impl Desktop {
             ),
             div()
                 .truncate()
-                .text_color(palette.selected_text)
-                .child(issue.message.clone()),
+                .text_color(palette.warning)
+                .child(source.map_or_else(
+                    || issue.message.clone(),
+                    |s| format!("{} · 查看原文 {}–{} 段", issue.message, s.first, s.last),
+                )),
             Tone::Quiet,
-            self.overlay.is_none(),
+            self.can_browse_paper(),
             palette,
             cx,
             move |this, _, cx| {
                 if let Some(id) = id {
                     this.review_entry(id, cx);
-                } else if let Some(source) = source {
+                }
+                if let Some(source) = source {
                     this.show_review_source(Some(source), cx);
                 }
                 this.review.issues_open = false;
@@ -439,7 +487,7 @@ impl Desktop {
     fn review_directory(
         &mut self,
         model: &ReviewModel,
-        compact: bool,
+        space: f32,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -469,7 +517,7 @@ impl Desktop {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(if compact { 122. } else { 176. }))
+            .w(px(138. + 38. * space))
             .h_full()
             .overflow_y_scroll()
             .gap(px(2.))
@@ -610,7 +658,7 @@ impl Desktop {
                 &format!("review-group-{key:?}"),
                 content,
                 if current { Tone::Selected } else { Tone::Quiet },
-                self.overlay.is_none(),
+                self.can_browse_paper(),
                 palette,
                 cx,
                 move |this, _, cx| this.review_group(target.clone(), cx),
@@ -655,19 +703,20 @@ impl Desktop {
     fn review_detail(
         &mut self,
         model: &ReviewModel,
-        compact: bool,
+        width: f32,
         comparing: bool,
         scroll_inset: Pixels,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let compact = width < 760.;
         let mut detail = div().flex_1().min_w_0().min_h_0().flex().flex_col();
         let group = model.group(&self.review.path);
         if !comparing
             && model.document.kind != ReviewKind::Paper
             && let Some(group) = group
         {
-            return self.reading_section(model, group, compact, scroll_inset, palette, cx);
+            return self.reading_section(model, group, room(width), scroll_inset, palette, cx);
         }
         let entry = group.and_then(|group| {
             group
@@ -742,7 +791,7 @@ impl Desktop {
         } else {
             (0, length)
         };
-        let permitted = self.overlay.is_none();
+        let permitted = self.can_browse_paper();
         let mut row = div()
             .flex()
             .flex_wrap()
@@ -926,7 +975,7 @@ impl Desktop {
             &format!("review-source-{label}-{}", source.first),
             row_with_icon(label, Icon::Paper, palette.blue),
             Tone::Quiet,
-            self.overlay.is_none(),
+            self.can_browse_paper(),
             palette,
             cx,
             move |this, _, cx| {

@@ -164,7 +164,7 @@ impl Desktop {
         let (id, description) = match kind {
             AutomationModelKind::Decision => (
                 "settings-automation-model",
-                "Jev-Style v2 校准版 GGUF，用于音色与试卷录入建议",
+                "WordTTS 判定契约 GGUF，用于音色与试卷录入建议",
             ),
             AutomationModelKind::Translation => (
                 "settings-translation-model",
@@ -327,7 +327,10 @@ fn transfer_feedback(phase: ModelTransfer, palette: Palette) -> (ResourceStatus,
         ),
         ModelTransfer::AwaitingValidation => (
             ResourceStatus::Busy("校验中"),
-            Some(caption("等待后端确认并保存模型", palette.muted)),
+            Some(caption(
+                "正在检查文件并试运行，首次可能下载推理组件",
+                palette.muted,
+            )),
         ),
     }
 }

@@ -69,7 +69,7 @@ impl Desktop {
             self.visible_stage(),
             wordtts_protocol::Stage::Ready | wordtts_protocol::Stage::Accepted
         );
-        let active = self.overlay.is_none();
+        let active = self.can_browse_paper();
         let preview = if self.document_entry_kind().is_some() {
             "录入内容预览"
         } else {
@@ -96,7 +96,7 @@ impl Desktop {
                 self.control(
                     "review-mode-result",
                     preview,
-                    Tone::Quiet,
+                    rail.tone("review-mode-result"),
                     active,
                     palette,
                     cx,
@@ -114,7 +114,7 @@ impl Desktop {
                 self.control(
                     "review-mode-source",
                     "原文对照",
-                    Tone::Quiet,
+                    rail.tone("review-mode-source"),
                     active,
                     palette,
                     cx,
@@ -134,8 +134,8 @@ impl Desktop {
                     self.control(
                         "review-mode-audio",
                         "试听列表",
-                        Tone::Quiet,
-                        active,
+                        rail.tone("review-mode-audio"),
+                        self.overlay.is_none(),
                         palette,
                         cx,
                         |this, _, cx| this.open_audio_review(cx),
@@ -148,8 +148,8 @@ impl Desktop {
                     self.control(
                         "review-mode-entry",
                         "录入",
-                        Tone::Quiet,
-                        active,
+                        rail.tone("review-mode-entry"),
+                        self.overlay.is_none(),
                         palette,
                         cx,
                         |this, _, cx| this.show_system_input(cx),
@@ -179,7 +179,7 @@ impl Desktop {
                         "retry-review-layout",
                         "重试",
                         Tone::Quiet,
-                        self.overlay.is_none(),
+                        self.can_browse_paper(),
                         palette,
                         cx,
                         |this, _, cx| this.ensure_review_layout(cx),
@@ -371,7 +371,7 @@ impl Desktop {
                 &format!("source-block-{key}"),
                 original,
                 Tone::Quiet,
-                self.overlay.is_none(),
+                self.can_browse_paper(),
                 palette,
                 cx,
                 move |this, _, cx| this.review_entry_from_source(entry, cx),
@@ -551,7 +551,7 @@ impl Desktop {
                     } else {
                         Tone::Quiet
                     },
-                    self.overlay.is_none(),
+                    self.can_browse_paper(),
                     palette,
                     cx,
                     move |this, _, cx| this.review_entry_from_source(entry_id, cx),
@@ -596,7 +596,7 @@ impl Desktop {
                         } else {
                             Tone::Secondary
                         },
-                        self.overlay.is_none(),
+                        self.can_browse_paper(),
                         palette,
                         cx,
                         move |this, _, cx| this.review_entry_from_source(entry_id, cx),
@@ -664,7 +664,7 @@ impl Desktop {
             } else {
                 Tone::Quiet
             },
-            self.overlay.is_none(),
+            self.can_browse_paper(),
             palette,
             cx,
             move |this, _, cx| this.review_entry_from_source(entry_id, cx),

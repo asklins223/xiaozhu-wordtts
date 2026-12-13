@@ -944,6 +944,7 @@ mod tests {
             generation: 0,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: Vec::new(),
             error: None,
         };
@@ -1169,7 +1170,9 @@ document.querySelectorAll('.el-select__wrapper').forEach(field=>field.onclick=()
             generation: 1,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: vec![AudioClip {
+                origin: wordtts_protocol::ClipOrigin::Synthesized,
                 segment_id: 1,
                 duration_ms: 100,
                 bytes: 3,

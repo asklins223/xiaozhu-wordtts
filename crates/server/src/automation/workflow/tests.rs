@@ -44,6 +44,7 @@ async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_cho
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio: Vec::new(),
         error: None,
     };
@@ -54,6 +55,7 @@ async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_cho
         voices: Arc::new(RwLock::new(Vec::new())),
         voice_refresh: Arc::new(Mutex::new(None)),
         import_slot: Arc::new(Semaphore::new(1)),
+        document_phase: Default::default(),
         speech_slot: Arc::new(Semaphore::new(1)),
         input_slot: Arc::new(Semaphore::new(1)),
         textbook_catalog_sync: Arc::new(RwLock::default()),
@@ -61,23 +63,37 @@ async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_cho
         recordings: Arc::new(crate::audio_import::Recordings::default()),
     };
     let run_id = Uuid::new_v4();
-    let running = start(
-        State(state.clone()),
-        Path(job.id),
-        Json(AutomationRunRequest {
-            id: run_id,
-            goal: AutomationGoal::Audio,
-            generation: GenerateRequest {
-                expected_version: job.version,
-                settings: job.settings.clone(),
-                segments: vec![SegmentEdit {
-                    id: 1,
-                    included: true,
-                }],
-            },
-        }),
-    )
-    .await?;
+    let mut command = AutomationRunRequest {
+        plan_id: None,
+        submission: Default::default(),
+        adopt_generation: Some(job.generation),
+        id: run_id,
+        goal: AutomationGoal::Audio,
+        generation: GenerateRequest {
+            intent: Default::default(),
+            expected_version: job.version,
+            settings: job.settings.clone(),
+            segments: vec![SegmentEdit {
+                id: 1,
+                included: true,
+            }],
+        },
+    };
+    let mut wrong = command.clone();
+    wrong.adopt_generation = None;
+    assert!(plan::build(&state, &job, &Journal::default(), &wrong).is_err());
+    wrong = command.clone();
+    wrong.generation.settings.speed_percent += 1;
+    assert!(plan::build(&state, &job, &Journal::default(), &wrong).is_err());
+    let preview = plan::build(&state, &job, &Journal::default(), &command)?;
+    assert!(!store.job_dir(job.id).join(journal::FILE).exists());
+    assert!(
+        start(State(state.clone()), Path(job.id), Json(command.clone()))
+            .await
+            .is_err()
+    );
+    command.plan_id = Some(preview.plan_id);
+    let running = start(State(state.clone()), Path(job.id), Json(command)).await?;
     assert_eq!(running.0.run.unwrap().status, AutomationStatus::Running);
     let request = AutomationStopRequest { run_id };
     let _ = stop(State(state.clone()), Path(job.id), Json(request.clone())).await?;

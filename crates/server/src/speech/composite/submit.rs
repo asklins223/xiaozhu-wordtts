@@ -19,6 +19,12 @@ use crate::store::{Store, read_json, write_json};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct PendingWork {
+    job_id: Uuid,
+    operation_id: Uuid,
+    account: String,
+    name: String,
+    segments: Vec<u32>,
+    candidate: Option<String>,
     works_id: String,
     #[serde(default)]
     submission_uncertain: bool,
@@ -50,22 +56,21 @@ fn save_pending(root: &Path, pending: &BTreeMap<String, PendingWork>) -> Result<
     }
 }
 
-pub(crate) fn submission_key(job_id: Uuid, generation: u64, work: &Work) -> String {
+pub(crate) fn submission_key(job_id: Uuid, _generation: u64, work: &Work) -> String {
     let mut hash = Sha256::new();
     hash.update(job_id.as_bytes());
-    hash.update(generation.to_le_bytes());
+    hash.update(b"composite-v2");
     for item in &work.items {
         hash.update(item.segment_id.to_le_bytes());
         for row in &item.rows {
             hash.update(row.text.as_bytes());
             hash.update([0]);
-            hash.update(row.label.as_bytes());
-            hash.update([0]);
             hash.update(row.voice_id.as_bytes());
             hash.update([0]);
-            hash.update(row.voice_name.as_bytes());
-            hash.update([0]);
-            hash.update(format!("{:?}", row.params).as_bytes());
+
+            for value in [row.params.rate, row.params.pitch, row.params.volume] {
+                hash.update(value.to_le_bytes());
+            }
         }
     }
     hash.finalize()
@@ -80,9 +85,156 @@ pub(crate) fn clear_pending(root: &Path, work_ids: &[String]) -> Result<()> {
     }
     let mut pending = load_pending(root)?;
     for work_id in work_ids {
-        pending.remove(work_id);
+        if let Some(entry) = pending.remove(work_id) {
+            ensure!(
+                !entry.submission_uncertain && !entry.works_id.is_empty(),
+                "讯飞作品仍待核对"
+            );
+            let archived = root
+                .join("jobs")
+                .join(entry.job_id.to_string())
+                .join(format!("speech-receipt-{}.json", entry.operation_id));
+            write_json(&archived, &entry)?;
+        }
     }
     save_pending(root, &pending)
+}
+
+/// 切割已完成但尚未来得及清除回执时，重启后只归档原编号。
+pub(crate) fn finish_delivered(
+    root: &Path,
+    job_id: Uuid,
+    audio: &[wordtts_protocol::AudioClip],
+) -> Result<()> {
+    let keys = load_pending(root)?
+        .into_iter()
+        .filter(|(_, p)| {
+            p.job_id == job_id
+                && !p.submission_uncertain
+                && p.merged_sha256.is_some()
+                && !p.segments.is_empty()
+                && p.segments
+                    .iter()
+                    .all(|id| audio.iter().any(|clip| clip.segment_id == *id))
+        })
+        .map(|(key, _)| key)
+        .collect::<Vec<_>>();
+    clear_pending(root, &keys)
+}
+
+pub(crate) fn new_batches(
+    root: &Path,
+    job_id: Uuid,
+    generation: u64,
+    works: &[Work],
+) -> Result<Vec<Vec<u32>>> {
+    let keys = works
+        .iter()
+        .map(|w| submission_key(job_id, generation, w))
+        .collect::<Vec<_>>();
+    let pending = load_pending(root)?;
+    check_overlap(&pending, job_id, works, &keys)?;
+    Ok(works
+        .iter()
+        .zip(keys)
+        .filter(|(_, k)| !pending.contains_key(k))
+        .map(|(work, _)| work.item_ids().collect())
+        .collect())
+}
+
+fn check_overlap(
+    pending: &BTreeMap<String, PendingWork>,
+    job_id: Uuid,
+    works: &[Work],
+    keys: &[String],
+) -> Result<()> {
+    for (key, old) in pending.iter().filter(|(_, entry)| entry.job_id == job_id) {
+        if old.submission_uncertain
+            || !keys.contains(key)
+                && works
+                    .iter()
+                    .flat_map(Work::item_ids)
+                    .any(|id| old.segments.contains(&id))
+        {
+            anyhow::bail!("请先核对讯飞作品「{}」，未再次提交", old.name);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn outstanding(
+    root: &Path,
+    job_id: Uuid,
+) -> Result<Vec<wordtts_protocol::PendingSpeech>> {
+    Ok(load_pending(root)?
+        .into_values()
+        .filter(|item| item.job_id == job_id)
+        .map(|item| wordtts_protocol::PendingSpeech {
+            operation_id: item.operation_id,
+            name: item.name,
+            segments: item.segments,
+            works_id: (!item.submission_uncertain).then_some(item.works_id),
+        })
+        .collect())
+}
+
+/// 调用者占用 speech_slot，保证核对和正常提交不会覆盖对方的记录。
+pub(crate) fn reconcile(
+    root: &Path,
+    job_id: Uuid,
+    check: wordtts_protocol::SpeechCheck,
+) -> Result<Option<String>> {
+    use wordtts_protocol::SpeechResolution;
+    let mut pending = load_pending(root)?;
+    let (key, entry) = pending
+        .iter_mut()
+        .find(|(_, item)| {
+            item.job_id == job_id
+                && item.operation_id == check.operation_id
+                && item.submission_uncertain
+        })
+        .context("待核对作品已变更，请刷新执行计划")?;
+    let key = key.clone();
+    let lookup = |entry: &PendingWork| {
+        xunfei::with_page(root, job_id, &|| Ok(true), |page, context| {
+            ensure!(
+                xunfei::account_scope(page, context)? == entry.account,
+                "请切回原讯飞账号再核对"
+            );
+            xunfei::lookup_work_by_name(page, context, &entry.name)
+        })
+    };
+    let result = match check.resolution {
+        SpeechResolution::Lookup => {
+            entry.candidate = lookup(entry)?;
+            entry.candidate.clone()
+        }
+        SpeechResolution::ConfirmMatch { works_id } => {
+            ensure!(
+                entry.candidate.as_ref() == Some(&works_id)
+                    && lookup(entry)?.as_ref() == Some(&works_id),
+                "作品编号与查询结果不一致，请重新核对"
+            );
+            entry.works_id = works_id.clone();
+            entry.submission_uncertain = false;
+            Some(works_id)
+        }
+        SpeechResolution::ConfirmAbsent { checked_name } => {
+            ensure!(
+                entry.name == checked_name && lookup(entry)?.is_none(),
+                "存在对应作品，请核对原作品"
+            );
+            let audit = root
+                .join("jobs")
+                .join(job_id.to_string())
+                .join(format!("speech-absent-{}.json", entry.operation_id));
+            write_json(&audit, entry)?;
+            pending.remove(&key);
+            None
+        }
+    };
+    save_pending(root, &pending)?;
+    Ok(result)
 }
 
 /// 下载重试使用同一平台编号。
@@ -154,29 +306,7 @@ pub(crate) fn synthesize(
         .iter()
         .map(|work| submission_key(job_id, generation, work))
         .collect::<Vec<_>>();
-    for (work, key) in works.iter().zip(&keys) {
-        if !pending
-            .get(key)
-            .is_some_and(|entry| entry.submission_uncertain)
-        {
-            continue;
-        }
-        ensure!(active()?, "已停止生成");
-        progress(0.0, format!("正在核对讯飞作品「{}」", work.name));
-        let found = xunfei::with_page(root, job_id, active, |page, context| {
-            xunfei::lookup_work_by_name(page, context, &work.name)
-        });
-        if let Ok(Some(id)) = found {
-            pending.insert(
-                key.clone(),
-                PendingWork {
-                    works_id: id,
-                    ..Default::default()
-                },
-            );
-            save_pending(root, &pending)?;
-        }
-    }
+    check_overlap(&pending, job_id, works, &keys)?;
     let mut can_submit = !keys.iter().any(|key| {
         pending
             .get(key)
@@ -258,6 +388,10 @@ pub(crate) fn synthesize(
         );
         let result = with_retries(3, Duration::from_secs(2), active, |_| {
             xunfei::with_page(root, job_id, active, |page, request_context| {
+                ensure!(
+                    xunfei::account_scope(page, request_context)? == entry.account,
+                    "讯飞账号已切换，请切回原账号后下载已有作品"
+                );
                 xunfei::download_work_audio(page, request_context, works_id, &merged, active)
             })
         });
@@ -285,6 +419,22 @@ fn submit_work(
     for attempt in 1..=4 {
         ensure!(active()?, "已停止生成");
         let result = xunfei::with_fresh_editor(root, job_id, active, |page, request_context| {
+            let account = xunfei::account_scope(page, request_context)?;
+            ensure!(
+                pending
+                    .values()
+                    .filter(|p| p.job_id == job_id)
+                    .all(|p| p.account == account),
+                "本次生成的讯飞账号已切换，请切回原账号后继续"
+            );
+            let operation = PendingWork {
+                job_id,
+                operation_id: Uuid::new_v4(),
+                name: work.name.clone(),
+                segments: work.item_ids().collect(),
+                account,
+                ..Default::default()
+            };
             page::prepare_and_submit(
                 page,
                 request_context,
@@ -298,7 +448,7 @@ fn submit_work(
                                 key.into(),
                                 PendingWork {
                                     submission_uncertain: true,
-                                    ..Default::default()
+                                    ..operation.clone()
                                 },
                             );
                         }
@@ -307,7 +457,7 @@ fn submit_work(
                                 key.into(),
                                 PendingWork {
                                     works_id: id.into(),
-                                    ..Default::default()
+                                    ..operation.clone()
                                 },
                             );
                         }
@@ -383,7 +533,7 @@ mod retry_tests {
     }
 
     #[test]
-    fn submission_key_changes_with_job_generation_and_voice() -> Result<()> {
+    fn pending_identity_survives_generation_and_label_changes() -> Result<()> {
         use crate::speech::composite::plan::{self, Item, Row};
         use wordtts_protocol::VoiceParams;
 
@@ -404,7 +554,34 @@ mod retry_tests {
         let job = Uuid::new_v4();
         let key = submission_key(job, 1, &first);
         assert_ne!(key, submission_key(Uuid::new_v4(), 1, &first));
-        assert_ne!(key, submission_key(job, 2, &first));
+        assert_eq!(key, submission_key(job, 2, &first));
+        let temp = tempfile::tempdir()?;
+        let mut records = BTreeMap::from([(
+            key.clone(),
+            PendingWork {
+                job_id: job,
+                operation_id: Uuid::new_v4(),
+                segments: vec![1],
+                name: "original".into(),
+                submission_uncertain: true,
+                ..Default::default()
+            },
+        )]);
+        save_pending(temp.path(), &records)?;
+        let changed = work("Changed", "voice-a")?;
+        assert!(new_batches(temp.path(), job, 2, std::slice::from_ref(&changed)).is_err());
+        assert!(new_batches(temp.path(), job, 2, std::slice::from_ref(&first)).is_err());
+        assert_eq!(outstanding(temp.path(), job)?.len(), 1);
+        let known = records.get_mut(&key).unwrap();
+        known.submission_uncertain = false;
+        known.works_id = "known-id".into();
+        save_pending(temp.path(), &records)?;
+        assert!(new_batches(temp.path(), job, 2, std::slice::from_ref(&first))?.is_empty());
+        assert!(new_batches(temp.path(), job, 2, &[changed]).is_err());
+        let mut renamed = first.clone();
+        renamed.items[0].rows[0].voice_name = "renamed".into();
+        renamed.items[0].rows[0].label = "新的角色显示名".into();
+        assert_eq!(key, submission_key(job, 3, &renamed));
         assert_ne!(key, submission_key(job, 1, &work("Hello", "voice-b")?));
         assert_ne!(key, submission_key(job, 1, &work("Changed", "voice-a")?));
         Ok(())

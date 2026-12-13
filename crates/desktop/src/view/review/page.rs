@@ -49,7 +49,7 @@ impl Desktop {
             .or_else(|| model.first_word_citation(self.review.source, self.review.source_figure));
         let target = cited_block.map(|(page, block)| (page, block.paragraph, block.figure_id));
         let cited_block = cited_block.map(|(page, block)| (page, block.clone()));
-        let enabled = self.overlay.is_none();
+        let enabled = self.can_browse_paper();
         let mut page_buttons = div().flex().items_center().gap(px(2.));
         for (previous, target) in [
             (true, current.checked_sub(1)),
@@ -273,7 +273,7 @@ impl Desktop {
                     .items_center()
                     .gap(px(6.))
                     .h(px(35.))
-                    .child(title("Word 原文", 14.).flex_1())
+                    .child(title("Word 原文", 14.).flex_1().min_w_0().truncate())
                     .child(page_buttons)
                     .child(zoom_buttons),
             )
@@ -388,7 +388,7 @@ impl Desktop {
                     .find(|id| Some(*id) == self.review.entry)
                     .or_else(|| matches.first().copied());
                 let capture = (linked && current).then(|| citation.clone());
-                let clickable = self.overlay.is_none();
+                let clickable = self.can_browse_paper();
                 let keyboard_focus = self.keyboard_focus;
                 let focus = self.focus_item(
                     &figure.map_or_else(

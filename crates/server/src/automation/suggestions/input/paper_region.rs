@@ -1,6 +1,6 @@
 use wordtts_protocol::{PaperChoice, PaperConfig, PaperOptions};
 
-use super::{Answer, Candidate, Catalog, Decider, Decision, Task, key};
+use super::{Answer, Assessment, Candidate, Catalog, Decider, Decision, Input, Task, key};
 
 pub(super) fn suggest(
     config: &mut PaperConfig,
@@ -57,23 +57,21 @@ pub(super) fn suggest(
                         .iter()
                         .any(|(province, _)| province.choice.id == named.choice.id)
             });
-        let mut model_answer = None;
+        let mut assessment = None;
         let selected = match cities.as_slice() {
             [(province, city)] if !conflicting_province => Some((*province, *city)),
-            _ if !conflicting_titles
-                && !conflicting_province
-                && infer_city
-                && (2..=8).contains(&cities.len()) =>
-            {
-                if let Some(decider) = decider {
-                    let labels: Vec<_> =
-                        cities.iter().map(|(_, city)| city.label.as_str()).collect();
-                    match decider.choose(Task::City, &evidence, &labels) {
-                        Ok(answer) => model_answer = Some(answer),
-                        Err(error) => eprintln!("本机判定模型未能判断考区：{error}"),
-                    }
-                }
-                match model_answer {
+            _ if !conflicting_titles && !conflicting_province && infer_city => {
+                assessment = Assessment::evaluate(
+                    Input::new(
+                        Task::City,
+                        &evidence,
+                        cities
+                            .iter()
+                            .map(|(_, city)| (city.id.as_str(), city.label.as_str())),
+                    ),
+                    decider,
+                );
+                match assessment.as_ref().and_then(Assessment::answer) {
                     Some(Answer::Selected { index, .. }) => {
                         cities.get(index).copied().filter(|(province, _)| {
                             named
@@ -129,17 +127,7 @@ pub(super) fn suggest(
                     .collect(),
                 &evidence,
             );
-            match model_answer {
-                Some(Answer::Selected { confidence, .. }) if decision.applied => {
-                    decision.attribute_to_model(Some(confidence));
-                }
-                Some(_) => decision.attribute_to_model(None),
-                None if !decision.applied => {
-                    decision.suggested = None;
-                    decision.confidence = None;
-                }
-                None => {}
-            }
+            decision.record_assessment(assessment);
             decisions.push(decision);
         }
     }

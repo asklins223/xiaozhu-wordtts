@@ -75,16 +75,47 @@ impl Desktop {
         .rounded_full()
     }
 
-    pub(crate) fn reading_settings(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn reading_settings(
+        &mut self,
+        palette: Palette,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(job) = self.job.as_ref() else {
             return div();
         };
+        let speakers = self.speakers();
+        // One speaker can fall back to different slots. Resolve each distinct pair
+        // once, even for documents with thousands of dialogue lines.
+        let mut checked = std::collections::HashSet::new();
+        let mut used = std::collections::HashSet::new();
+        let mut unresolved = Vec::new();
         let mut extra_slots = Vec::new();
         let mut selected = 0;
         for segment in &job.manuscript.segments {
             selected += usize::from(segment.included);
             for utterance in segment.utterances() {
                 let slot = job.settings.fallback_slot(utterance.slot);
+                if segment.included && checked.insert((utterance.speaker, utterance.slot)) {
+                    let target = utterance
+                        .speaker
+                        .and_then(|label| {
+                            let key = wordtts_protocol::speaker_key(label);
+                            speakers.iter().position(|s| s.key == key)
+                        })
+                        .map(VoiceTarget::Speaker)
+                        .unwrap_or(VoiceTarget::Slot(slot));
+                    used.insert(target);
+                    let missing = match job.settings.voice_for(utterance) {
+                        Some(id) => !self.catalog.iter().any(|v| {
+                            v.id == id && wordtts_protocol::xunfei_common_id(id).is_some()
+                        }),
+                        None => slot.default_voice(&self.catalog).is_none(),
+                    };
+                    if missing && !unresolved.contains(&target) {
+                        unresolved.push(target);
+                    }
+                }
                 if matches!(
                     slot,
                     VoiceSlot::Chinese | VoiceSlot::English | VoiceSlot::QuestionStem
@@ -111,7 +142,6 @@ impl Desktop {
                     ),
                     ImportFeedback::Failed(error) => caption(error.clone(), palette.error),
                 });
-        let speakers = self.speakers();
         let targets = [VoiceSlot::EnglishFemale, VoiceSlot::EnglishMale]
             .into_iter()
             .chain(extra_slots)
@@ -123,13 +153,32 @@ impl Desktop {
         } else {
             targets[0]
         };
+        let index = targets
+            .iter()
+            .position(|target| *target == active)
+            .unwrap_or(0);
+        let page = self.view_motion.voice_detail.sample(
+            "voice-detail",
+            index as u64,
+            index.min(255) as u8,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
+            std::time::Instant::now(),
+        );
+        if page.moving {
+            window.request_animation_frame();
+        }
         let roles = targets
             .into_iter()
             .map(|target| {
                 let selected_voice = self.voice_for_target(target, &speakers).cloned();
-                let voice_name = selected_voice
-                    .as_ref()
-                    .map_or_else(|| "选择音色".to_owned(), |voice| voice.name.clone());
+                let missing = unresolved.contains(&target) && !self.catalog.is_empty();
+                let voice_name = if missing {
+                    "待选音色".into()
+                } else {
+                    selected_voice
+                        .as_ref()
+                        .map_or_else(|| "选择音色".to_owned(), |voice| voice.name.clone())
+                };
                 let face = selected_voice
                     .as_ref()
                     .map(|voice| self.voice_face(voice, None, 26., palette, cx));
@@ -152,7 +201,9 @@ impl Desktop {
                             .child(
                                 caption(
                                     voice_name,
-                                    if selected {
+                                    if missing {
+                                        palette.warning
+                                    } else if selected {
                                         palette.selected_text
                                     } else {
                                         palette.muted
@@ -183,14 +234,42 @@ impl Desktop {
                 .rounded(px(11.))
             })
             .collect::<Vec<_>>();
-        let detail = self.voice_detail(active, &speakers, palette, cx);
+        let detail = self
+            .voice_detail(active, &speakers, palette, cx)
+            .opacity(page.opacity);
+        let summary = if selected == 0 {
+            "未选择朗读段落".into()
+        } else {
+            format!("已选 {selected} 段  ·  {} 个朗读角色", used.len())
+        };
+        let fix = unresolved
+            .first()
+            .copied()
+            .filter(|_| !self.catalog.is_empty())
+            .map(|target| {
+                self.control(
+                    "voice-fill-missing",
+                    format!("补选音色（{}）", unresolved.len()),
+                    Tone::Quiet,
+                    idle,
+                    palette,
+                    cx,
+                    move |this, window, cx| {
+                        this.voice_ui.active = target;
+                        this.voice_ui.param_input = None;
+                        this.stop_voice_preview();
+                        this.present(Overlay::Voices(target), window, cx);
+                    },
+                )
+                .text_color(palette.warning)
+            });
         let generate = self
             .control(
                 "voice-generate",
                 if failed {
-                    "继续生成"
+                    "核对剩余工作"
                 } else {
-                    "生成音频"
+                    "查看执行计划"
                 },
                 Tone::Primary,
                 idle && selected != 0,
@@ -201,7 +280,7 @@ impl Desktop {
                     this.stop_voice_preview();
                     this.voice_ui.param_input = None;
                     window.focus(&this.focus, cx);
-                    this.generate(cx);
+                    this.return_from_reading(cx);
                 },
             )
             .h(px(40.))
@@ -247,7 +326,10 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .overflow_y_scroll()
-                            .child(detail),
+                            .child(crate::components::motion::translated(
+                                detail,
+                                gpui::point(px(0.), px(page.offset)),
+                            )),
                     ),
             )
             .children(
@@ -264,7 +346,13 @@ impl Desktop {
                     .justify_between()
                     .gap(px(8.))
                     .pt(px(3.))
-                    .child(caption(format!("将生成 {selected} 段音频"), palette.muted).flex_1())
+                    .child(
+                        caption(summary, palette.muted)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .children(fix)
                     .child(copy)
                     .child(generate),
             )
@@ -657,8 +745,11 @@ impl Desktop {
         Self::request(
             cx,
             move || client.save_voice_settings(id, &request),
-            move |this, result, _| {
+            move |this, result, cx| {
                 this.busy = None;
+                if this.job.as_ref().is_none_or(|j| j.id != id) {
+                    return;
+                }
                 match result {
                     Ok(saved) => {
                         if let Some(job) = this.job.as_mut().filter(|job| job.id == id) {
@@ -674,6 +765,9 @@ impl Desktop {
                                 progress.version = job.version;
                                 progress.stage = job.stage;
                                 progress.generated = job.audio.len();
+                            }
+                            if this.overlay == Some(Overlay::Automation) {
+                                this.return_to_plan(cx);
                             }
                         }
                     }

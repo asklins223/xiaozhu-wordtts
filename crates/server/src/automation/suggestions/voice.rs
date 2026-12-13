@@ -7,7 +7,7 @@ use wordtts_protocol::{
     VoiceSlot, speaker_key, xunfei_common_id,
 };
 
-use super::{Answer, Candidate, Catalog, Decider, Decision, Task};
+use super::{Answer, Assessment, Candidate, Catalog, Decider, Decision, Input, Task};
 use crate::error::ServiceError;
 
 mod allocation;
@@ -53,7 +53,7 @@ enum VoiceEvidence {
     Manuscript,
     TextbookReference,
     Name,
-    Model(Option<u8>),
+    Model(Assessment),
 }
 
 struct RoleOffer<'a> {
@@ -66,9 +66,9 @@ struct RoleOffer<'a> {
 impl Role<'_> {
     fn model_evidence(&self, paragraphs: &[&str]) -> String {
         let name = super::key(self.label);
-        let mut lines = vec![format!("角色：{}", self.label)];
+        let mut lines = vec![format!("目标说话者：{}", self.label)];
         if !self.lines.is_empty() {
-            lines.push("台词：".into());
+            lines.push("该角色的台词：".into());
             lines.extend(self.lines.iter().cloned());
         }
         let notes = paragraphs
@@ -78,7 +78,7 @@ impl Role<'_> {
         let mut has_notes = false;
         for note in notes {
             if !has_notes {
-                lines.push("角色表：".into());
+                lines.push("提及该角色的原文：".into());
                 has_notes = true;
             }
             lines.push(note.chars().take(240).collect());
@@ -90,6 +90,7 @@ impl Role<'_> {
         &self,
         paragraphs: &[&str],
         textbook_role: Option<VoiceRole>,
+        can_assign_voice: bool,
         decider: Option<&dyn Decider>,
     ) -> (Option<VoiceRole>, VoiceEvidence) {
         match self.evidence.resolution() {
@@ -108,34 +109,23 @@ impl Role<'_> {
         if let Some(gender) = name_gender(self.label) {
             return (Some(gender), VoiceEvidence::Name);
         }
-        let Some(decider) = decider else {
+        if !can_assign_voice {
             return (None, VoiceEvidence::Manuscript);
-        };
-        match decider.choose(
+        }
+        let input = Input::new(
             Task::Voice,
             &self.model_evidence(paragraphs),
-            &["男声", "女声"],
-        ) {
-            Ok(Answer::Selected {
-                index: 0,
-                confidence,
-            }) => (
-                Some(VoiceRole::Male),
-                VoiceEvidence::Model(Some(confidence)),
-            ),
-            Ok(Answer::Selected {
-                index: 1,
-                confidence,
-            }) => (
-                Some(VoiceRole::Female),
-                VoiceEvidence::Model(Some(confidence)),
-            ),
-            Ok(_) => (None, VoiceEvidence::Model(None)),
-            Err(error) => {
-                eprintln!("本机判定模型未能推荐角色音色：{error}");
-                (None, VoiceEvidence::Manuscript)
-            }
-        }
+            [("male", "男声"), ("female", "女声")],
+        );
+        let Some(assessment) = Assessment::evaluate(input, decider) else {
+            return (None, VoiceEvidence::Manuscript);
+        };
+        let gender = match assessment.answer() {
+            Some(Answer::Selected { index: 0, .. }) => Some(VoiceRole::Male),
+            Some(Answer::Selected { index: 1, .. }) => Some(VoiceRole::Female),
+            _ => None,
+        };
+        (gender, VoiceEvidence::Model(assessment))
     }
 }
 
@@ -343,13 +333,15 @@ pub(in crate::automation) fn suggest(
             .iter()
             .copied()
             .filter(|voice| english && !fixed.contains(voice.id.as_str()));
-        let decider = decider.filter(|_| {
-            available
-                .clone()
-                .any(|voice| allocation.available(key, &voice.id))
-        });
-        let (gender, evidence) =
-            role.gender(&paragraphs, textbook_roles.get(key).copied(), decider);
+        let can_assign_voice = available
+            .clone()
+            .any(|voice| allocation.available(key, &voice.id));
+        let (gender, evidence) = role.gender(
+            &paragraphs,
+            textbook_roles.get(key).copied(),
+            can_assign_voice,
+            decider,
+        );
         let compatible: Vec<_> = available
             .filter(|voice| gender.is_none_or(|gender| voice.gender == Some(gender)))
             .collect();
@@ -409,9 +401,7 @@ pub(in crate::automation) fn suggest(
             offer.label,
         );
         match offer.evidence {
-            VoiceEvidence::Model(confidence) => {
-                decision.attribute_to_model(confidence.filter(|_| decision.applied));
-            }
+            VoiceEvidence::Model(assessment) => decision.record_assessment(Some(assessment)),
             VoiceEvidence::Name => decision.model = Some(NAME_MODEL.into()),
             VoiceEvidence::TextbookReference => {
                 decision.model = Some(TEXTBOOK_REFERENCE.into());
@@ -453,14 +443,9 @@ mod tests {
     struct Names;
 
     impl Decider for Names {
-        fn choose(
-            &self,
-            task: Task,
-            evidence: &str,
-            _options: &[&str],
-        ) -> Result<Answer, ServiceError> {
-            assert!(matches!(task, Task::Voice));
-            let key = super::super::key(evidence);
+        fn choose(&self, input: &Input) -> Result<super::super::Inference, ServiceError> {
+            assert_eq!(input.task, Task::Voice);
+            let key = super::super::key(&input.evidence);
             let answer = if ["alice", "betty", "emma"]
                 .iter()
                 .any(|name| key.contains(name))
@@ -471,10 +456,13 @@ mod tests {
             } else {
                 None
             };
-            Ok(answer.map_or(Answer::Unsure, |index| Answer::Selected {
-                index,
-                confidence: 90,
-            }))
+            Ok(super::super::Inference {
+                answer: answer.map_or(Answer::Unsure, |index| Answer::Selected {
+                    index,
+                    confidence: 90,
+                }),
+                model_sha256: "test-model".into(),
+            })
         }
     }
 
@@ -543,6 +531,7 @@ mod tests {
             segment(5, Some("Emma"), None),
         ];
         let request = GenerateRequest {
+            intent: Default::default(),
             expected_version: 1,
             settings: VoiceSettings {
                 english_male: Some(XUNFEI_GEORGE.into()),

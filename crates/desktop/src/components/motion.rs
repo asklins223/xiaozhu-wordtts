@@ -14,6 +14,10 @@ pub(crate) fn ease_out(t: f32) -> f32 {
     cubic_bezier(t, (0.23, 1.), (0.32, 1.))
 }
 
+pub(crate) fn ease_layout(t: f32) -> f32 {
+    cubic_bezier(t, (0.30, 0.), (0.22, 1.))
+}
+
 pub(crate) fn ease_in_out(t: f32) -> f32 {
     cubic_bezier(t, (0.77, 0.), (0.175, 1.))
 }

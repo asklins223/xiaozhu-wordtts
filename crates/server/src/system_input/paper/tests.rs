@@ -76,6 +76,7 @@ fn segmented_paper_job(store: &Store, id: Uuid, group: ReviewGroup, count: u32) 
         .collect();
     let audio = (1..=count)
         .map(|segment_id| AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id,
             duration_ms: 100,
             bytes: 3,
@@ -110,6 +111,7 @@ fn segmented_paper_job(store: &Store, id: Uuid, group: ReviewGroup, count: u32) 
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio,
         error: None,
     };
@@ -575,7 +577,9 @@ city.onclick=()=>{
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio: vec![AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id: 1,
             duration_ms: 100,
             bytes: 3,
@@ -1252,6 +1256,7 @@ fn parsed_paper_job(store: &Store, id: Uuid, manuscript: Manuscript) -> Result<J
         .segments
         .iter()
         .map(|segment| AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id: segment.id,
             duration_ms: 100,
             bytes: 3,
@@ -1273,6 +1278,7 @@ fn parsed_paper_job(store: &Store, id: Uuid, manuscript: Manuscript) -> Result<J
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio,
         error: None,
     };

@@ -19,13 +19,15 @@ pub(in crate::view) struct OverlayMotion {
     transition: Option<Transition>,
     scrim: Option<Transition>,
     closing: bool,
-    pub(super) settings_height: SettingsHeight,
+    pub(super) settings_height: SheetHeight,
+    pub(super) history_height: SheetHeight,
+    sheet_size: Option<(Spring, Spring)>,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct SettingsHeight(Rc<Cell<Option<Spring>>>);
+pub(super) struct SheetHeight(Rc<Cell<Option<Spring>>>);
 
-impl SettingsHeight {
+impl SheetHeight {
     pub(super) fn fit(
         &self,
         body: Div,
@@ -82,6 +84,37 @@ impl SettingsHeight {
 const CONTINUING_OPACITY: f32 = 0.82;
 
 impl OverlayMotion {
+    pub(super) fn size(
+        &mut self,
+        target: (f32, f32),
+        fixed: bool,
+        animate: bool,
+        window: &Window,
+    ) -> (f32, f32) {
+        if !fixed {
+            self.sheet_size = None;
+            return target;
+        }
+        let now = Instant::now();
+        let (mut w, mut h) = self
+            .sheet_size
+            .filter(|_| animate)
+            .unwrap_or_else(|| (Spring::at(target.0, now), Spring::at(target.1, now)));
+        w.retarget(target.0, now);
+        h.retarget(target.1, now);
+        self.sheet_size = Some((w, h));
+        let (width, moving_w) = w.sample(now);
+        let (height, moving_h) = h.sample(now);
+        if moving_w || moving_h {
+            window.request_animation_frame();
+        }
+        (width, height)
+    }
+
+    pub(in crate::view) fn closing_plan(&self) -> bool {
+        self.closing && self.current == Some(Overlay::Automation)
+    }
+
     fn sample(
         &mut self,
         overlay: Overlay,
@@ -93,6 +126,9 @@ impl OverlayMotion {
             if overlay == Overlay::Settings {
                 self.settings_height.0.set(None);
             }
+            if overlay == Overlay::History {
+                self.history_height.0.set(None);
+            }
             let continuing = self.current.is_some_and(Overlay::modal) && overlay.modal();
             self.current = Some(overlay);
             self.closing = false;
@@ -102,6 +138,8 @@ impl OverlayMotion {
                 (if reduced { 1. } else { CONTINUING_OPACITY }, 170)
             } else if reduced {
                 (0., 120)
+            } else if overlay == Overlay::Automation {
+                (0., 220)
             } else if overlay.modal() {
                 (0., 260)
             } else {
@@ -131,6 +169,8 @@ impl OverlayMotion {
             self.closing = true;
             let duration = if reduced {
                 95
+            } else if overlay == Overlay::Automation {
+                crate::view::split::CLOSE_MS
             } else if overlay.modal() {
                 170
             } else {
@@ -171,12 +211,13 @@ impl Desktop {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<(Overlay, LayerFrame)> {
+        let plan = self.overlay == Some(Overlay::Automation) && self.showing_plan();
         let motion = &mut self.view_motion.overlay;
         let Some(overlay) = self.overlay else {
             *motion = OverlayMotion::default();
             return None;
         };
-        let reduced = self.appearance.reduced_motion;
+        let reduced = self.appearance.reduced_motion || cx.reduce_motion();
         let (opacity, scrim, moving) =
             motion.sample(overlay, Instant::now(), reduced, self.keyboard_focus);
         if moving {
@@ -195,6 +236,7 @@ impl Desktop {
             });
         }
         let distance = match overlay {
+            Overlay::Automation if plan => 16.,
             Overlay::Automation => 6.,
             _ if overlay.modal() => 14.,
             _ => -7.,
@@ -213,7 +255,7 @@ impl Desktop {
         ))
     }
 
-    pub(super) fn close_overlay_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_overlay_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(overlay) = self.overlay else {
             return;
         };
@@ -230,6 +272,8 @@ impl Desktop {
         );
         if direct
             || self.keyboard_focus
+            || self.appearance.reduced_motion
+            || cx.reduce_motion()
             || !self
                 .view_motion
                 .overlay
@@ -256,7 +300,7 @@ mod tests {
     #[test]
     fn settings_resize_continues_from_the_displayed_height_when_reversed() {
         let start = Instant::now();
-        let height = SettingsHeight::default();
+        let height = SheetHeight::default();
         assert_eq!(height.height(true, start), None);
         assert!(!height.measure(px(140.), true, false, start));
         assert!(height.measure(px(330.), true, false, start));
@@ -277,7 +321,7 @@ mod tests {
     #[test]
     fn settings_resize_uses_natural_height_with_motion_disabled() {
         let start = Instant::now();
-        let height = SettingsHeight::default();
+        let height = SheetHeight::default();
         height.measure(px(140.), true, false, start);
         height.measure(px(330.), true, false, start);
 
@@ -289,7 +333,7 @@ mod tests {
     #[test]
     fn settings_does_not_collapse_to_the_loading_message_between_tabs() {
         let start = Instant::now();
-        let height = SettingsHeight::default();
+        let height = SheetHeight::default();
         height.measure(px(140.), true, false, start);
 
         assert!(!height.measure(px(18.), true, true, start));

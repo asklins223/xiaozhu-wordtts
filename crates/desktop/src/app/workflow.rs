@@ -15,8 +15,10 @@ use crate::components::workflow_orb::{DIAMETER, OrbStyle, WorkflowOrb};
 use crate::components::{Palette, Tone, caption};
 use crate::{Desktop, Overlay};
 
+mod draft;
 mod outbox;
 mod panel;
+mod planning;
 mod review;
 mod status;
 mod welcome;
@@ -27,6 +29,12 @@ use welcome::Welcome;
 pub(crate) struct WorkflowUi {
     job_id: Option<Uuid>,
     pub(crate) state: AutomationState,
+    plan: planning::PlanUi,
+    connection_error: Option<String>,
+    writing: bool,
+    queued_write: bool,
+    conflicts: std::collections::HashMap<Uuid, (AutomationState, draft::Differences)>,
+    failed_choices: std::collections::HashSet<Uuid>,
     observing: bool,
     command: bool,
     saving: bool,
@@ -42,6 +50,12 @@ pub(crate) struct WorkflowUi {
 }
 
 impl WorkflowUi {
+    fn pending(&self) -> bool {
+        self.choices
+            .iter()
+            .any(|(job, _)| Some(*job) == self.job_id)
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.state
             .run
@@ -58,6 +72,8 @@ impl Desktop {
     pub(crate) fn open_workflow(&mut self, cx: &mut Context<Self>) {
         self.workflow.job_id = self.job.as_ref().map(|job| job.id);
         self.workflow.state = AutomationState::default();
+        self.workflow.plan = Default::default();
+        self.workflow.connection_error = None;
         self.workflow.observing = false;
         self.workflow.command = false;
         self.workflow.error = None;
@@ -84,17 +100,20 @@ impl Desktop {
             self.workflow.recovered = true;
         }
         if let Some(id) = self.workflow.job_id
-            && let Some(config) = self
-                .workflow
-                .choices
-                .iter()
-                .rev()
-                .find_map(|(job, action)| match action {
-                    Choice::Input(request) if *job == id => Some(request.config.clone()),
-                    _ => None,
-                })
+            && let Some((config, revision)) =
+                self.workflow
+                    .choices
+                    .iter()
+                    .rev()
+                    .find_map(|(job, action)| match action {
+                        Choice::Input { request, .. } if *job == id => {
+                            Some((request.config.clone(), request.expected_revision + 1))
+                        }
+                        _ => None,
+                    })
         {
             self.workflow.state.draft = Some(config);
+            self.workflow.state.draft_revision = revision;
         }
         self.flush_choices(cx);
     }
@@ -102,6 +121,9 @@ impl Desktop {
     pub(crate) fn workflow_message(&self) -> Option<String> {
         if let Some(error) = &self.workflow.error {
             return Some(error.clone());
+        }
+        if let Some(message) = &self.workflow.connection_error {
+            return Some(message.clone());
         }
         let run = self.current_workflow_run()?;
         if run.status == AutomationStatus::Running && run.message.is_some() {
@@ -131,10 +153,7 @@ impl Desktop {
         if self.workflow.job_id != Some(job.id) || job.archived || self.workflow.active() {
             return None;
         }
-        self.workflow
-            .state
-            .run
-            .as_ref()
+        self.current_workflow_run()
             .filter(|run| {
                 matches!(
                     run.status,
@@ -150,17 +169,13 @@ impl Desktop {
             })
     }
 
-    pub(crate) fn can_resume_workflow(&self, goal: AutomationGoal) -> bool {
+    pub(crate) fn can_resume_workflow(&self) -> bool {
         self.client.is_some()
             && self.busy.is_none()
-            && !self.workflow.command
             && !self.workflow.review.applying
-            && self.workflow.choices.is_empty()
-            && self.workflow_input().is_none_or(|input| {
-                !input.status.is_active()
-                    && (goal == AutomationGoal::Audio
-                        || input.status != wordtts_protocol::InputRunStatus::Ambiguous)
-            })
+            && !self.workflow.pending()
+            && !self.workflow.command
+            && self.showing_plan()
     }
 
     pub(crate) fn workflow_button(
@@ -274,36 +289,54 @@ impl Desktop {
     }
 
     pub(crate) fn start_workflow(&mut self, goal: AutomationGoal, cx: &mut Context<Self>) {
-        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
+        self.overlay = Some(Overlay::Automation);
+        self.workflow.show_input_draft = false;
+        self.workflow.review = Default::default();
+        self.workflow.plan = Default::default();
+        self.load_plan(goal, cx);
+        self.focus_workflow_menu();
+    }
+
+    pub(crate) fn return_to_plan(&mut self, cx: &mut Context<Self>) {
+        let goal = self.workflow.plan.goal.unwrap_or(AutomationGoal::Audio);
+        self.overlay = Some(Overlay::Automation);
+        self.workflow.show_input_draft = false;
+        self.workflow.plan.editing_voices = false;
+        self.workflow.review = Default::default();
+        self.load_plan(goal, cx);
+        self.focus_workflow_menu();
+    }
+
+    pub(crate) fn editing_plan_voices(&self) -> bool {
+        self.workflow.plan.editing_voices
+    }
+
+    pub(crate) fn return_from_reading(&mut self, cx: &mut Context<Self>) {
+        if self.voice_ui.dirty && self.adjustments.is_none() {
+            self.save_reading_settings(cx);
+        }
+        if self.workflow.plan.editing_voices {
+            self.return_to_plan(cx);
+        } else {
+            self.start_workflow(AutomationGoal::Audio, cx);
+        }
+    }
+
+    fn execute_plan(&mut self, cx: &mut Context<Self>) {
+        let (Some(client), Some(id), Some((mut request, plan))) = (
+            self.client.clone(),
+            self.workflow.job_id,
+            self.workflow.plan.ready.clone(),
+        ) else {
             return;
         };
-        if !self.can_resume_workflow(goal) || self.workflow.active() {
+        if !self.can_resume_workflow() || self.workflow.active() || plan.blocked() {
             return;
         }
-        let id = job.id;
-        let request = AutomationRunRequest {
-            id: Uuid::new_v4(),
-            goal,
-            generation: GenerateRequest {
-                expected_version: self
-                    .progress
-                    .as_ref()
-                    .map_or(job.version, |p| p.version.max(job.version)),
-                segments: job
-                    .manuscript
-                    .segments
-                    .iter()
-                    .map(|segment| SegmentEdit {
-                        id: segment.id,
-                        included: segment.included,
-                    })
-                    .collect(),
-                settings: job.settings.clone(),
-            },
-        };
-        if self.overlay != Some(Overlay::Automation) {
-            self.overlay = None;
-        }
+        request.plan_id = Some(plan.plan_id.clone());
+        request.submission = self.workflow.plan.policy;
+        self.workflow.plan = Default::default();
+        self.workflow.plan.goal = Some(request.goal);
         self.workflow.show_input_draft = false;
         self.stop_audio();
         self.error = None;
@@ -334,7 +367,12 @@ impl Desktop {
         let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
             return;
         };
-        if job.stage != Stage::Ready || self.busy.is_some() || self.workflow.command {
+        if !(job.stage == Stage::Ready
+            || job.stage == Stage::Accepted
+                && job.approval == Some(wordtts_protocol::AudioApproval::Automatic))
+            || self.busy.is_some()
+            || self.workflow.command
+        {
             return;
         }
         let (id, version) = (job.id, job.version);
@@ -352,7 +390,13 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok(job) => this.adopt(job, cx),
+                    Ok(job) => {
+                        this.adopt(job, cx);
+                        this.load_plan(
+                            this.workflow.plan.goal.unwrap_or(AutomationGoal::Audio),
+                            cx,
+                        );
+                    }
                     Err(error) => this.workflow.error = Some(error.to_string()),
                 }
                 this.observe_workflow(Duration::ZERO, cx);
@@ -434,14 +478,26 @@ impl Desktop {
                 let was_active = this.workflow.active();
                 match result {
                     Ok((state, updated)) => {
+                        this.workflow.connection_error = None;
+                        if state.seq < this.workflow.state.seq || this.workflow.command {
+                            this.observe_workflow(Duration::from_millis(200), cx);
+                            return;
+                        }
+                        this.workflow.state.seq = state.seq;
+                        this.workflow.state.pending_speech = state.pending_speech;
+                        this.workflow.state.actions = state.actions;
                         if !this.workflow.command {
                             this.workflow.state.run = state.run;
                         }
-                        if !this.workflow.saving
-                            && !this.workflow.choices.iter().any(|(job, _)| *job == id)
+                        if !this.workflow.choices.iter().any(|(job, _)| *job == id)
                             && !this.workflow.review.applying
+                            && !matches!(
+                                this.overlay,
+                                Some(Overlay::SystemInput | Overlay::SystemInputBatch)
+                            )
                             && this.workflow.draft_revision == draft_revision
                         {
+                            this.workflow.state.draft_revision = state.draft_revision;
                             this.workflow.state.draft = state.draft;
                             this.workflow.state.paper_category_confirmed =
                                 state.paper_category_confirmed;
@@ -456,6 +512,7 @@ impl Desktop {
                                 && run.blocker == Some(wordtts_protocol::AutomationBlocker::Input)
                         });
                         if input_blocked
+                            && was_active
                             && this.overlay != Some(Overlay::SystemInput)
                             && !this.workflow.show_input_draft
                         {
@@ -478,9 +535,16 @@ impl Desktop {
                             this.observe_workflow(Duration::from_millis(650), cx);
                         }
                         this.refresh_open_workflow_review(cx);
+                        if was_active
+                            && !this.workflow.active()
+                            && this.overlay == Some(Overlay::Automation)
+                        {
+                            let goal = this.workflow_resume_goal().unwrap_or(AutomationGoal::Audio);
+                            this.load_plan(goal, cx);
+                        }
                     }
                     Err(error) => {
-                        this.workflow.error = Some(error.to_string());
+                        this.workflow.connection_error = Some(error.to_string());
                         if was_active {
                             this.observe_workflow(Duration::from_secs(1), cx);
                         }
@@ -522,19 +586,29 @@ impl Desktop {
             }
         };
         self.workflow.draft_revision = self.workflow.draft_revision.wrapping_add(1);
-        self.workflow.state.draft = Some(config.clone());
+        let base = self.workflow.state.draft.replace(config.clone());
         if field == "paper:category" {
             self.workflow.state.paper_category_confirmed = true;
         }
         self.workflow.choices.push_back((
             id,
-            Choice::Input(AutomationDraftRequest {
-                id: Uuid::new_v4(),
-                config,
-                field,
-                shown_templates,
-            }),
+            Choice::Input {
+                base,
+                attempts: 0,
+                request: AutomationDraftRequest {
+                    expected_revision: self.workflow.state.draft_revision,
+                    id: Uuid::new_v4(),
+                    config,
+                    field,
+                    shown_templates,
+                },
+            },
         ));
+        self.workflow.state.draft_revision += 1;
+        if let Some((remote, _)) = self.workflow.conflicts.remove(&id) {
+            // A new edit may resolve a conflict or change the values shown to the user.
+            self.reconcile_draft(id, remote, None, cx);
+        }
         self.persist_choices(cx);
     }
 
@@ -560,51 +634,152 @@ impl Desktop {
         self.persist_choices(cx);
     }
 
-    fn persist_choices(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = outbox::save(&self.workflow.choices) {
-            self.workflow.error = Some(format!("无法在本机缓存选择：{error}"));
+    pub(crate) fn discard_queued_choices(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.workflow.choices.retain(|(job, _)| *job != id);
+        self.workflow.failed_choices.remove(&id);
+        self.workflow.conflicts.remove(&id);
+        self.persist_choices(cx);
+    }
+
+    fn resolve_conflict(
+        &mut self,
+        id: Uuid,
+        resolution: draft::Resolution,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((remote, _)) = self.workflow.conflicts.remove(&id) {
+            self.reconcile_draft(id, remote, Some(resolution), cx);
         }
-        self.flush_choices(cx);
+    }
+
+    fn reconcile_draft(
+        &mut self,
+        id: Uuid,
+        remote: AutomationState,
+        resolution: Option<draft::Resolution>,
+        cx: &mut Context<Self>,
+    ) {
+        match draft::rebase(&mut self.workflow.choices, id, &remote, resolution) {
+            Err(diffs) => {
+                self.workflow.conflicts.insert(id, (remote, diffs));
+                self.workflow.failed_choices.insert(id);
+                self.flush_choices(cx);
+            }
+            Ok(state) => {
+                self.workflow.failed_choices.remove(&id);
+                if self.workflow.job_id == Some(id) {
+                    self.workflow.state = state;
+                    self.workflow.draft_revision = self.workflow.draft_revision.wrapping_add(1);
+                    self.workflow.error = None;
+                    if self.overlay == Some(Overlay::SystemInput) {
+                        self.apply_workflow_draft();
+                    }
+                    if !self.workflow.pending() && self.overlay == Some(Overlay::Automation) {
+                        let goal = self.workflow.plan.goal.unwrap_or(AutomationGoal::Platform);
+                        self.load_plan(goal, cx);
+                    }
+                }
+                self.persist_choices(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn persist_choices(&mut self, cx: &mut Context<Self>) {
+        if self.workflow.writing {
+            self.workflow.queued_write = true;
+            return;
+        }
+        self.workflow.writing = true;
+        let snapshot = self.workflow.choices.clone();
+        Self::request(
+            cx,
+            move || outbox::save(&snapshot),
+            |this, result, cx| {
+                this.workflow.writing = false;
+                if let Err(error) = result {
+                    this.workflow.error = Some(format!("本机缓存写入失败，请重试：{error}"));
+                    return;
+                }
+                if std::mem::take(&mut this.workflow.queued_write) {
+                    this.persist_choices(cx);
+                } else {
+                    this.flush_choices(cx);
+                }
+            },
+        );
     }
 
     fn flush_choices(&mut self, cx: &mut Context<Self>) {
-        let Some((id, choice)) = self.workflow.choices.front().cloned() else {
+        if self.workflow.saving || self.workflow.writing {
             return;
-        };
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
-        if self.workflow.saving {
+        let Some((id, choice)) = self
+            .workflow
+            .choices
+            .iter()
+            .find(|(id, _)| !self.workflow.failed_choices.contains(id))
+            .cloned()
+        else {
             return;
-        }
+        };
         self.workflow.saving = true;
-        self.workflow.error = None;
+        let key = choice.id();
         Self::request(
             cx,
             move || match choice {
-                Choice::Input(request) => client.save_workflow_draft(id, &request).map(|_| ()),
-                Choice::Voice(request) => client.record_voice_choice(id, &request),
+                Choice::Input { request, .. } => match client.save_workflow_draft(id, &request) {
+                    Ok(_) => Ok(None),
+                    Err(err) => match client.workflow(id) {
+                        Ok(state) if state.draft_revision != request.expected_revision => {
+                            Ok(Some(state))
+                        }
+                        _ => Err(err),
+                    },
+                },
+                Choice::Voice(request) => client.record_voice_choice(id, &request).map(|_| None),
             },
             move |this, result, cx| {
                 this.workflow.saving = false;
+                if !this
+                    .workflow
+                    .choices
+                    .iter()
+                    .any(|(_, entry)| entry.id() == key)
+                {
+                    this.flush_choices(cx);
+                    return;
+                }
                 match result {
-                    Ok(_) => {
-                        this.workflow.choices.pop_front();
-                        if this.workflow.choices.is_empty() {
-                            // 手动选择会在服务端解除对应的阻塞原因，重新读一次运行状态。
+                    Ok(Some(server)) => {
+                        this.reconcile_draft(id, server, None, cx);
+                    }
+                    Ok(None) => {
+                        this.workflow.choices.retain(|(_, entry)| entry.id() != key);
+                        if this.workflow.job_id == Some(id) && !this.workflow.pending() {
+                            this.workflow.error = None;
                             this.observe_workflow(Duration::ZERO, cx);
+                            if this.overlay == Some(Overlay::Automation) {
+                                let goal = this.workflow.plan.goal.unwrap_or(AutomationGoal::Audio);
+                                this.load_plan(goal, cx);
+                            }
                         }
                         this.persist_choices(cx);
                     }
                     Err(error) => {
-                        this.workflow.error =
-                            Some(format!("选择尚未保存，可点击自动继续重试：{error}"))
+                        this.workflow.failed_choices.insert(id);
+                        if this.workflow.job_id == Some(id) {
+                            this.workflow.error = Some(format!("未保存：{error}"));
+                        }
+                        this.flush_choices(cx);
                     }
                 }
                 cx.notify();
             },
         );
-        cx.notify();
     }
 
     fn open_workflow_draft(&mut self, cx: &mut Context<Self>) {

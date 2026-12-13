@@ -142,6 +142,10 @@ pub(in crate::view) struct ReviewPaperMotion {
 }
 
 impl ReviewPaperMotion {
+    pub(super) fn follow_split(&mut self, width: f32, now: Instant) {
+        self.width = Some(Transition::at(width, now));
+    }
+
     pub(in crate::view::review) fn sample(
         &mut self,
         job: Uuid,

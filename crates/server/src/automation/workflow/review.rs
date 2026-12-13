@@ -7,15 +7,14 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use wordtts_protocol::{
-    AutomationApplyReview, AutomationBlocker, AutomationReview, AutomationReviewCandidate,
-    AutomationReviewKind, AutomationReviewRequest, AutomationReviewRow, AutomationState,
-    AutomationVoiceDraft, GenerateRequest, Job, PaperChoice, SegmentEdit, Stage, SystemInputConfig,
-    Voice, VoiceSettings,
+    AutomationApplyReview, AutomationReview, AutomationReviewCandidate, AutomationReviewKind,
+    AutomationReviewRequest, AutomationReviewRow, AutomationState, AutomationVoiceDraft,
+    GenerateRequest, Job, PaperChoice, SegmentEdit, Stage, SystemInputConfig, Voice, VoiceSettings,
 };
 
 use super::{
-    Action, Journal, catalog, catalog_context, clear_blocker, journal, load, manual,
-    record_decisions, save, voice_context,
+    Action, Journal, catalog, catalog_context, feedback, journal, load, manual, record_decisions,
+    save, voice_context,
 };
 use crate::automation::{local_model, model, suggestions};
 use crate::error::ServiceError;
@@ -60,6 +59,7 @@ enum Edit {
         id: String,
     },
     Paper(input::PaperField),
+    PaperType(PaperChoice),
     Template(PaperChoice),
     Textbook {
         index: usize,
@@ -128,17 +128,60 @@ async fn preview(
         let store = &state.store;
         let _lock = manual(store, id)?;
         let job = store.read(id)?;
-        let journal = load(store, id)?;
+        let mut journal = load(store, id)?;
+        let seq = journal.state.seq;
+        drop(_lock);
         let plan = build(&state, &job, &journal, request)?;
+        let _lock = manual(store, id)?;
+        super::plan::unchanged(store, id, job.version, seq)?;
+        let decisions: Vec<_> = plan
+            .decisions
+            .iter()
+            .filter(|decision| decision.model_input.is_some())
+            .cloned()
+            .map(|mut decision| {
+                decision.applied = false;
+                decision
+            })
+            .collect();
+        if !decisions.is_empty() {
+            let reference = match request.kind {
+                AutomationReviewKind::Voices => {
+                    Some(voice_context(store, id, &state.voices.read().unwrap()))
+                }
+                AutomationReviewKind::Input => {
+                    catalog_context(store, id, suggestions::input::kind(&job)).transpose()
+                }
+            }
+            .transpose()
+            .map_err(ServiceError::internal)?;
+            if record_decisions(&mut journal, &job, decisions, reference) {
+                save(store, id, &mut journal)?;
+            }
+        }
         Ok(Json(AutomationReview {
             revision: plan.revision(job.version)?,
             kind: request.kind,
             rows: plan.rows.into_iter().map(|row| row.public).collect(),
             model_required: request.kind == AutomationReviewKind::Voices
-                && plan.decisions.iter().any(|decision| !decision.applied)
+                && plan.decisions.iter().any(|decision| {
+                    !decision.applied
+                        && decision.model_input.is_some()
+                        && !decision.candidates.is_empty()
+                })
                 && !model::installed(&store.root, model::Slot::Decision),
             voices: plan.voices,
-            message: plan.message,
+            message: match plan
+                .decisions
+                .iter()
+                .find_map(|d| d.inference_error.as_deref())
+            {
+                Some(reason) => Some(format!(
+                    "本机判定失败 · {reason}。请手动确认。{}",
+                    plan.message.unwrap_or_default()
+                )),
+                None => plan.message,
+            },
         }))
     })
     .await
@@ -153,17 +196,23 @@ async fn apply(
         let store = &state.store;
         let _lock = manual(store, id)?;
         let mut journal = load(store, id)?;
-        if journal.contains(request.id) {
+        if journal.repeated(request.id, "apply", &request)? {
             return Ok(Json(journal.state));
         }
         let job = store.read(id)?;
+        let seq = journal.state.seq;
+        drop(_lock);
         let mut plan = build(&state, &job, &journal, request.request)?;
+        let _lock = manual(store, id)?;
+        super::plan::unchanged(store, id, job.version, seq)?;
         if plan.revision(job.version)? != request.revision {
             return Err(ServiceError::conflict("配置或目录已变化，请重新查看建议"));
         }
         let selected = plan.selection(&request)?;
         let explicit: BTreeSet<_> = selected
             .iter()
+            .zip(&request.selected)
+            .filter_map(|(edit, choice)| choice.explicit.then_some(edit))
             .flat_map(|edit| match edit {
                 Edit::Voice { role, .. } => vec![format!("role.{role}")],
                 Edit::Paper(field) => field
@@ -171,6 +220,7 @@ async fn apply(
                     .iter()
                     .map(|key| format!("paper.{key}"))
                     .collect(),
+                Edit::PaperType(_) => vec!["paper.type".into()],
                 Edit::Template(_) => vec!["paper.template".into()],
                 Edit::Textbook { index, field } => {
                     let Base::Input {
@@ -242,6 +292,7 @@ async fn apply(
                         let field = format!("role.{role}");
                         explicit.contains(&field).then(|| {
                             journal.feedback(
+                                job.version,
                                 field,
                                 current.role_voices.get(role).cloned(),
                                 Some(voice.clone()),
@@ -265,8 +316,22 @@ async fn apply(
                     category_confirmed,
                 },
             ) => {
-                let feedback = journal.reviewed_input_feedback(&current, &config, &explicit);
+                for field in ["paper.category", "paper.type"] {
+                    if explicit.contains(field) {
+                        feedback::record_manual_paper_evidence(
+                            store,
+                            &job,
+                            &mut journal,
+                            field,
+                            &config,
+                            reference.clone(),
+                        );
+                    }
+                }
+                let feedback =
+                    journal.reviewed_input_feedback(job.version, &current, &config, &explicit);
                 let after = journal::context(store, id, &config).map_err(ServiceError::internal)?;
+                journal.state.draft_revision += 1;
                 journal.state.draft = Some(config);
                 journal.state.paper_category_confirmed |= category_confirmed;
                 journal.state.input_reviewed = true;
@@ -291,14 +356,12 @@ async fn apply(
                 shown_templates,
             },
         );
-        clear_blocker(
-            &mut journal,
-            match request.request.kind {
-                AutomationReviewKind::Voices => AutomationBlocker::Voices,
-                AutomationReviewKind::Input => AutomationBlocker::Input,
-            },
-        );
-        save(store, id, &journal)?;
+        if request.request.kind == AutomationReviewKind::Input {
+            super::plan::recheck_input(store, &job, &mut journal)?;
+        } else {
+            super::plan::recheck_voice(&state, &job, &mut journal)?;
+        }
+        save(store, id, &mut journal)?;
         Ok(Json(journal.state))
     })
     .await
@@ -354,9 +417,6 @@ fn build(
             voice_plan(&job, base, &voices, decider)
         }
         AutomationReviewKind::Input => {
-            if job.stage != Stage::Accepted {
-                return Err(ServiceError::conflict("确认音频后可挑选录入建议"));
-            }
             let kind = suggestions::input::kind(job)
                 .ok_or_else(|| ServiceError::invalid("文稿没有录入内容"))?;
             let existing = existing.map(|input| input.plan.config);
@@ -370,8 +430,9 @@ fn build(
     }
 }
 
-fn voice_request(job: &Job, settings: VoiceSettings) -> GenerateRequest {
+pub(super) fn voice_request(job: &Job, settings: VoiceSettings) -> GenerateRequest {
     GenerateRequest {
+        intent: Default::default(),
         expected_version: job.version,
         settings,
         segments: job
@@ -400,9 +461,7 @@ fn voice_plan(
         .iter()
         .filter_map(|decision| {
             let role = decision.field.strip_prefix("role.")?;
-            if decision.candidates.is_empty() {
-                return None;
-            }
+
             let existing = current.role_voices.get(role).and_then(|id| {
                 voices
                     .iter()
@@ -427,10 +486,15 @@ fn voice_plan(
                 .collect();
             let recommended = decision
                 .accepted()
+                .filter(|_| !decision.requires_voice_confirmation())
                 .and_then(|best| decision.candidates.iter().position(|item| item.id == best));
             Some(Row {
                 public: AutomationReviewRow {
-                    label: decision.evidence.clone(),
+                    label: if decision.candidates.is_empty() {
+                        format!("{} · 无可用音色", decision.evidence)
+                    } else {
+                        decision.evidence.clone()
+                    },
                     current: existing,
                     candidates,
                     recommended,

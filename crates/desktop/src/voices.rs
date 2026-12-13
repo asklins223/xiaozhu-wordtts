@@ -18,7 +18,7 @@ mod avatars;
 mod clipboard;
 mod settings;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) enum VoiceTarget {
     Slot(VoiceSlot),
     Speaker(usize),
@@ -147,6 +147,7 @@ impl Desktop {
             return Vec::new();
         };
         let mut speakers: Vec<Speaker> = Vec::new();
+        let mut index = std::collections::HashMap::<String, usize>::new();
         for utterance in job
             .manuscript
             .segments
@@ -158,11 +159,13 @@ impl Desktop {
                 continue;
             };
             let key = speaker_key(label);
-            if let Some(speaker) = speakers.iter_mut().find(|speaker| speaker.key == key) {
+            if let Some(&position) = index.get(&key) {
+                let speaker = &mut speakers[position];
                 if !speaker.slots.contains(&utterance.slot) {
                     speaker.slots.push(utterance.slot);
                 }
             } else {
+                index.insert(key.clone(), speakers.len());
                 speakers.push(Speaker {
                     label: label.to_owned(),
                     key,

@@ -121,8 +121,10 @@ fn imports_existing_audio_and_saves_mp3_without_review() -> Result<()> {
         .parent()
         .unwrap()
         .join("system-input.json");
+    fs::write(&input_path, serde_json::to_vec(&input)?)?;
+    assert_eq!(status()?.eligible, 0, "receipt belongs to another unit");
+    input.units[0].receipt.as_mut().unwrap().canonical_key = input.plan.units[0].id.clone();
     fs::write(input_path, serde_json::to_vec(&input)?)?;
-    assert_eq!(status()?.eligible, 1);
     assert_eq!(status()?.eligible, 1);
     fs::write(&clip_path, damaged)?;
     assert_eq!(status()?.eligible, 0);

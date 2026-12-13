@@ -46,7 +46,7 @@ pub(crate) fn validate_target(
         .map_err(|error| ServiceError::invalid(error.to_string()))?;
     let templates = super::paper_catalog::load(store)
         .map_err(ServiceError::internal)?
-        .ok_or_else(|| ServiceError::conflict("请先同步乐学模板"))?;
+        .ok_or_else(|| ServiceError::conflict("请先同步乐学试卷模板"))?;
     let PaperEntryMode::BySection {
         templates: selected,
         ..

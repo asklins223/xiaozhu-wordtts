@@ -7,17 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyBinding, PathPromptOptions, Render, RenderImage,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions,
-    prelude::*, px, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
 
 #[cfg(windows)]
 mod platform;
 mod removal;
 mod view;
-#[cfg(windows)]
-#[path = "../../shared/windows_frame.rs"]
-mod windows_frame;
+#[path = "../../shared/window_shape.rs"]
+mod window_shape;
 #[cfg(windows)]
 #[path = "../../shared/windows_installation.rs"]
 mod windows_installation;
@@ -92,8 +90,6 @@ struct Wizard {
 
 impl Wizard {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        #[cfg(windows)]
-        windows_frame::install(window, cx);
         let (options, error) = match platform::load() {
             Ok(options) => (Some(options), None),
             Err(error) => (None, Some(format!("{error:#}"))),
@@ -295,7 +291,7 @@ fn open_wizard<T: Render + 'static>(
                     appears_transparent: cfg!(windows),
                     ..Default::default()
                 }),
-                window_background: WindowBackgroundAppearance::Opaque,
+                window_background: window_shape::window_background(),
                 ..Default::default()
             },
             render,

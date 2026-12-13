@@ -1,4 +1,7 @@
-# Workflow Spec — 当前冻结摘要
+# 早期多服务流程设计存档
+
+本文件保留过去的数据库与服务拆分设想。当前 Rust 桌面项目以 [架构与代码规范](architecture.md)、[执行计划与恢复](automation-review/implementation.md) 和 `crates/protocol/src` 为准。以下原稿中的 SQL、OpenAPI 及部署约束仅供追溯。
+
 
 本摘要承载主方案的 5–8 节落地约束；主方案仍是背景、风险和阶段门禁的来源。`openapi.yaml` 与 `db/migrations/*.sql` 是字段事实源，本文不再复制完整 DDL/YAML。
 

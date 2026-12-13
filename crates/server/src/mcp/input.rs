@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use wordtts_protocol::{
     AutomationDraftRequest, AutomationState, CatalogSync, EntryKind, EntryLookup,
-    EntryLookupRequest, JobProgress, PaperConfig, PaperOptions, PaperTemplateCatalog,
-    ReconcileRequest, SystemInputConfig, SystemInputRequest, SystemInputState, TextbookCatalog,
-    TextbookConfig, TextbookInputDraft, VersionRequest,
+    EntryLookupRequest, Job, PaperConfig, PaperOptions, PaperTemplateCatalog, ReconcileRequest,
+    SystemInputConfig, SystemInputRequest, SystemInputState, TextbookCatalog, TextbookConfig,
+    TextbookInputDraft, VersionRequest,
 };
 
 use super::backend::Api;
@@ -77,6 +77,8 @@ impl InputTarget {
 
 #[derive(Deserialize, JsonSchema)]
 struct SaveInputDraft {
+    /// Current workflow draft_revision returned by wordtts_get_status.
+    expected_revision: u64,
     job_id: Uuid,
     /// Client-generated UUID. Reuse for retransmissions of the same draft.
     request_id: Uuid,
@@ -196,6 +198,7 @@ impl WordTtsMcp {
                 .call(move |api| {
                     let (kind, config) = args.target.into_config();
                     let request = AutomationDraftRequest {
+                        expected_revision: args.expected_revision,
                         id: args.request_id,
                         field: match kind {
                             EntryKind::Paper => "paper:category",
@@ -251,10 +254,14 @@ impl WordTtsMcp {
             self.backend
                 .call(move |api| {
                     let path = format!("/jobs/{}", args.job_id);
-                    api.get::<JobProgress>(&format!("{path}/progress"))?;
+                    let job: Job = api.get(&path)?;
                     let input: Option<SystemInputState> =
                         api.get(&format!("{path}/system-input"))?;
-                    Ok(json!({ "job_id": args.job_id, "system_input": input }))
+                    let current = input.as_ref().is_some_and(|s| s.current_for(&job));
+                    Ok(json!({ "job_id": args.job_id,
+                        "system_input": input.as_ref().filter(|_| current),
+                        "previous_input": input.as_ref().filter(|_| !current)
+                    }))
                 })
                 .await,
         )

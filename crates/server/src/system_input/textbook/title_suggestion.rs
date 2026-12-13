@@ -40,8 +40,14 @@ async fn suggest(
         {
             return Err(ServiceError::invalid("找不到这篇课文"));
         }
-        let suggestion = resolve(store, &request)?;
-        automation::workflow::record_title_suggestion(store, id, &request, &suggestion)?;
+        let (suggestion, model_sha256) = resolve(store, &request)?;
+        automation::workflow::record_title_suggestion(
+            store,
+            id,
+            &request,
+            &suggestion,
+            model_sha256,
+        )?;
         Ok(Json(suggestion))
     })
     .await
@@ -50,7 +56,7 @@ async fn suggest(
 fn resolve(
     store: &Store,
     request: &TextbookTitleRequest,
-) -> Result<TextbookTitleSuggestion, ServiceError> {
+) -> Result<(TextbookTitleSuggestion, Option<String>), ServiceError> {
     let (source, language) = match (request.name_zh.trim(), request.name_en.trim()) {
         ("", original) => (original, Language::Chinese),
         (original, "") => (original, Language::English),
@@ -93,11 +99,14 @@ fn resolve(
         }
         match titles.counterpart(scopes.into_iter(), source, language) {
             titles::PublishedTitleMatch::Exact(title) => {
-                return Ok(TextbookTitleSuggestion {
-                    title: title.into(),
-                    language,
-                    origin: TextbookTitleOrigin::Published,
-                });
+                return Ok((
+                    TextbookTitleSuggestion {
+                        title: title.into(),
+                        language,
+                        origin: TextbookTitleOrigin::Published,
+                    },
+                    None,
+                ));
             }
             titles::PublishedTitleMatch::Ambiguous => {
                 return Err(ServiceError::conflict("乐学已有多个译名，请按原教材确认"));
@@ -106,24 +115,27 @@ fn resolve(
         }
     }
 
-    let translation = automation::local_model::translate(&store.root, body, language)?;
-    let translation = translation.trim();
-    let title = format!("{prefix}{translation}");
-    if !valid_text(translation)
+    let translation = automation::local_model::translate(store, body, language)?;
+    let text = translation.text.trim();
+    let title = format!("{prefix}{text}");
+    if !valid_text(text)
         || !valid_text(&title)
-        || !has_language(translation, language)
-        || numbers(body) != numbers(translation)
-        || degenerate(translation)
+        || !has_language(text, language)
+        || numbers(body) != numbers(text)
+        || degenerate(text)
     {
         return Err(ServiceError::conflict(
             "无法保留课名中的文字或编号，请手动填写译名",
         ));
     }
-    Ok(TextbookTitleSuggestion {
-        title,
-        language,
-        origin: TextbookTitleOrigin::LocalTranslation,
-    })
+    Ok((
+        TextbookTitleSuggestion {
+            title,
+            language,
+            origin: TextbookTitleOrigin::LocalTranslation,
+        },
+        Some(translation.model_sha256),
+    ))
 }
 
 fn scoped_ids<'a>(

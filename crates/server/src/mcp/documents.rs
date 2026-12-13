@@ -77,6 +77,26 @@ enum WorkflowGoal {
     Platform,
 }
 
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Intent {
+    #[default]
+    RefreshChanged,
+    FillMissing,
+    ReplaceRecordings,
+    RegenerateAll,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SpeechReview {
+    job_id: Uuid,
+    operation_id: Uuid,
+    /// Supply only the exact works_id explicitly verified by the user after lookup.
+    confirm_match: Option<String>,
+    /// Supply only after the user inspected the account and confirmed no matching submission.
+    confirm_absent_name: Option<String>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct StartWorkflow {
     job_id: Uuid,
@@ -84,6 +104,18 @@ struct StartWorkflow {
     /// Client-generated UUID. Reuse it when retransmitting the same start call.
     request_id: Uuid,
     goal: WorkflowGoal,
+    /// Preserve recordings by default. Replacements or forced regeneration may incur charges.
+    #[serde(default)]
+    intent: Intent,
+    /// Preview only. Returns the plan_id required before paid synthesis or platform submission.
+    #[serde(default)]
+    preview: bool,
+    plan_id: Option<String>,
+    /// Set only with explicit user permission for this exact plan.
+    #[serde(default)]
+    submit_verified_plan: bool,
+    /// Explicit takeover of a matching in-progress generation.
+    adopt_generation: Option<u64>,
     /// Complete set of IDs to speak. Omit to use the current document selection.
     segment_ids: Option<Vec<u32>>,
     /// Voice settings returned by wordtts_get_job. Supports english, chinese,
@@ -167,6 +199,12 @@ impl WordTtsMcp {
                     let progress: JobProgress = api.get(&format!("{path}/progress"))?;
                     let input: Option<SystemInputState> =
                         api.get(&format!("{path}/system-input"))?;
+                    let input = if input.is_some() {
+                        let job: Job = api.get(&path)?;
+                        input.filter(|state| state.current_for(&job))
+                    } else {
+                        None
+                    };
                     Ok(json!({
                         "job_id": args.job_id,
                         "generation_progress": progress,
@@ -243,7 +281,7 @@ impl WordTtsMcp {
 
     #[tool(
         name = "wordtts_start_workflow",
-        description = "Start or resume the WordTTS workflow. audio generates verifiable MP3s. platform can submit records to the configured teaching platform. Poll wordtts_get_status for completion or required input.",
+        description = "Preview with preview=true first. Show the plan and submit the returned plan_id with the same scope. Default pauses for audio review. Only use submit_verified_plan with explicit permission. Poll wordtts_get_status.",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     async fn start_workflow(&self, Parameters(args): Parameters<StartWorkflow>) -> CallToolResult {
@@ -254,20 +292,77 @@ impl WordTtsMcp {
                     let job: Job = api.get(&path)?;
                     let segments = select_segments(&job, args.segment_ids)?;
                     let request = AutomationRunRequest {
+                        plan_id: args.plan_id,
+                        submission: if args.submit_verified_plan {
+                            wordtts_protocol::SubmissionPolicy::SubmitVerifiedPlan
+                        } else {
+                            Default::default()
+                        },
+                        adopt_generation: args.adopt_generation,
                         id: args.request_id,
                         goal: match args.goal {
                             WorkflowGoal::Audio => AutomationGoal::Audio,
                             WorkflowGoal::Platform => AutomationGoal::Platform,
                         },
                         generation: GenerateRequest {
+                            intent: match args.intent {
+                                Intent::RefreshChanged => {
+                                    wordtts_protocol::GenerationIntent::RefreshChanged
+                                }
+                                Intent::FillMissing => {
+                                    wordtts_protocol::GenerationIntent::FillMissing
+                                }
+                                Intent::ReplaceRecordings => {
+                                    wordtts_protocol::GenerationIntent::ReplaceRecordings
+                                }
+                                Intent::RegenerateAll => {
+                                    wordtts_protocol::GenerationIntent::RegenerateAll
+                                }
+                            },
                             expected_version: args.expected_version,
                             segments,
                             settings: args.settings.unwrap_or(job.settings),
                         },
                     };
+                    if args.preview {
+                        let plan: wordtts_protocol::WorkflowPlan =
+                            api.post(&format!("{path}/workflow/plan"), &request)?;
+                        return Ok(json!({"job_id":job.id,"plan":plan}));
+                    }
                     let workflow: AutomationState =
                         api.post(&format!("{path}/workflow/run"), &request)?;
                     Ok(json!({ "job_id": job.id, "request_id": request.id, "workflow": workflow }))
+                })
+                .await,
+        )
+    }
+
+    #[tool(
+        name = "wordtts_check_speech",
+        description = "Look up a pending Xunfei work by operation_id. Leave both confirmation fields empty for lookup. Only confirm a match or absence after explicit human verification. Does not submit a generation.",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    async fn check_speech(&self, Parameters(args): Parameters<SpeechReview>) -> CallToolResult {
+        use wordtts_protocol::{SpeechCheck, SpeechResolution};
+        reply(
+            self.backend
+                .call(move |api| {
+                    let resolution = match (args.confirm_match, args.confirm_absent_name) {
+                        (None, None) => SpeechResolution::Lookup,
+                        (Some(works_id), None) => SpeechResolution::ConfirmMatch { works_id },
+                        (None, Some(checked_name)) => {
+                            SpeechResolution::ConfirmAbsent { checked_name }
+                        }
+                        _ => return Err(ToolError::invalid("只能选择一种核对结果")),
+                    };
+                    let result: Option<String> = api.post(
+                        &format!("/jobs/{}/workflow/speech-check", args.job_id),
+                        &SpeechCheck {
+                            operation_id: args.operation_id,
+                            resolution,
+                        },
+                    )?;
+                    Ok(json!({"operation_id":args.operation_id,"works_id":result}))
                 })
                 .await,
         )

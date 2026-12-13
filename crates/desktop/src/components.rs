@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::Desktop;
 
+pub(crate) mod document_mark;
 pub(crate) mod frosted_edge;
 pub(crate) mod material;
 pub(crate) mod motion;
@@ -43,6 +44,13 @@ pub enum Tone {
     Selected,
     Plain,
     Bare,
+}
+
+impl Tone {
+    fn accepts_click(self, count: usize) -> bool {
+        // Compact overlays can put a new primary action directly under their launcher.
+        !matches!(self, Self::Primary) || count <= 1
+    }
 }
 
 impl Desktop {
@@ -123,7 +131,11 @@ impl Desktop {
             })
             .on_click(cx.listener({
                 let action = action.clone();
-                move |this, _, window, cx| {
+                move |this, event: &gpui::ClickEvent, window, cx| {
+                    if !tone.accepts_click(event.click_count()) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     window.focus(&focus, cx);
                     this.keyboard_focus = false;
                     action(this, window, cx);
@@ -204,6 +216,7 @@ pub enum Icon {
     Theme,
     Paper,
     Waveform,
+    Microphone,
     Play,
     Pause,
     Stop,
@@ -268,6 +281,17 @@ pub fn icon_rotated(symbol: Icon, color: Rgba, size: f32, degrees: f32) -> AnyEl
                 Icon::ChevronRight => trace(&[(6., 4.), (10., 8.), (6., 12.)], false),
                 Icon::Check => trace(&[(3., 8.), (6.5, 11.5), (13., 5.)], false),
                 Icon::Stop => trace(&[(4., 4.), (12., 4.), (12., 12.), (4., 12.)], true),
+                Icon::Microphone => {
+                    path.move_to(at(5.6, 4.));
+                    path.cubic_bezier_to(at(10.4, 4.), at(5.6, 0.8), at(10.4, 0.8));
+                    path.line_to(at(10.4, 7.));
+                    path.cubic_bezier_to(at(5.6, 7.), at(10.4, 10.2), at(5.6, 10.2));
+                    path.close();
+                    path.move_to(at(3., 7.));
+                    path.cubic_bezier_to(at(13., 7.), at(3., 13.7), at(13., 13.7));
+                    path.move_to(at(8., 12.));
+                    path.line_to(at(8., 15.));
+                }
                 Icon::Waveform => {
                     for (x, half) in [(2., 1.5), (5., 3.5), (8., 5.5), (11., 3.5), (14., 1.5)] {
                         trace(&[(x, 8. - half), (x, 8. + half)], false);
@@ -418,4 +442,17 @@ pub fn icon_rotated(symbol: Icon, color: Rgba, size: f32, degrees: f32) -> AnyEl
     .size(px(size))
     .flex_none()
     .into_any_element()
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::Tone;
+
+    #[test]
+    fn a_double_click_cannot_start_the_new_primary_action_under_the_pointer() {
+        assert!(Tone::Primary.accepts_click(1));
+        assert!(!Tone::Primary.accepts_click(2));
+        assert!(!Tone::Primary.accepts_click(3));
+        assert!(Tone::Quiet.accepts_click(2));
+    }
 }

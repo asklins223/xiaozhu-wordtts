@@ -22,6 +22,7 @@ mod paper;
 pub(crate) mod paper_catalog;
 pub(crate) mod paper_options;
 mod plan;
+pub(crate) use plan::preview as preview_plan;
 mod readback;
 mod textbook;
 pub(crate) mod textbook_catalog;
@@ -67,9 +68,6 @@ fn run_control(store: &Store, id: Uuid) -> Result<Arc<RunControl>> {
 }
 
 pub(super) fn textbook_draft(job: &Job) -> Result<TextbookInputDraft, ServiceError> {
-    if job.stage != Stage::Accepted {
-        return Err(ServiceError::conflict("请先确认音频"));
-    }
     plan::textbook_draft(job).map_err(|error| ServiceError::invalid(error.to_string()))
 }
 
@@ -126,6 +124,13 @@ pub(super) fn configure(
     let plan =
         plan::build(job, request).map_err(|error| ServiceError::invalid(error.to_string()))?;
     if let Some(previous) = &previous
+        && !previous.consistent()
+    {
+        return Err(ServiceError::conflict(
+            "历史录入条目与回执不符，请先核对原记录",
+        ));
+    }
+    if let Some(previous) = &previous
         && previous.plan.payload_hash == plan.payload_hash
     {
         return Ok(previous.clone());
@@ -177,6 +182,9 @@ pub(super) fn begin(
         || job.generation != state.plan.audio_revision
     {
         return Err(ServiceError::conflict("录入使用的音频已变更"));
+    }
+    if !state.consistent() {
+        return Err(ServiceError::conflict("录入条目或回执缺失，请先核对原记录"));
     }
     if !state.can_run() {
         return Err(ServiceError::conflict("目前没有可开始录入的单元"));
@@ -247,7 +255,7 @@ pub fn load(store: &Store, id: Uuid) -> Result<Option<SystemInputState>> {
 
 fn save(store: &Store, id: Uuid, state: &SystemInputState) -> Result<()> {
     write_json(&state_path(store, id), state)?;
-    store.note_input_status(id, state.status);
+    store.note_input_status(id, state);
     Ok(())
 }
 

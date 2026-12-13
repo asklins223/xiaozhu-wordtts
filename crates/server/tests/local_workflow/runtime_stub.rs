@@ -17,9 +17,9 @@ def flag(name):
 port = int(flag('--port'))
 with open(flag('--api-key-file')) as stream:
     key = stream.read().strip()
-if '--jinja' not in args:
-    with Path(__file__).with_name('decision-launches.log').open('a') as launches:
-        launches.write('started\n')
+slot = 'translation' if '--jinja' in args else 'decision'
+with Path(__file__).with_name(f'{slot}-launches.log').open('a') as launches:
+    launches.write('started\n')
 
 LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 TOKEN_IDS = {letter: 357 + index * 17 for index, letter in enumerate(LETTERS)}
@@ -52,12 +52,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/completion':
             # 判定模型总是选“待确认”，两种选项顺序下结论一致且置信度足够高。
-            lines = payload['prompt'].split('[Options]\n', 1)[1].split('\n\nAnswer:', 1)[0].splitlines()
+            lines = payload['prompt'].split('【可用候选】\n', 1)[1].split('\n\n', 1)[0].splitlines()
             letters = [line[0] for line in lines]
             abstain = next(line[0] for line in lines if '待确认' in line)
+            assert payload['post_sampling_probs'] and payload['samplers'] == ['top_k']
+            assert payload['top_k'] == len(letters)
+            assert {item[0] for item in payload['logit_bias']} == {TOKEN_IDS[letter] for letter in letters}
+            assert len({item[1] for item in payload['logit_bias']}) == 1
             top = [{'id': TOKEN_IDS[letter], 'token': letter,
-                    'logprob': 0.0 if letter == abstain else -5.0} for letter in letters]
-            self.reply({'completion_probabilities': [{'top_logprobs': top}]})
+                    'prob': 0.99 if letter == abstain else 0.01 / (len(letters) - 1)}
+                   for letter in letters]
+            self.reply({'completion_probabilities': [{'top_probs': top}]})
             return
         prompt = payload.get('messages', [{}])[-1].get('content', '')
         if '翻译成简体中文' in prompt:

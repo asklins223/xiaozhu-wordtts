@@ -17,6 +17,19 @@ mod textbook;
 const SINGLE_IMITATION_TEMPLATE: &str = "2084468679583596544";
 
 pub(super) fn build(job: &Job, request: SystemInputRequest) -> Result<SystemInputPlan> {
+    let plan = preview(job, request)?;
+    let audio: HashSet<_> = job.audio.iter().map(|clip| clip.segment_id).collect();
+    for unit in &plan.units {
+        ensure!(
+            unit.segment_ids.iter().all(|id| audio.contains(id)),
+            "条目 {} 的音频尚未生成",
+            unit.title
+        );
+    }
+    Ok(plan)
+}
+
+pub(crate) fn preview(job: &Job, request: SystemInputRequest) -> Result<SystemInputPlan> {
     let review = job.manuscript.review.as_ref().context("此文稿只支持音频")?;
     ensure!(
         review.kind.entry_kind().as_ref() == Some(&request.kind),
@@ -168,7 +181,7 @@ fn included_units(
         .filter(|segment| segment.included)
         .map(|segment| segment.id)
         .collect();
-    let audio: HashSet<_> = job.audio.iter().map(|clip| clip.segment_id).collect();
+
     for unit in &mut units {
         if all_sections {
             ensure!(
@@ -179,11 +192,6 @@ fn included_units(
             );
         }
         unit.segment_ids.retain(|id| included.contains(id));
-        ensure!(
-            unit.segment_ids.iter().all(|id| audio.contains(id)),
-            "条目 {} 的音频尚未生成",
-            unit.title
-        );
     }
     units.retain(|unit| !unit.segment_ids.is_empty());
     ensure!(!units.is_empty(), "文稿没有可录入的条目");

@@ -75,6 +75,7 @@ impl Desktop {
                     this.receive_files(files.paths(), cx);
                 }))
                 .bg(palette.scrim)
+                .rounded(crate::window_shape::corner_radius(window))
                 .p(px(14.))
                 .child(
                     div()

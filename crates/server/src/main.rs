@@ -52,6 +52,7 @@ struct StateData {
     voices: Arc<RwLock<Vec<Voice>>>,
     voice_refresh: Arc<Mutex<Option<Instant>>>,
     import_slot: Arc<Semaphore>,
+    document_phase: Arc<RwLock<Option<(Uuid, wordtts_protocol::DocumentPhase)>>>,
     speech_slot: Arc<Semaphore>,
     input_slot: Arc<Semaphore>,
     textbook_catalog_sync: Arc<RwLock<CatalogSync>>,
@@ -61,6 +62,9 @@ struct StateData {
 
 fn main() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).map(String::as_str) == Some("--automation-model") {
+        return automation::training::run(&args[2..]);
+    }
     if args.get(1).map(String::as_str) == Some("--mcp-stdio") {
         return mcp::serve_stdio(data_dir()?);
     }
@@ -149,6 +153,7 @@ async fn serve(root: PathBuf) -> Result<()> {
         voices: Arc::new(RwLock::new(speech::voices(&root))),
         voice_refresh: Arc::new(Mutex::new(None)),
         import_slot: Arc::new(Semaphore::new(1)),
+        document_phase: Default::default(),
         speech_slot: Arc::new(Semaphore::new(1)),
         input_slot: Arc::new(Semaphore::new(1)),
         textbook_catalog_sync: Arc::new(RwLock::default()),
@@ -181,6 +186,22 @@ async fn serve(root: PathBuf) -> Result<()> {
         .route("/voices/refresh", post(refresh_voices))
         .route("/voices/{id}/{kind}", get(voice_asset))
         .route("/jobs", get(recent).post(import))
+        .route(
+            "/imports/{id}",
+            get(
+                |State(state): State<StateData>, Path(id): Path<Uuid>| async move {
+                    Json(
+                        state
+                            .document_phase
+                            .read()
+                            .unwrap()
+                            .as_ref()
+                            .filter(|(current, _)| *current == id)
+                            .map(|(_, phase)| *phase),
+                    )
+                },
+            ),
+        )
         .route("/jobs/{id}", get(snapshot).delete(delete_job))
         .route("/jobs/{id}/progress", get(progress))
         .route("/jobs/{id}/archive", post(archive_job))
@@ -512,11 +533,18 @@ async fn collection_status(
     .await
 }
 
+#[derive(Deserialize)]
+struct ExportOptions {
+    #[serde(default)]
+    full: bool,
+}
+
 async fn collection_export(
+    Query(options): Query<ExportOptions>,
     State(state): State<StateData>,
 ) -> ApiResult<Json<wordtts_protocol::CollectionExport>> {
     blocking(move || {
-        collection::export(&state.store)
+        collection::export(&state.store, options.full)
             .map(Json)
             .map_err(|error| ServiceError::internal(error.to_string()))
     })
@@ -650,6 +678,7 @@ async fn progress(
 #[derive(Deserialize)]
 struct ImportQuery {
     filename: String,
+    import_id: Option<Uuid>,
 }
 
 struct Upload(PathBuf);
@@ -688,6 +717,22 @@ async fn import(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ServiceError::conflict("正在导入另一份文档"))?;
+    let token = query.import_id.unwrap_or_else(Uuid::new_v4);
+    let meter = state.document_phase.clone();
+    let mut tick = Instant::now();
+    let mut last = None;
+    let mut report = move |phase| {
+        if let Some(previous) = last {
+            eprintln!(
+                "文稿导入 {token} {previous:?} {}ms",
+                tick.elapsed().as_millis()
+            );
+        }
+        tick = Instant::now();
+        last = Some(phase);
+        *meter.write().unwrap() = Some((token, phase));
+    };
+    report(wordtts_protocol::DocumentPhase::Receiving);
     let upload = Upload(
         state
             .store
@@ -714,8 +759,10 @@ async fn import(
 
     blocking(move || {
         let _permit = permit;
-        let document = source::parse(&upload.0, filename, format)
+        let document = source::parse_with_progress(&upload.0, filename, format, &mut report)
             .map_err(|error| ServiceError::invalid(error.to_string()))?;
+        report(wordtts_protocol::DocumentPhase::Saving);
+        let saving = Instant::now();
         let job = Job {
             id: Uuid::now_v7(),
             created_at: now(),
@@ -728,6 +775,7 @@ async fn import(
             generation: 0,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: Vec::new(),
             error: None,
         };
@@ -738,6 +786,8 @@ async fn import(
             Some((&upload.0, format)),
         )?;
         collection::capture(&state.store, &job);
+        eprintln!("文稿导入 {token} Saving {}ms", saving.elapsed().as_millis());
+        *state.document_phase.write().unwrap() = None;
         Ok((StatusCode::CREATED, job_response(job)))
     })
     .await
@@ -773,6 +823,9 @@ async fn generate(
         let _automation = automation::workflow::manual(&state.store, id)?;
         let voices = state.voices.read().unwrap().clone();
         let job = jobs::prepare(&state.store, id, request, &voices)?;
+        if job.stage != Stage::Generating {
+            return Ok((StatusCode::OK, job_response(job)));
+        }
         let active = job.clone();
         drop(_automation);
         tokio::task::spawn_blocking(move || {
@@ -1054,6 +1107,7 @@ async fn run_system_input(
     blocking(move || {
         let _automation = automation::workflow::manual(&state.store, id)?;
         let job = state.store.read(id)?;
+        jobs::verify_delivery(&state.store, &job)?;
         let input = system_input::begin_run(&state.store, &job, request.expected_version)?;
         let kind = input.plan.kind;
         drop(_automation);
@@ -1123,7 +1177,7 @@ async fn pause_generation(
     Json(request): Json<VersionRequest>,
 ) -> ApiResult<Json<Job>> {
     blocking(move || {
-        let _automation = automation::workflow::manual(&state.store, id)?;
+        let _automation = state.store.workflow_lock(id);
         jobs::pause(&state.store, id, request.expected_version).map(job_response)
     })
     .await
@@ -1135,7 +1189,7 @@ async fn resume_generation(
     Json(request): Json<VersionRequest>,
 ) -> ApiResult<Json<Job>> {
     blocking(move || {
-        let _automation = automation::workflow::manual(&state.store, id)?;
+        let _automation = state.store.workflow_lock(id);
         jobs::resume(&state.store, id, request.expected_version).map(job_response)
     })
     .await

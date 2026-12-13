@@ -5,7 +5,7 @@ use wordtts_protocol::{
     PaperTemplateCatalog, PaperTemplateReview, lexue_label_key,
 };
 
-use super::{Answer, Decider, Task};
+use super::{Answer, Assessment, Candidate, Catalog, Decider, Decision, Input, Task};
 use crate::automation::{paper_fields, question_groups};
 use crate::source::{paper_template_section, retelling_has_reading_stage};
 use crate::system_input::paper_options::{
@@ -104,21 +104,26 @@ pub(in crate::automation) fn review(
     catalog: &PaperTemplateCatalog,
     config: &PaperConfig,
     decider: Option<&dyn Decider>,
-) -> PaperTemplateReview {
+) -> (PaperTemplateReview, Option<Decision>) {
     if !config.entry_mode.is_whole() {
-        return PaperTemplateReview {
-            catalog_synced_at: catalog.synced_at,
-            choices: Vec::new(),
-            matching: Vec::new(),
-            recommended: None,
-            sections: review_practice_templates(job, catalog, config),
-        };
+        return (
+            PaperTemplateReview {
+                catalog_synced_at: catalog.synced_at,
+                choices: Vec::new(),
+                matching: Vec::new(),
+                recommended: None,
+                sections: review_practice_templates(job, catalog, config),
+            },
+            None,
+        );
     }
     let selection = for_manuscript(job, catalog, config);
+    let assessment = matches!(selection.outcome, TemplateMatch::Ambiguous)
+        .then(|| assess_ambiguity(job, config, &selection.choices, decider))
+        .flatten();
     let recommended = match selection.outcome {
-        TemplateMatch::Verified(choice) => Some(choice.clone()),
-        TemplateMatch::Ambiguous => resolve_ambiguous(job, config, &selection.choices, decider)
-            .map(|(choice, _)| choice.clone()),
+        TemplateMatch::Verified(choice) => Some(choice),
+        TemplateMatch::Ambiguous => assessed_choice(assessment.as_ref(), &selection.choices),
         _ => None,
     };
     let required = paper_sections(job);
@@ -136,13 +141,27 @@ pub(in crate::automation) fn review(
         .cloned()
         .chain(unverified)
         .collect::<Vec<_>>();
-    PaperTemplateReview {
-        catalog_synced_at: catalog.synced_at,
-        recommended: recommended.filter(|choice| matching.contains(choice)),
-        choices,
-        matching,
-        sections: Default::default(),
-    }
+    let recommended = recommended
+        .filter(|choice| matching.contains(choice))
+        .cloned();
+    let decision = assessment.map(|assessment| {
+        decision(
+            &selection.choices,
+            recommended.as_ref().map(|choice| choice.id.as_str()),
+            "有多套模板适用，请核对试卷模板",
+            Some(assessment),
+        )
+    });
+    (
+        PaperTemplateReview {
+            catalog_synced_at: catalog.synced_at,
+            recommended,
+            choices,
+            matching,
+            sections: Default::default(),
+        },
+        decision,
+    )
 }
 
 pub(super) fn fill_practice_templates(
@@ -176,17 +195,12 @@ pub(super) fn fill_practice_templates(
     (waiting, refresh)
 }
 
-pub(super) fn resolve_ambiguous<'a>(
+pub(super) fn assess_ambiguity(
     job: &Job,
     config: &PaperConfig,
-    candidates: &[&'a PaperChoice],
+    candidates: &[&PaperChoice],
     decider: Option<&dyn Decider>,
-) -> Option<(&'a PaperChoice, u8)> {
-    let decider = decider.filter(|_| (2..=8).contains(&candidates.len()))?;
-    let labels = candidates
-        .iter()
-        .map(|choice| choice.label.as_str())
-        .collect::<Vec<_>>();
+) -> Option<Assessment> {
     let sections = question_groups(job)
         .map(|group| group.title.as_str())
         .collect::<BTreeSet<_>>()
@@ -204,16 +218,55 @@ pub(super) fn resolve_ambiguous<'a>(
         config.grade_label,
         sections
     );
-    match decider.choose(Task::PaperTemplate, &evidence, &labels) {
-        Ok(Answer::Selected { index, confidence }) => {
-            candidates.get(index).map(|choice| (*choice, confidence))
-        }
-        Ok(Answer::Unsure) => None,
-        Err(error) => {
-            eprintln!("本机模型未能选择乐学模板，保留模板候选：{error}");
-            None
-        }
+    Assessment::evaluate(
+        Input::new(
+            Task::PaperTemplate,
+            &evidence,
+            candidates
+                .iter()
+                .map(|choice| (choice.id.as_str(), choice.label.as_str())),
+        ),
+        decider,
+    )
+}
+
+pub(super) fn assessed_choice<'a>(
+    assessment: Option<&Assessment>,
+    choices: &[&'a PaperChoice],
+) -> Option<&'a PaperChoice> {
+    match assessment.and_then(Assessment::answer) {
+        Some(Answer::Selected { index, .. }) => choices.get(index).copied(),
+        _ => None,
     }
+}
+
+pub(super) fn decision(
+    choices: &[&PaperChoice],
+    selected: Option<&str>,
+    reason: &str,
+    assessment: Option<Assessment>,
+) -> Decision {
+    let mut decision = Decision::rank(
+        "paper.template".into(),
+        Catalog::Paper,
+        choices
+            .iter()
+            .map(|item| {
+                Candidate::new(
+                    &item.id,
+                    &item.label,
+                    if selected == Some(item.id.as_str()) {
+                        100
+                    } else {
+                        0
+                    },
+                )
+            })
+            .collect(),
+        reason,
+    );
+    decision.record_assessment(assessment);
+    decision
 }
 
 fn declarations(job: &Job) -> Vec<String> {

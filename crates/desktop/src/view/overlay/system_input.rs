@@ -67,7 +67,17 @@ impl Desktop {
         let unit = if is_textbook { "条记录" } else { "道题" };
         (
             job.manuscript.title.clone(),
-            format!("{count} {unit} · {} 段音频", job.audio.len()),
+            if self.workflow.show_input_draft {
+                let selected = job
+                    .manuscript
+                    .segments
+                    .iter()
+                    .filter(|s| s.included)
+                    .count();
+                format!("{count} {unit} · 已选 {selected} 段音频")
+            } else {
+                format!("{count} {unit} · {} 段音频", job.audio.len())
+            },
         )
     }
 
@@ -134,6 +144,22 @@ impl Desktop {
         let editing = self.system_input.inline_editor_field.is_some();
         let issues = self.system_input.setup_issues();
         let issue = issues.first().cloned();
+        let field = issue.as_ref().and_then(|issue| issue.field);
+        let target = field.filter(|_| !is_textbook && !setup_blocked && picker.is_none());
+        if self
+            .system_input
+            .issue_anchor
+            .as_ref()
+            .map(|(field, _)| *field)
+            != target
+        {
+            self.system_input.issue_anchor = target.map(|field| {
+                (
+                    field,
+                    gpui::ScrollAnchor::for_handle(self.system_input.setup_scroll.clone()),
+                )
+            });
+        }
         let content = if let Some(picker) = picker {
             self.paper_picker_panel(picker, palette, cx)
         } else if let Some(message) = &paper_blocker {
@@ -164,7 +190,7 @@ impl Desktop {
             "system-input",
             page_key,
             page_order,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
             Instant::now(),
         );
         if frame.moving {
@@ -178,7 +204,8 @@ impl Desktop {
             .min_h_0()
             .opacity(frame.opacity)
             .child(translated(content, point(px(frame.offset), px(0.))));
-        let locate_issue = is_textbook && issue.as_ref().is_some_and(|issue| issue.field.is_some());
+        let locate_issue = field
+            .is_some_and(|field| is_textbook || self.system_input.can_locate_paper_field(field));
         let catalog_error = is_textbook
             .then(|| self.system_input.catalog.detail())
             .flatten()
@@ -193,7 +220,7 @@ impl Desktop {
             Some(caption("同步后核对教材和课时", palette.muted))
         } else if is_textbook && let Some(message) = self.system_input.catalog.warning() {
             Some(caption(message.to_owned(), palette.warning))
-        } else if !is_textbook && let Some(issue) = &issue {
+        } else if let Some(issue) = &issue {
             let message = if issues.len() > 1 {
                 format!("{}，另有 {} 项待补齐", issue.message, issues.len() - 1)
             } else {
@@ -201,9 +228,7 @@ impl Desktop {
             };
             Some(caption(message, palette.warning))
         } else {
-            issue
-                .as_ref()
-                .map(|issue| caption(issue.message.clone(), palette.muted))
+            Some(caption("配置已齐全", palette.success))
         };
         let idle = self.busy.is_none();
         let can_start = issues.is_empty()
@@ -215,9 +240,9 @@ impl Desktop {
         } else if textbook_sync {
             ("同步教材目录", !catalog_busy)
         } else if locate_issue {
-            ("补齐配置", !catalog_busy)
+            ("定位待填项", !catalog_busy)
         } else if self.workflow.show_input_draft {
-            ("自动继续录入", can_start && !catalog_busy)
+            ("返回执行计划", can_start && !catalog_busy)
         } else if self.system_input.paper_edit_version.is_some() {
             ("保存并录入", can_start && !catalog_busy)
         } else {
@@ -237,9 +262,21 @@ impl Desktop {
                     } else if textbook_sync {
                         this.sync_textbook_catalog(cx);
                     } else if locate_issue {
-                        this.locate_system_input_issue(window, cx);
+                        if is_textbook {
+                            this.locate_system_input_issue(window, cx);
+                        } else if let Some(field) = field {
+                            this.locate_paper_issue(field, window, cx);
+                        }
                     } else if this.workflow.show_input_draft {
-                        this.start_workflow(wordtts_protocol::AutomationGoal::Platform, cx);
+                        this.persist_input_choice(
+                            if is_textbook {
+                                "textbook:configuration"
+                            } else {
+                                "paper:configuration"
+                            },
+                            cx,
+                        );
+                        this.return_to_plan(cx);
                     } else {
                         this.start_system_input(cx);
                     }
@@ -640,10 +677,11 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.stage == Stage::Ready)
+        if !self.workflow.show_input_draft
+            && self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.stage == Stage::Ready)
         {
             return self.input_audio_confirmation(palette, cx);
         }

@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::MutexGuard;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -19,11 +18,14 @@ use crate::error::{ErrorKind, ServiceError};
 use crate::store::Store;
 use crate::{ApiResult, StateData, blocking, jobs, system_input};
 
-use super::{local_model, model, suggestions};
+use super::{local_model, suggestions};
+pub(crate) use journal::PageCache;
 use journal::{Action, Checkpoint, Journal};
 
 mod catalog;
+mod feedback;
 mod journal;
+mod plan;
 mod review;
 
 pub(crate) fn routes() -> Router<StateData> {
@@ -31,7 +33,9 @@ pub(crate) fn routes() -> Router<StateData> {
         .route("/jobs/{id}/workflow", get(status))
         .route("/jobs/{id}/workflow/run", post(start))
         .route("/jobs/{id}/workflow/stop", post(stop))
-        .route("/jobs/{id}/workflow/draft", put(draft))
+        .route("/jobs/{id}/workflow/draft", put(draft).patch(draft))
+        .route("/jobs/{id}/workflow/plan", post(plan::preview))
+        .route("/jobs/{id}/workflow/speech-check", post(plan::check))
         .route(
             "/jobs/{id}/workflow/paper-templates",
             post(paper_template_review),
@@ -59,17 +63,39 @@ async fn paper_template_review(
             state.store.restore_review_paragraphs(&mut job)?;
         }
         let decider = local_model::DecisionModel::available(&state.store);
-        let review = templates.as_ref().map(|catalog| {
-            suggestions::input::paper_template::review(
-                &job,
-                catalog,
-                &request.config,
-                decider
-                    .as_ref()
-                    .map(|model| model as &dyn suggestions::Decider),
-            )
-        });
-        Ok(Json(review))
+        let Some(templates) = templates else {
+            return Ok(Json(None));
+        };
+        let (review, decision) = suggestions::input::paper_template::review(
+            &job,
+            &templates,
+            &request.config,
+            decider
+                .as_ref()
+                .map(|model| model as &dyn suggestions::Decider),
+        );
+        drop(decider);
+        if let Some(mut decision) = decision {
+            let _guard = state.store.workflow_lock(id);
+            if state.store.status(id)?.0.version != job.version {
+                return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
+            }
+            let mut journal = load(&state.store, id)?;
+            if !journal
+                .state
+                .run
+                .as_ref()
+                .is_some_and(|run| run.status.is_active())
+            {
+                decision.applied = false;
+                let reference = catalog_context(&state.store, id, Some(EntryKind::Paper))
+                    .map_err(ServiceError::internal)?;
+                if record_decisions(&mut journal, &job, [decision], reference) {
+                    save(&state.store, id, &mut journal)?;
+                }
+            }
+        }
+        Ok(Json(Some(review)))
     })
     .await
 }
@@ -78,27 +104,34 @@ async fn status(
     State(state): State<StateData>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AutomationState>> {
-    blocking(move || {
-        state.store.status(id)?;
-        Ok(Json(load(&state.store, id)?.state))
-    })
-    .await
+    blocking(move || plan::status(&state.store, id).map(Json)).await
+}
+
+fn journal_read_error(error: anyhow::Error) -> ServiceError {
+    let mut failure = ServiceError::internal(error);
+    failure.message =
+        "无法读取自动执行记录。请检查记录版本，或从备份恢复完整任务目录后重试。".into();
+    failure
+}
+
+fn read_state(store: &Store, id: Uuid) -> Result<AutomationState, ServiceError> {
+    Journal::summary(store, id)
+        .map(|(state, _)| state)
+        .map_err(journal_read_error)
 }
 
 fn load(store: &Store, id: Uuid) -> Result<Journal, ServiceError> {
-    Journal::load(store, id).map_err(ServiceError::internal)
+    Journal::load(store, id).map_err(journal_read_error)
 }
 
-fn save(store: &Store, id: Uuid, journal: &Journal) -> Result<(), ServiceError> {
-    journal.save(store, id).map_err(ServiceError::internal)
-}
-
-fn clear_blocker(journal: &mut Journal, blocker: AutomationBlocker) {
-    if let Some(run) = journal.state.run.as_mut()
-        && run.blocker == Some(blocker)
-    {
-        run.blocker = None;
-    }
+fn save(store: &Store, id: Uuid, journal: &mut Journal) -> Result<(), ServiceError> {
+    journal.save(store, id).map_err(ServiceError::internal)?;
+    store
+        .workflow_cache
+        .lock()
+        .unwrap()
+        .insert(id, journal.state.clone());
+    Ok(())
 }
 
 async fn start(
@@ -107,11 +140,19 @@ async fn start(
     Json(request): Json<AutomationRunRequest>,
 ) -> ApiResult<Json<AutomationState>> {
     blocking(move || {
-        let response = {
-            let _lock = state.store.automation_write.lock().unwrap();
+        let (response, plan) = {
+            let _lock = state.store.workflow_lock(id);
             let job = state.store.read(id)?;
             let mut journal = load(&state.store, id)?;
-            if journal.contains(request.id) {
+            if journal.repeated(request.id, "start", &request)? {
+                if journal.current(request.id).is_none() {
+                    journal.state.run = Some(
+                        journal
+                            .result(request.id)
+                            .cloned()
+                            .ok_or_else(|| ServiceError::conflict("找不到该次运行，请刷新"))?,
+                    );
+                }
                 return Ok(Json(journal.state));
             }
             if journal
@@ -122,30 +163,22 @@ async fn start(
             {
                 return Err(ServiceError::conflict("当前任务正在自动执行"));
             }
-            if job.archived {
-                return Err(ServiceError::conflict("请先恢复已归档任务"));
-            }
-            if job.version != request.generation.expected_version
-                && !(job.stage == Stage::Generating
-                    && job.version > request.generation.expected_version)
+            drop(_lock);
+            let plan = plan::build(&state, &job, &journal, &request)?;
+            let real_submit = !plan.scheduled.is_empty()
+                || request.goal == AutomationGoal::Platform
+                    && (plan.receipts.is_empty() || plan.receipts.iter().any(Option::is_none));
+            if request
+                .plan_id
+                .as_ref()
+                .is_some_and(|hash| hash != &plan.plan_id)
+                || request.plan_id.is_none()
+                    && (!plan.blocked() && real_submit
+                        || request.submission
+                            == wordtts_protocol::SubmissionPolicy::SubmitVerifiedPlan)
             {
-                return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
-            }
-            if request.goal == AutomationGoal::Platform && suggestions::input::kind(&job).is_none()
-            {
-                return Err(ServiceError::invalid("此文稿只支持音频交付"));
-            }
-            if request.generation.segments.len() != job.manuscript.segments.len()
-                || request
-                    .generation
-                    .segments
-                    .iter()
-                    .zip(&job.manuscript.segments)
-                    .any(|(edit, segment)| edit.id != segment.id)
-                || !request.generation.segments.iter().any(|edit| edit.included)
-            {
-                return Err(ServiceError::invalid(
-                    "段落选择与文稿不一致，或尚未选择朗读段落",
+                return Err(ServiceError::conflict(
+                    "执行范围已变化或尚未预检，请查看最新执行计划",
                 ));
             }
             let source = state.store.source_path(id, job.manuscript.format);
@@ -153,6 +186,8 @@ async fn start(
                 crate::speech::sha256_file(&source).map_err(ServiceError::internal)?;
             let input = system_input::load(&state.store, id).map_err(ServiceError::internal)?;
             journal::retain_audio(&state.store, &job).map_err(ServiceError::internal)?;
+            let _lock = state.store.workflow_lock(id);
+            plan::unchanged(&state.store, id, job.version, journal.state.seq)?;
             let context = journal::context(&state.store, id, &journal.state.draft)
                 .map_err(ServiceError::internal)?;
             let resumed_from = journal.state.run.as_ref().map(|run| run.id);
@@ -170,19 +205,22 @@ async fn start(
                 request.id,
                 &job,
                 Action::Started {
+                    plan_id: plan.plan_id.clone(),
+                    submission: request.submission,
+                    intent: request.generation.intent,
                     goal: request.goal,
                     resumed_from,
                     source_sha256,
                     context,
                     selection: request.generation.segments.clone(),
-                    voice_settings: request.generation.settings.clone(),
+                    voice_settings: plan.settings.clone(),
                     checkpoint: Checkpoint::new(&job, input.as_ref()),
                 },
             );
-            save(&state.store, id, &journal)?;
-            journal.state
+            save(&state.store, id, &mut journal)?;
+            (journal.state, plan)
         };
-        tokio::task::spawn_blocking(move || run(&state, id, request));
+        tokio::task::spawn_blocking(move || run(&state, id, request, plan));
         Ok(Json(response))
     })
     .await
@@ -195,7 +233,7 @@ async fn stop(
 ) -> ApiResult<Json<AutomationState>> {
     blocking(move || {
         let store = &state.store;
-        let _lock = store.automation_write.lock().unwrap();
+        let _lock = store.workflow_lock(id);
         let mut journal = load(store, id)?;
         let run = journal
             .state
@@ -219,7 +257,7 @@ async fn stop(
                     checkpoint: Checkpoint::new(&job, input.as_ref()),
                 },
             );
-            save(store, id, &journal)?;
+            save(store, id, &mut journal)?;
         }
         if job.stage == Stage::Generating {
             let (progress, _) = store.status(id)?;
@@ -260,7 +298,14 @@ async fn draft(
             return Err(ServiceError::invalid("录入草稿与当前文稿不一致"));
         }
         let mut journal = load(store, id)?;
-        if !journal.contains(request.id) {
+        if !journal.repeated(request.id, "draft", &request)? {
+            if request.expected_revision != journal.state.draft_revision {
+                return Err(ServiceError::conflict(format!(
+                    "录入草稿已更新到第 {} 版。当前修改已保留，请刷新后核对差异",
+                    journal.state.draft_revision
+                )));
+            }
+            journal.state.draft_revision += 1;
             let before = journal
                 .state
                 .draft
@@ -272,7 +317,15 @@ async fn draft(
                 journal::context(store, id, &request.config).map_err(ServiceError::internal)?;
             let catalog = catalog_context(store, id, suggestions::input::kind(&job))
                 .map_err(ServiceError::internal)?;
-            let feedback = journal.input_feedback(&request.field, &request.config);
+            feedback::record_manual_paper_evidence(
+                store,
+                &job,
+                &mut journal,
+                &request.field,
+                &request.config,
+                catalog.clone(),
+            );
+            let feedback = journal.input_feedback(job.version, &request.field, &request.config);
             let shown_templates = if request.field == "paper.template"
                 && let SystemInputConfig::Paper(paper) = &request.config
                 && request.shown_templates.iter().any(|choice| {
@@ -286,7 +339,7 @@ async fn draft(
                 journal.state.paper_category_confirmed = true;
             }
             journal.state.draft = Some(request.config);
-            clear_blocker(&mut journal, AutomationBlocker::Input);
+            plan::recheck_input(store, &job, &mut journal)?;
             journal.record(
                 request.id,
                 &job,
@@ -299,7 +352,7 @@ async fn draft(
                     shown_templates,
                 },
             );
-            save(store, id, &journal)?;
+            save(store, id, &mut journal)?;
         }
         Ok(Json(journal.state))
     })
@@ -325,16 +378,35 @@ async fn voice_choice(
             return Err(ServiceError::invalid("音色选择与当前任务不一致"));
         }
         let mut journal = load(store, id)?;
-        if !journal.contains(request.id) {
+        if !journal.repeated(request.id, "voice", &request)? {
             let before =
                 journal::context(store, id, &request.before).map_err(ServiceError::internal)?;
             let after =
                 journal::context(store, id, &request.after).map_err(ServiceError::internal)?;
-            let catalog = voice_context(store, id, &state.voices.read().unwrap())
-                .map_err(ServiceError::internal)?;
-            if let Some(draft) = &mut journal.state.voice_draft
-                && draft.job_version == job.version
+            let voices = state.voices.read().unwrap().clone();
+            let catalog = voice_context(store, id, &voices).map_err(ServiceError::internal)?;
+            if request.after.is_some() {
+                feedback::record_manual_voice_evidence(
+                    store,
+                    &job,
+                    &mut journal,
+                    &request.field,
+                    &voices,
+                    catalog.clone(),
+                );
+            }
+            if journal
+                .state
+                .voice_draft
+                .as_ref()
+                .is_none_or(|d| d.job_version != job.version)
             {
+                journal.state.voice_draft = Some(wordtts_protocol::AutomationVoiceDraft {
+                    job_version: job.version,
+                    settings: job.settings.clone(),
+                });
+            }
+            if let Some(draft) = &mut journal.state.voice_draft {
                 if let Some(role) = request.field.strip_prefix("role.") {
                     if let Some(voice) = &request.after {
                         draft
@@ -352,8 +424,13 @@ async fn voice_choice(
                     draft.settings.set_voice(slot, request.after.clone());
                 }
             }
-            let feedback =
-                vec![journal.feedback(request.field.clone(), request.before, request.after, true)];
+            let feedback = vec![journal.feedback(
+                job.version,
+                request.field.clone(),
+                request.before,
+                request.after,
+                true,
+            )];
             journal.record(
                 request.id,
                 &job,
@@ -366,18 +443,20 @@ async fn voice_choice(
                     shown_templates: Vec::new(),
                 },
             );
-            clear_blocker(&mut journal, AutomationBlocker::Voices);
-            save(store, id, &journal)?;
+            plan::recheck_voice(&state, &job, &mut journal)?;
+            save(store, id, &mut journal)?;
         }
         Ok(Json(()))
     })
     .await
 }
 
-pub(crate) fn manual(store: &Store, id: Uuid) -> Result<MutexGuard<'_, ()>, ServiceError> {
-    let lock = store.automation_write.lock().unwrap();
-    if load(store, id)?
-        .state
+pub(crate) fn manual(
+    store: &Store,
+    id: Uuid,
+) -> Result<crate::store::WorkflowGuard<'_>, ServiceError> {
+    let lock = store.workflow_lock(id);
+    if read_state(store, id)?
         .run
         .as_ref()
         .is_some_and(|run| run.status.is_active())
@@ -392,6 +471,7 @@ pub(crate) fn record_title_suggestion(
     id: Uuid,
     request: &wordtts_protocol::TextbookTitleRequest,
     suggestion: &wordtts_protocol::TextbookTitleSuggestion,
+    model_sha256: Option<String>,
 ) -> Result<(), ServiceError> {
     let _guard = manual(store, id)?;
     let job = store.read(id)?;
@@ -400,9 +480,12 @@ pub(crate) fn record_title_suggestion(
     }
     let mut journal = load(store, id)?;
     let context = journal::context(store, id, request).map_err(ServiceError::internal)?;
-    let decision = suggestions::Decision::title(&request.unit_id, suggestion, context);
-    journal.record(Uuid::new_v4(), &job, Action::Suggestion { decision });
-    save(store, id, &journal)
+    let decision =
+        suggestions::Decision::title(&request.unit_id, suggestion, context, model_sha256);
+    if record_decisions(&mut journal, &job, [decision], None) {
+        save(store, id, &mut journal)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn record_voice(
@@ -432,7 +515,7 @@ pub(crate) fn record_voice(
             shown_templates: Vec::new(),
         },
     );
-    save(store, id, &journal)
+    save(store, id, &mut journal)
 }
 
 pub(crate) fn input_configured(
@@ -446,7 +529,7 @@ pub(crate) fn input_configured(
     } else {
         "textbook:configuration"
     };
-    let feedback = journal.input_feedback(field, &input.plan.config);
+    let feedback = journal.input_feedback(job.version, field, &input.plan.config);
     let before = journal
         .state
         .draft
@@ -458,6 +541,7 @@ pub(crate) fn input_configured(
         journal::context(store, job.id, &input.plan.config).map_err(ServiceError::internal)?;
     let catalog =
         catalog_context(store, job.id, Some(input.plan.kind)).map_err(ServiceError::internal)?;
+    journal.state.draft_revision += 1;
     journal.state.draft = Some(input.plan.config.clone());
     journal.state.paper_category_confirmed = input.plan.kind == EntryKind::Paper;
     journal.record(
@@ -472,7 +556,7 @@ pub(crate) fn input_configured(
             shown_templates: Vec::new(),
         },
     );
-    save(store, job.id, &journal)
+    save(store, job.id, &mut journal)
 }
 
 pub(crate) fn input_reconciled(
@@ -492,7 +576,7 @@ pub(crate) fn input_reconciled(
                 unit: unit.into(),
             },
         );
-        save(store, id, &journal)?;
+        save(store, id, &mut journal)?;
     }
     Ok(())
 }
@@ -503,7 +587,7 @@ pub(crate) fn platform_checked(
     unit_id: &str,
     result: &EntryLookup,
 ) -> Result<()> {
-    let _lock = store.automation_write.lock().unwrap();
+    let _lock = store.workflow_lock(job.id);
     let mut journal = Journal::load(store, job.id)?;
     journal.record(
         Uuid::new_v4(),
@@ -513,7 +597,7 @@ pub(crate) fn platform_checked(
             result: result.clone(),
         },
     );
-    journal.save(store, job.id)
+    save(store, job.id, &mut journal).map_err(Into::into)
 }
 
 fn voice_context(store: &Store, id: Uuid, voices: &[wordtts_protocol::Voice]) -> Result<String> {
@@ -567,13 +651,24 @@ fn phase(
     Ok(())
 }
 
-fn run(state: &StateData, id: Uuid, request: AutomationRunRequest) {
+fn run(
+    state: &StateData,
+    id: Uuid,
+    request: AutomationRunRequest,
+    plan: wordtts_protocol::WorkflowPlan,
+) {
     let run_id = request.id;
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(state, id, request)))
-            .unwrap_or_else(|_| Err(ServiceError::internal("自动执行意外中断")));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(state, id, request, plan)
+    }))
+    .unwrap_or_else(|_| Err(ServiceError::internal("自动执行意外中断")));
     let store = &state.store;
-    let _lock = store.automation_write.lock().unwrap();
+    if let Ok(job) = store.read(id)
+        && let Err(error) = journal::retain_audio(store, &job)
+    {
+        eprintln!("无法留存任务 {id} 的历史音频：{error}");
+    }
+    let _lock = store.workflow_lock(id);
     if let Err(error) = finish(store, id, run_id, result) {
         eprintln!("无法保存自动执行结果：{error}");
     }
@@ -581,123 +676,134 @@ fn run(state: &StateData, id: Uuid, request: AutomationRunRequest) {
 
 fn wait_for_manual_work(store: &Store, id: Uuid, run_id: Uuid) -> Result<(), ServiceError> {
     loop {
-        let journal = load(store, id)?;
-        let run = journal
-            .current(run_id)
-            .ok_or_else(|| ServiceError::conflict("自动执行已停止"))?;
         let (progress, _) = store.status(id)?;
-        let input = system_input::load(store, id).map_err(ServiceError::internal)?;
         if progress.stage != Stage::Generating
-            && !input.is_some_and(|input| input.status.is_active())
+            && !system_input::load(store, id)
+                .map_err(ServiceError::internal)?
+                .is_some_and(|i| i.status.is_active())
         {
-            return running(&journal, run_id);
+            return running(&load(store, id)?, run_id);
         }
-        if !run.status.is_active() {
+        let active = store
+            .workflow_cache
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_none_or(|s| {
+                s.run
+                    .as_ref()
+                    .is_some_and(|run| run.id == run_id && run.status.is_active())
+            });
+        if !active {
             return Err(ServiceError::conflict("自动执行已停止"));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result<(), ServiceError> {
+fn wait(
+    store: &Store,
+    id: Uuid,
+    journal: &mut Journal,
+    reason: AutomationBlocker,
+    message: impl Into<String>,
+) -> Result<(), ServiceError> {
+    journal.state.run.as_mut().unwrap().blocker = Some(reason);
+    save(store, id, journal)?;
+    Err(ServiceError::conflict(message.into()))
+}
+
+fn execute(
+    state: &StateData,
+    id: Uuid,
+    request: AutomationRunRequest,
+    plan: wordtts_protocol::WorkflowPlan,
+) -> Result<(), ServiceError> {
+    use wordtts_protocol::{AudioApproval, IssueKind, SubmissionPolicy};
     let store = &state.store;
     let run_id = request.id;
-    let model_installed = model::installed(&store.root, model::Slot::Decision);
     let generation = {
-        let _lock = store.automation_write.lock().unwrap();
+        let _lock = store.workflow_lock(id);
         let mut journal = load(store, id)?;
         running(&journal, run_id)?;
-        let mut job = store.read(id)?;
+        let job = store.read(id)?;
+        if job.version != plan.job_version || journal.state.draft_revision != plan.draft_revision {
+            return Err(ServiceError::conflict("执行计划已变更，请重新预检"));
+        }
+        if let Some(config) = &plan.config
+            && journal.state.draft.as_ref() != Some(config)
+        {
+            journal.state.draft = Some(config.clone());
+            journal.state.draft_revision += 1;
+            save(store, id, &mut journal)?;
+        }
+        if let Some(problem) = plan
+            .issues
+            .iter()
+            .find(|item| item.kind != IssueKind::Notice)
+        {
+            let reason = match problem.kind {
+                IssueKind::Voice => AutomationBlocker::Voices,
+                IssueKind::Reconciliation => AutomationBlocker::Reconcile,
+                _ => AutomationBlocker::Input,
+            };
+            return wait(store, id, &mut journal, reason, problem.message.clone());
+        }
         if job.stage == Stage::Generating {
             phase(store, id, &mut journal, AutomationPhase::Generating)?;
-            if job.generation_paused {
-                jobs::resume(store, id, job.version)?;
-            }
             None
-        } else if matches!(job.stage, Stage::Draft | Stage::Failed)
-            || (matches!(job.stage, Stage::Ready | Stage::Accepted)
-                && (job.settings != request.generation.settings
-                    || job
-                        .manuscript
-                        .segments
-                        .iter()
-                        .zip(&request.generation.segments)
-                        .any(|(segment, edit)| segment.included != edit.included)))
-        {
-            let permit = state
-                .speech_slot
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| ServiceError::conflict("已有任务正在生成音频，请稍后继续"))?;
-            store.restore_review_paragraphs(&mut job)?;
-            crate::source::speakers::populate(&mut job.manuscript);
-            let voices = state.voices.read().unwrap().clone();
-            let mut generate = request.generation;
-            generate.expected_version = job.version;
-            let decider = local_model::DecisionModel::available(store);
-            let decisions = suggestions::voice::suggest(
-                &job.manuscript,
-                &mut generate,
-                &voices,
-                decider
-                    .as_ref()
-                    .map(|decider| decider as &dyn suggestions::Decider),
-            )?;
-            drop(decider);
-            let missing = decisions
-                .iter()
-                .find(|decision| !decision.applied)
-                .map(|decision| decision.evidence.clone());
-            if !decisions.is_empty()
-                && (model_installed || decisions.iter().any(|decision| decision.applied))
-            {
-                let reference =
-                    voice_context(store, id, &voices).map_err(ServiceError::internal)?;
-                record_decisions(&mut journal, &job, decisions, Some(reference));
-                save(store, id, &journal)?;
-            }
-            if let Some(role) = missing {
-                if let Some(run) = journal.state.run.as_mut() {
-                    run.blocker = Some(AutomationBlocker::Voices);
-                }
-                save(store, id, &journal)?;
-                if !model_installed {
-                    return Err(ServiceError::conflict(format!(
-                        "请为「{role}」手动确认音色，或在设置的「扩展资源」中导入本机判定模型"
-                    )));
-                }
-                return Err(ServiceError::conflict(format!(
-                    "请为「{role}」确认音色后继续"
-                )));
-            }
-            phase(store, id, &mut journal, AutomationPhase::Generating)?;
-            let job = jobs::prepare(store, id, generate, &voices)?;
-            let settings =
-                journal::context(store, id, &job.settings).map_err(ServiceError::internal)?;
-            let retained_segments: Vec<_> = job.audio.iter().map(|clip| clip.segment_id).collect();
-            let retained: std::collections::HashSet<_> =
-                retained_segments.iter().copied().collect();
-            let scheduled_segments = job
+        } else if !plan.scheduled.is_empty()
+            || matches!(job.stage, Stage::Draft | Stage::Failed)
+            || job
                 .manuscript
                 .segments
                 .iter()
-                .filter(|segment| segment.included && !retained.contains(&segment.id))
-                .map(|segment| segment.id)
-                .collect();
+                .zip(&request.generation.segments)
+                .any(|(s, e)| s.included != e.included)
+        {
+            let Ok(permit) = state.speech_slot.clone().try_acquire_owned() else {
+                return wait(
+                    store,
+                    id,
+                    &mut journal,
+                    AutomationBlocker::Resource,
+                    "已有任务正在生成，请稍后继续",
+                );
+            };
+            let voices = state.voices.read().unwrap().clone();
+            let mut generate = request.generation.clone();
+            generate.settings = plan.settings.clone();
+            drop(_lock);
+            let (next, resume) = jobs::preview(store, job, generate, &voices)?;
+            let retained: Vec<_> = next.audio.iter().map(|a| a.segment_id).collect();
+            if retained != plan.retained
+                || jobs::planned_batches(store, &next, resume).map_err(ServiceError::internal)?
+                    != plan.new_batches
+            {
+                return Err(ServiceError::conflict("可复用音频已变化，请重新核对计划"));
+            }
+            let _lock = store.workflow_lock(id);
+            let mut journal = load(store, id)?;
+            running(&journal, run_id)?;
+            if store.status(id)?.0.version != next.version {
+                return Err(ServiceError::conflict("任务已更新，请重新核对计划"));
+            }
+            // 先写可恢复的执行意图。准备之后没有可能提前返回的日志写入。
+            let settings =
+                journal::context(store, id, &next.settings).map_err(ServiceError::internal)?;
+            journal.state.run.as_mut().unwrap().phase = AutomationPhase::Generating;
             journal.record(
                 Uuid::new_v4(),
-                &job,
+                &next,
                 Action::GenerationPrepared {
                     settings,
-                    retained_segments,
-                    scheduled_segments,
+                    retained_segments: retained,
+                    scheduled_segments: plan.scheduled.clone(),
                 },
             );
-            if let Err(error) = save(store, id, &journal) {
-                let _ = jobs::stop(store, id, job.version);
-                return Err(error);
-            }
-            Some((permit, job))
+            save(store, id, &mut journal)?;
+            let job = jobs::commit_preview(store, next, resume)?;
+            (job.stage == Stage::Generating).then_some((permit, job))
         } else {
             None
         }
@@ -706,92 +812,110 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
         jobs::generate(store, &job);
     }
     wait_for_manual_work(store, id, run_id)?;
-    let job = store.read(id)?;
+    let mut job = store.read(id)?;
     if !matches!(job.stage, Stage::Ready | Stage::Accepted) {
-        return Err(ServiceError::conflict("音频尚未完成，请检查生成进度后继续"));
+        let message = job
+            .error
+            .unwrap_or_else(|| "音频尚未完成，请检查生成进度".into());
+        let _lock = store.workflow_lock(id);
+        let mut journal = load(store, id)?;
+        running(&journal, run_id)?;
+        if crate::speech::composite::submit::outstanding(&store.root, id)
+            .map_err(|e| ServiceError::conflict(e.to_string()))?
+            .iter()
+            .any(|p| p.works_id.is_none())
+        {
+            return wait(
+                store,
+                id,
+                &mut journal,
+                AutomationBlocker::Reconcile,
+                message,
+            );
+        }
+        return Err(ServiceError::conflict(message));
     }
+    jobs::verify_delivery(store, &job)?;
     if request.goal == AutomationGoal::Audio {
-        jobs::verify_delivery(store, &job)?;
         return Ok(());
     }
-
+    if !plan.receipts.is_empty()
+        && plan.receipts.iter().all(Option::is_some)
+        && system_input::load(store, id)
+            .map_err(ServiceError::internal)?
+            .is_some_and(|p| p.current_for(&job) && p.status == InputRunStatus::Succeeded)
+    {
+        return Ok(());
+    }
+    let config = plan
+        .config
+        .ok_or_else(|| ServiceError::invalid("请先确认录入目标"))?;
+    let kind =
+        suggestions::input::kind(&job).ok_or_else(|| ServiceError::invalid("文稿没有录入内容"))?;
+    {
+        let _lock = store.workflow_lock(id);
+        let mut journal = load(store, id)?;
+        running(&journal, run_id)?;
+        phase(store, id, &mut journal, AutomationPhase::Input)?;
+        if request.submission == SubmissionPolicy::ReviewFirst
+            && (job.stage == Stage::Ready || job.approval == Some(AudioApproval::Automatic))
+        {
+            return wait(
+                store,
+                id,
+                &mut journal,
+                AutomationBlocker::AudioReview,
+                "文件已核验，请试听确认后再提交乐学",
+            );
+        }
+        if job.stage == Stage::Ready {
+            job = jobs::approve(store, id, job.version, AudioApproval::Automatic)?;
+        }
+    }
     let _permit = state
         .input_slot
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ServiceError::conflict("已有平台目录同步或系统录入任务在执行"))?;
-    let (job, kind, draft, manual_category) = {
-        let _lock = store.automation_write.lock().unwrap();
-        let mut journal = load(store, id)?;
-        running(&journal, run_id)?;
-        phase(store, id, &mut journal, AutomationPhase::Input)?;
-        let job = if job.stage == Stage::Ready {
-            jobs::accept(store, id, job.version)?
-        } else {
-            jobs::verify_delivery(store, &job)?;
-            job
-        };
-        let kind = suggestions::input::kind(&job)
-            .ok_or_else(|| ServiceError::invalid("文稿没有录入内容"))?;
-        let previous = system_input::load(store, id).map_err(ServiceError::internal)?;
-        let manual_category = previous
-            .as_ref()
-            .is_some_and(|state| state.plan.kind == EntryKind::Paper)
-            || journal.state.paper_category_confirmed;
-        let mut draft = journal
-            .state
-            .draft
-            .clone()
-            .or_else(|| previous.as_ref().map(|input| input.plan.config.clone()));
-        if let Some(SystemInputConfig::Paper(config)) = &mut draft
-            && !config.template_id.is_empty()
-            && !journal.explicitly_selected("paper.template", &config.template_id)
-            && !previous.as_ref().is_some_and(|input| {
-                matches!(&input.plan.config, SystemInputConfig::Paper(paper)
-                    if paper.template_id == config.template_id && paper.template_name == config.template_name)
-            })
-        {
-            // The editor can prefill a sole candidate while recording a different field.
-            config.clear_template();
-        }
-        (job, kind, draft, manual_category)
-    };
-    let input = catalog::suggest_with_refresh(
-        || {
-            let decider = local_model::DecisionModel::available(store);
-            catalog::suggest(
-                store,
-                &job,
-                kind,
-                draft.clone(),
-                manual_category,
-                decider
-                    .as_ref()
-                    .map(|model| model as &dyn suggestions::Decider),
-            )
+        .map_err(|_| ServiceError::conflict("平台正在同步或录入，请稍后继续"))?;
+    let checked = catalog::suggest(store, &job, kind, Some(config.clone()), true, None)?;
+    let target = system_input::preview_plan(
+        &job,
+        SystemInputRequest {
+            kind,
+            expected_version: job.version,
+            config: config.clone(),
         },
-        || catalog::refresh(state, id, run_id, kind),
-    )?;
+    )
+    .map_err(|e| ServiceError::conflict(e.to_string()))?;
+    let units = target
+        .units
+        .iter()
+        .map(|u| {
+            target
+                .searchable_name(u)
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|| u.title.clone())
+        })
+        .collect::<Vec<_>>();
     {
-        let _lock = store.automation_write.lock().unwrap();
+        let _lock = store.workflow_lock(id);
         let mut journal = load(store, id)?;
         running(&journal, run_id)?;
-        journal.state.run.as_mut().unwrap().message = None;
-        let reference = catalog_context(store, id, Some(kind)).map_err(ServiceError::internal)?;
-        record_decisions(&mut journal, &job, input.decisions, reference);
-        journal.state.draft = Some(input.config.clone());
-        save(store, id, &journal)?;
-        if let Some(waiting) = input.waiting {
-            journal.state.run.as_mut().unwrap().blocker = Some(AutomationBlocker::Input);
-            save(store, id, &journal)?;
-            return Err(ServiceError::conflict(waiting));
-        }
-        if let SystemInputConfig::Paper(config) = &input.config
-            && let Err(error) = system_input::paper_options::validate_target(store, &job, config)
+        if checked.config != config
+            || checked.waiting.is_some()
+            || checked.refresh_catalog
+            || units != plan.units
         {
-            journal.state.run.as_mut().unwrap().blocker = Some(AutomationBlocker::Input);
-            save(store, id, &journal)?;
-            return Err(error);
+            return wait(
+                store,
+                id,
+                &mut journal,
+                AutomationBlocker::Input,
+                "录入目标或目录已变化，请重新核对计划",
+            );
+        }
+        if let SystemInputConfig::Paper(paper) = &config {
+            system_input::paper_options::validate_target(store, &job, paper)?;
         }
         let configured = system_input::configure(
             store,
@@ -799,36 +923,53 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
             SystemInputRequest {
                 expected_version: job.version,
                 kind,
-                config: input.config,
+                config,
             },
             system_input::PlanUpdate::Automatic,
         )?;
-        let reference =
+        let context =
             journal::context(store, id, &configured.plan.config).map_err(ServiceError::internal)?;
         journal.record(
             Uuid::new_v4(),
             &job,
             Action::Configuration {
-                context: reference,
+                context,
                 input_version: configured.version,
             },
         );
-        save(store, id, &journal)?;
-        if configured.status == InputRunStatus::Succeeded {
+        save(store, id, &mut journal)?;
+        if configured.status == InputRunStatus::Succeeded && configured.current_for(&job) {
             return Ok(());
         }
         if !configured.can_run() {
-            return Err(ServiceError::conflict("请核对平台记录后继续录入"));
+            return wait(
+                store,
+                id,
+                &mut journal,
+                AutomationBlocker::Reconcile,
+                "请核对平台记录后继续录入",
+            );
         }
         system_input::begin(store, &job, configured.version, true)?;
     }
     system_input::run(store, &job, kind);
     let result = system_input::load(store, id)
         .map_err(ServiceError::internal)?
-        .ok_or_else(|| ServiceError::conflict("录入结果暂不可用，请刷新后核对"))?;
+        .ok_or_else(|| ServiceError::conflict("请刷新后核对录入结果"))?;
     match result.status {
-        InputRunStatus::Succeeded => Ok(()),
-        InputRunStatus::Ambiguous => Err(ServiceError::conflict("请核对平台记录后继续录入")),
+        InputRunStatus::Succeeded if result.current_for(&job) => Ok(()),
+        InputRunStatus::Ambiguous => {
+            let _lock = store.workflow_lock(id);
+            let mut journal = load(store, id)?;
+            running(&journal, run_id)?;
+            wait(
+                store,
+                id,
+                &mut journal,
+                AutomationBlocker::Reconcile,
+                "请核对平台记录后继续录入",
+            )
+        }
         _ => Err(ServiceError::conflict(
             "还有录入单元待完成，可检查录入进度后继续",
         )),
@@ -838,13 +979,15 @@ fn execute(state: &StateData, id: Uuid, request: AutomationRunRequest) -> Result
 fn record_decisions(
     journal: &mut Journal,
     job: &Job,
-    decisions: Vec<suggestions::Decision>,
+    decisions: impl IntoIterator<Item = suggestions::Decision>,
     reference: Option<String>,
-) {
+) -> bool {
+    let mut changed = false;
     for mut decision in decisions {
         decision.catalog_context.clone_from(&reference);
-        journal.record(Uuid::new_v4(), job, Action::Suggestion { decision });
+        changed |= journal.record_suggestion(job, decision);
     }
+    changed
 }
 
 fn finish(
@@ -864,11 +1007,13 @@ fn finish(
     };
     let job = store.read(id)?;
     let input = system_input::load(store, id).map_err(ServiceError::internal)?;
-    if let Err(error) = journal::retain_audio(store, &job) {
-        eprintln!("无法留存任务 {id} 的历史音频：{error}");
-    }
     let (status, message) = if run.status == AutomationStatus::Stopping {
-        (AutomationStatus::Stopped, None)
+        (
+            AutomationStatus::Stopped,
+            run.message
+                .take()
+                .filter(|message| message.contains("中断")),
+        )
     } else {
         match result {
             Ok(()) => (AutomationStatus::Completed, None),
@@ -883,6 +1028,8 @@ fn finish(
     run.finished_job_version = Some(job.version);
     run.finished_input_version = input.as_ref().map(|input| input.version);
     let phase = run.phase;
+    let finished = run.clone();
+    journal.finish_run(finished);
     journal.record(
         Uuid::new_v4(),
         &job,
@@ -892,29 +1039,36 @@ fn finish(
             checkpoint: Checkpoint::new(&job, input.as_ref()),
         },
     );
-    save(store, id, &journal)?;
+    save(store, id, &mut journal)?;
     crate::collection::capture(store, &job);
     Ok(())
 }
 
 pub(crate) fn recover(store: &Store) -> Result<()> {
-    for (id, _) in store.job_versions() {
+    // Job IDs are UUIDv7. Keep only recent summaries from the recovery scan.
+    // Opening the latest jobs should not parse their complete event histories twice.
+    const WARM_STATES: usize = 32;
+    for (id, _) in store.job_versions().into_iter().rev() {
         if !store.job_dir(id).join(journal::FILE).is_file() {
             continue;
         }
         if let Err(error) = (|| -> Result<(), ServiceError> {
-            let mut journal = load(store, id)?;
-            if let Some(run) = journal
-                .state
-                .run
-                .as_mut()
-                .filter(|run| run.status.is_active())
-            {
+            let state = read_state(store, id)?;
+            if state.run.as_ref().is_some_and(|run| run.status.is_active()) {
+                let mut journal = load(store, id)?;
+                let Some(run) = journal.state.run.as_mut() else {
+                    return Ok(());
+                };
                 run.status = AutomationStatus::Stopping;
                 run.message = Some("上次自动执行中断，可以继续剩余工作".into());
                 let run_id = run.id;
-                save(store, id, &journal)?;
+                save(store, id, &mut journal)?;
                 finish(store, id, run_id, Ok(()))?;
+            } else {
+                let mut cache = store.workflow_cache.lock().unwrap();
+                if cache.len() < WARM_STATES {
+                    cache.insert(id, state);
+                }
             }
             Ok(())
         })() {
@@ -924,19 +1078,45 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn export_paths(store: &Store, id: Uuid) -> Result<Vec<(String, PathBuf)>> {
-    journal::paths(store, id)
+pub(crate) struct WorkflowExport {
+    pub(crate) coverage: journal::TrainingCoverage,
+    pub(crate) decision_examples: usize,
+    pub(crate) journal: Option<Vec<u8>>,
+    pub(crate) files: Vec<(String, PathBuf)>,
 }
 
-pub(crate) fn training_coverage(store: &Store, id: Uuid) -> Result<impl serde::Serialize> {
-    let mut coverage = Journal::load(store, id)?.coverage();
+pub(crate) fn export_data(
+    store: &Store,
+    id: Uuid,
+    group: &str,
+    output: &mut impl std::io::Write,
+    full: bool,
+) -> Result<WorkflowExport> {
+    let guard = store.workflow_lock(id);
+    let journal = Journal::load(store, id)?;
+    let include_journal = full && store.job_dir(id).join(journal::FILE).is_file();
+    let files = if full {
+        journal::paths(store, id)?
+    } else {
+        Vec::new()
+    };
     let input = system_input::load(store, id)?;
-    coverage.record_receipts(input.as_ref());
-    Ok(coverage)
+    let job = store.read(id)?;
+    drop(guard);
+
+    let mut coverage = journal.coverage();
+    coverage.record_receipts(input.as_ref().filter(|input| input.current_for(&job)));
+    let decision_examples = journal.write_labels(store, id, group, output)?;
+    Ok(WorkflowExport {
+        coverage,
+        decision_examples,
+        files,
+        journal: include_journal.then(|| journal.snapshot()).transpose()?,
+    })
 }
 
-pub(crate) fn event_count(store: &Store, id: Uuid) -> usize {
-    Journal::load(store, id).map_or(0, |journal| journal.event_count())
+pub(crate) fn event_count(store: &Store, id: Uuid) -> Result<usize> {
+    Journal::summary(store, id).map(|(_, count)| count)
 }
 
 #[cfg(test)]

@@ -170,6 +170,7 @@ fn verify_textbook_draft(manuscript: Manuscript) -> Result<()> {
         .iter()
         .filter(|segment| segment.included)
         .map(|segment| AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id: segment.id,
             format: AudioFormat::Mp3,
             duration_ms: 1000,
@@ -191,6 +192,7 @@ fn verify_textbook_draft(manuscript: Manuscript) -> Result<()> {
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio,
         error: None,
     };
@@ -326,7 +328,7 @@ fn input_state(status: InputRunStatus, unit_status: InputUnitStatus) -> SystemIn
             units: vec![unit.clone()],
             audio_revision: 1,
             payload_hash: "hash".into(),
-            unit_payloads: Default::default(),
+            unit_payloads: [(unit.id.clone(), "unit-hash".into())].into(),
         },
         units: vec![InputUnitState {
             unit,
@@ -407,6 +409,7 @@ fn blocks_duplicate_runs_until_a_submitted_unit_is_reconciled() -> Result<()> {
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio: Vec::new(),
         error: None,
     };
@@ -414,6 +417,11 @@ fn blocks_duplicate_runs_until_a_submitted_unit_is_reconciled() -> Result<()> {
     let ready = input_state(InputRunStatus::Ready, InputUnitStatus::Pending);
     save(&store, id, &ready)?;
     let id_unit = &ready.units[0].unit.id;
+    let mut broken = ready.clone();
+    broken.plan.unit_payloads.clear();
+    save(&store, id, &broken)?;
+    assert!(begin_run(&store, &job, broken.version).is_err());
+    save(&store, id, &ready)?;
     let running = begin_run(&store, &job, ready.version)?;
     assert_eq!(running.status, InputRunStatus::Running);
     assert!(begin_run(&store, &job, ready.version).is_err());
@@ -485,6 +493,7 @@ fn cancel_preserves_stopped_state_and_allows_resume() -> Result<()> {
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio: Vec::new(),
         error: None,
     };
@@ -527,6 +536,12 @@ fn cancel_preserves_stopped_state_and_allows_resume() -> Result<()> {
     )?;
     let confirmed = finish_run(&store, id, Ok(()))?;
     assert_eq!(confirmed.status, InputRunStatus::Succeeded);
+    assert!(confirmed.consistent());
+    let mut damaged = confirmed.clone();
+    damaged.units[0].receipt.as_mut().unwrap().canonical_key = "another unit".into();
+    assert!(!damaged.consistent());
+    damaged.units[0].receipt = None;
+    assert!(!damaged.consistent());
     assert_eq!(
         confirmed.units[0]
             .receipt
@@ -544,6 +559,7 @@ fn job_with_audio(mut manuscript: Manuscript) -> Job {
         .iter()
         .filter(|segment| segment.included)
         .map(|segment| AudioClip {
+            origin: wordtts_protocol::ClipOrigin::Synthesized,
             segment_id: segment.id,
             format: AudioFormat::Mp3,
             duration_ms: 1000,
@@ -566,6 +582,7 @@ fn job_with_audio(mut manuscript: Manuscript) -> Job {
         generation: 1,
         generation_paused: false,
         generation_stopped: false,
+        approval: None,
         audio,
         error: None,
     }

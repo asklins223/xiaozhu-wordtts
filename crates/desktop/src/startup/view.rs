@@ -62,7 +62,10 @@ impl Desktop {
                 window.focus_prev(cx);
                 cx.notify();
             }))
-            .child(backdrop(palette));
+            .child(backdrop(
+                palette,
+                crate::window_shape::corner_radius(window),
+            ));
         match &self.startup.0 {
             LaunchState::Loading(progress) => {
                 let value = progress.value(now, reduced);

@@ -414,7 +414,7 @@ impl PaperConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum SystemInputConfig {
     Textbook(TextbookConfig),
@@ -649,6 +649,43 @@ pub struct SystemInputState {
 }
 
 impl SystemInputState {
+    pub fn current_for(&self, job: &crate::Job) -> bool {
+        job.stage == crate::Stage::Accepted
+            && job.generation == self.plan.audio_revision
+            && self.consistent()
+    }
+
+    pub fn consistent(&self) -> bool {
+        let mut confirmed = HashSet::new();
+        let mut identifiers = HashSet::new();
+        !self.units.is_empty()
+            && self.units.len() == self.plan.unit_payloads.len()
+            && self.units.len() == self.plan.units.len()
+            && self
+                .units
+                .iter()
+                .zip(&self.plan.units)
+                .all(|(state, unit)| {
+                    state.unit == *unit
+                        && identifiers.insert(&unit.id)
+                        && self
+                            .plan
+                            .unit_payloads
+                            .get(&unit.id)
+                            .is_some_and(|h| !h.is_empty())
+                        && (self.status != InputRunStatus::Succeeded
+                            || state.status == InputUnitStatus::Confirmed)
+                        && (state.status != InputUnitStatus::Confirmed
+                            || state.receipt.as_ref().is_some_and(|receipt| {
+                                receipt.canonical_key == unit.id
+                                    && !receipt.evidence_hash.is_empty()
+                                    && receipt.verified_at > 0
+                                    && !receipt.external_record_id.trim().is_empty()
+                                    && confirmed.insert(&receipt.external_record_id)
+                            }))
+                })
+    }
+
     pub fn can_run(&self) -> bool {
         !self.status.is_active()
             && self.status != InputRunStatus::Ambiguous

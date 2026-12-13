@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
 use std::path::PathBuf;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wordtts_protocol::{
@@ -13,18 +12,34 @@ use wordtts_protocol::{
 };
 
 use super::super::suggestions::Decision;
-use crate::store::{Store, read_json, write_json};
+use crate::store::{Store, read_json, write_bytes};
 
-const VERSION: u32 = 1;
+mod training;
+
+const VERSION: u32 = 2;
 pub(in crate::automation) const FILE: &str = "automation.json";
 pub(in crate::automation) const CONTEXT_DIR: &str = "automation-context";
 const AUDIO_DIR: &str = "automation-audio";
+
+mod storage;
+pub(crate) use storage::PageCache;
+
+#[derive(Default, Deserialize, Serialize)]
+struct Records {
+    commands: BTreeMap<Uuid, String>,
+    results: BTreeMap<Uuid, AutomationRun>,
+    events: Vec<Event>,
+}
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Journal {
     schema_version: u32,
     pub(super) state: AutomationState,
-    events: Vec<Event>,
+    pages: Vec<storage::Page>,
+    #[serde(flatten)]
+    recent: Records,
+    #[serde(skip)]
+    history: Vec<std::sync::Arc<storage::Sealed>>,
 }
 
 impl Default for Journal {
@@ -32,7 +47,9 @@ impl Default for Journal {
         Self {
             schema_version: VERSION,
             state: AutomationState::default(),
-            events: Vec::new(),
+            recent: Records::default(),
+            pages: Vec::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -52,6 +69,9 @@ struct Event {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(super) enum Action {
     Started {
+        plan_id: String,
+        submission: wordtts_protocol::SubmissionPolicy,
+        intent: wordtts_protocol::GenerationIntent,
         goal: wordtts_protocol::AutomationGoal,
         resumed_from: Option<Uuid>,
         source_sha256: String,
@@ -210,28 +230,74 @@ impl TrainingCoverage {
 }
 
 impl Journal {
-    pub(super) fn load(store: &Store, id: Uuid) -> Result<Self> {
-        match read_json::<Self>(&store.job_dir(id).join(FILE)) {
-            Ok(journal) => {
-                ensure!(
-                    journal.schema_version == VERSION,
-                    "自动执行记录版本不受支持"
-                );
-                Ok(journal)
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                Ok(Self::default())
-            }
-            Err(error) => Err(error),
-        }
+    fn records(&self) -> impl DoubleEndedIterator<Item = &Records> {
+        self.history
+            .iter()
+            .map(|page| &page.records)
+            .chain(std::iter::once(&self.recent))
     }
 
-    pub(super) fn save(&self, store: &Store, id: Uuid) -> Result<()> {
-        write_json(&store.job_dir(id).join(FILE), self)
+    fn events(&self) -> impl DoubleEndedIterator<Item = &Event> {
+        self.records().flat_map(|records| &records.events)
+    }
+
+    /// Export one self-contained journal from the exact events used for labels.
+    pub(super) fn snapshot(&self) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            schema_version: u32,
+            state: &'a AutomationState,
+            pages: [storage::Page; 0],
+            commands: BTreeMap<&'a Uuid, &'a String>,
+            results: BTreeMap<&'a Uuid, &'a AutomationRun>,
+            events: Vec<&'a Event>,
+        }
+        Ok(serde_json::to_vec(&Snapshot {
+            schema_version: VERSION,
+            state: &self.state,
+            pages: [],
+            commands: self.records().flat_map(|r| &r.commands).collect(),
+            results: self.records().flat_map(|r| &r.results).collect(),
+            events: self.events().collect(),
+        })?)
+    }
+
+    pub(super) fn result(&self, id: Uuid) -> Option<&AutomationRun> {
+        self.records()
+            .rev()
+            .find_map(|records| records.results.get(&id))
+    }
+
+    pub(super) fn finish_run(&mut self, run: AutomationRun) {
+        self.recent.results.insert(run.id, run);
+    }
+
+    // 去重与业务事件分开。调用者只在命令执行成功后一同保存日志。
+    pub(super) fn repeated(
+        &mut self,
+        id: Uuid,
+        kind: &str,
+        payload: &impl Serialize,
+    ) -> Result<bool, crate::error::ServiceError> {
+        use crate::error::ServiceError;
+        let hash = digest(&serde_json::to_vec(&(kind, payload)).map_err(ServiceError::internal)?);
+        if let Some(recorded) = self
+            .records()
+            .rev()
+            .find_map(|block| block.commands.get(&id))
+        {
+            if &hash != recorded {
+                return Err(ServiceError::conflict(
+                    "请求编号已用于不同操作，请刷新后重试",
+                ));
+            }
+            return Ok(true);
+        }
+        if self.contains(id) {
+            return Err(ServiceError::conflict("请求编号已占用"));
+        }
+        self.recent.commands.insert(id, hash);
+        Ok(false)
     }
 
     pub(super) fn current(&self, run_id: Uuid) -> Option<&AutomationRun> {
@@ -239,14 +305,15 @@ impl Journal {
     }
 
     pub(super) fn contains(&self, id: Uuid) -> bool {
-        self.events.iter().any(|event| event.id == id)
+        self.recent.events.iter().any(|event| event.id == id)
+            || self.history.iter().any(|page| page.ids.contains(&id))
     }
 
     pub(super) fn record(&mut self, id: Uuid, job: &Job, action: Action) {
         if self.contains(id) {
             return;
         }
-        self.events.push(Event {
+        self.recent.events.push(Event {
             id,
             at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -259,29 +326,49 @@ impl Journal {
         });
     }
 
+    pub(super) fn record_suggestion(&mut self, job: &Job, decision: Decision) -> bool {
+        let run_id = self.state.run.as_ref().map(|run| run.id);
+        if self
+            .latest_suggestion(job.version, &decision.field)
+            .is_some_and(|(event, previous)| event.run_id == run_id && previous == &decision)
+        {
+            return false;
+        }
+        self.record(Uuid::new_v4(), job, Action::Suggestion { decision });
+        true
+    }
+
+    fn latest_suggestion(&self, job_version: u64, field: &str) -> Option<(&Event, &Decision)> {
+        self.events().rev().find_map(|event| match &event.action {
+            Action::Suggestion { decision }
+                if event.job_version == job_version && decision.field == field =>
+            {
+                Some((event, decision))
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn has_model_input(&self, job_version: u64, field: &str) -> bool {
+        self.latest_suggestion(job_version, field)
+            .is_some_and(|(_, decision)| decision.model_input.is_some())
+    }
+
     pub(super) fn feedback(
         &self,
+        job_version: u64,
         field: String,
         previous: Option<String>,
         selected: Option<String>,
         explicit: bool,
     ) -> Feedback {
-        let suggestion = self
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.action {
-                Action::Suggestion { decision } if decision.field == field => {
-                    Some((event.id, decision))
-                }
-                _ => None,
-            });
+        let suggestion = self.latest_suggestion(job_version, &field);
         Feedback {
             field,
             previous,
             explicit,
             selected: selected.clone(),
-            suggestion_event_id: suggestion.map(|(id, _)| id),
+            suggestion_event_id: suggestion.map(|(event, _)| event.id),
             accepted_suggestion: suggestion
                 .and_then(|(_, decision)| decision.matches(selected.as_deref())),
         }
@@ -289,6 +376,7 @@ impl Journal {
 
     pub(super) fn input_feedback(
         &self,
+        job_version: u64,
         explicit_field: &str,
         config: &SystemInputConfig,
     ) -> Vec<Feedback> {
@@ -306,18 +394,16 @@ impl Journal {
                 let explicit = field == explicit_field
                     || explicit_field
                         .strip_prefix("paper:")
-                        .is_some_and(|suffix| field.strip_prefix("paper.") == Some(suffix))
-                    || explicit_field.ends_with(":clipboard")
-                    || explicit_field.ends_with(":batch")
-                    || explicit_field.ends_with(":configuration");
+                        .is_some_and(|suffix| field.strip_prefix("paper.") == Some(suffix));
                 (explicit || value != previous)
-                    .then(|| self.feedback(field, previous, value, explicit))
+                    .then(|| self.feedback(job_version, field, previous, value, explicit))
             })
             .collect()
     }
 
     pub(super) fn reviewed_input_feedback(
         &self,
+        job_version: u64,
         before: &SystemInputConfig,
         after: &SystemInputConfig,
         explicit: &BTreeSet<String>,
@@ -329,14 +415,13 @@ impl Journal {
                 let previous = before.get(&field).cloned().flatten();
                 let explicit = explicit.contains(&field);
                 (explicit || value != previous)
-                    .then(|| self.feedback(field, previous, value, explicit))
+                    .then(|| self.feedback(job_version, field, previous, value, explicit))
             })
             .collect()
     }
 
     pub(super) fn explicitly_selected(&self, field: &str, value: &str) -> bool {
-        self.events
-            .iter()
+        self.events()
             .rev()
             .filter_map(|event| match &event.action {
                 Action::ManualChoice { feedback, .. } => Some(feedback),
@@ -349,10 +434,10 @@ impl Journal {
 
     pub(super) fn coverage(&self) -> TrainingCoverage {
         let mut result = TrainingCoverage {
-            events: self.events.len(),
+            events: self.event_count(),
             ..Default::default()
         };
-        for event in &self.events {
+        for event in self.events() {
             match &event.action {
                 Action::Started { .. } => result.runs += 1,
                 Action::StopRequested { .. } => result.stop_requests += 1,
@@ -383,7 +468,7 @@ impl Journal {
     }
 
     pub(super) fn event_count(&self) -> usize {
-        self.events.len()
+        self.pages.iter().map(|page| page.count).sum::<usize>() + self.recent.events.len()
     }
 }
 
@@ -421,29 +506,32 @@ mod tests {
                 }],
             },
         };
-        journal.events.push(event("old-template", false));
+        journal.recent.events.push(event("old-template", false));
         assert!(!journal.explicitly_selected("paper.template", "old-template"));
-        journal.events.push(event("old-template", true));
+        journal.recent.events.push(event("old-template", true));
         assert!(journal.explicitly_selected("paper.template", "old-template"));
-        journal.events.push(event("new-template", false));
+        journal.recent.events.push(event("new-template", false));
         assert!(!journal.explicitly_selected("paper.template", "old-template"));
         assert!(!journal.explicitly_selected("paper.template", "new-template"));
     }
 }
 
-pub(super) fn context(store: &Store, id: Uuid, value: &impl Serialize) -> Result<String> {
+fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-
-    let bytes = serde_json::to_vec(value)?;
-    let hash = Sha256::digest(bytes)
+    Sha256::digest(bytes)
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(super) fn context(store: &Store, id: Uuid, value: &impl Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(value)?;
+    let hash = digest(&bytes);
     let directory = store.job_dir(id).join(CONTEXT_DIR);
     fs::create_dir_all(&directory)?;
     let path = directory.join(format!("{hash}.json"));
     if !path.is_file() {
-        write_json(&path, value)?;
+        write_bytes(&path, &bytes)?;
     }
     Ok(hash)
 }
@@ -530,11 +618,21 @@ fn is_hash(hash: &str) -> bool {
 pub(super) fn paths(store: &Store, id: Uuid) -> Result<Vec<(String, PathBuf)>> {
     let base = store.job_dir(id);
     let mut paths = Vec::new();
-    let path = base.join(FILE);
-    if !path.is_file() {
-        return Ok(paths);
+    for entry in fs::read_dir(&base)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        if entry.file_type()?.is_file()
+            && let Some(name) = filename.to_str()
+            && let Some(key) = name
+                .strip_prefix("speech-receipt-")
+                .or_else(|| name.strip_prefix("speech-absent-"))
+            && key
+                .strip_suffix(".json")
+                .is_some_and(|s| Uuid::parse_str(s).is_ok())
+        {
+            paths.push((name.to_owned(), entry.path()));
+        }
     }
-    paths.push((FILE.into(), path));
     for (directory, suffix) in [(CONTEXT_DIR, ".json"), (AUDIO_DIR, ".mp3")] {
         let dir = base.join(directory);
         if !dir.is_dir() {

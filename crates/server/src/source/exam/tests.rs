@@ -913,6 +913,16 @@ fn foshan_u6_final_document_separates_audio_and_platform_entry_data() -> Result<
 
     let filename = "佛山七上U6（综合）(1).docx";
     let (_docx, review, parsed_segments) = parse_sample(filename)?;
+    let imitation = find_group(&review.groups, "模仿朗读").context("缺少模仿朗读")?;
+    assert_eq!(imitation.entries.len(), 1);
+    assert_eq!(imitation.entries[0].number, None);
+    assert!(
+        !review
+            .issues
+            .iter()
+            .any(|issue| issue.entry_id == Some(imitation.entries[0].id)
+                && issue.message == "这道题缺少题号")
+    );
     let acquisition = find_group(&review.groups, "听选信息").context("缺少听选信息")?;
     assert_eq!(acquisition.entries.len(), 6);
     assert_eq!(
@@ -1108,6 +1118,7 @@ fn every_demo_retelling_map_has_a_full_image() -> Result<()> {
             generation: 0,
             generation_paused: false,
             generation_stopped: false,
+            approval: None,
             audio: Vec::new(),
             error: None,
         };
