@@ -240,7 +240,7 @@ impl Desktop {
         let summary = if selected == 0 {
             "未选择朗读段落".into()
         } else {
-            format!("已选 {selected} 段  ·  {} 个朗读角色", used.len())
+            format!("已选 {selected} 段 · 讯飞合成可能产生费用")
         };
         let fix = unresolved
             .first()
@@ -263,16 +263,34 @@ impl Desktop {
                 )
                 .text_color(palette.warning)
             });
+        let assist = self.control(
+            "voice-assist",
+            if self.editing_plan_voices() {
+                "返回执行计划"
+            } else {
+                "智能辅助"
+            },
+            Tone::Secondary,
+            idle && !self.workflow.active(),
+            palette,
+            cx,
+            |this, window, cx| {
+                this.stop_voice_preview();
+                this.voice_ui.param_input = None;
+                window.focus(&this.focus, cx);
+                this.return_from_reading(cx);
+            },
+        );
         let generate = self
             .control(
                 "voice-generate",
                 if failed {
-                    "核对剩余工作"
+                    "生成剩余音频"
                 } else {
-                    "查看执行计划"
+                    "生成音频"
                 },
                 Tone::Primary,
-                idle && selected != 0,
+                idle && selected != 0 && !self.workflow.active(),
                 palette,
                 cx,
                 |this, window, cx| {
@@ -280,7 +298,7 @@ impl Desktop {
                     this.stop_voice_preview();
                     this.voice_ui.param_input = None;
                     window.focus(&this.focus, cx);
-                    this.return_from_reading(cx);
+                    this.generate(cx);
                 },
             )
             .h(px(40.))
@@ -338,6 +356,10 @@ impl Desktop {
                     .map(|error| caption(error.to_owned(), palette.error)),
             )
             .children(import_feedback)
+            .when(
+                window.viewport_size().width < px(690.) || fix.is_some(),
+                |row| row.child(caption(summary.clone(), palette.muted)),
+            )
             .child(
                 div()
                     .flex()
@@ -347,13 +369,14 @@ impl Desktop {
                     .gap(px(8.))
                     .pt(px(3.))
                     .child(
-                        caption(summary, palette.muted)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
+                        div().flex_1().min_w_0().children(
+                            (window.viewport_size().width >= px(690.) && fix.is_none())
+                                .then(|| caption(summary, palette.muted).truncate()),
+                        ),
                     )
                     .children(fix)
                     .child(copy)
+                    .child(assist)
                     .child(generate),
             )
     }
@@ -770,6 +793,9 @@ impl Desktop {
                                 this.return_to_plan(cx);
                             }
                         }
+                    }
+                    Err(error) if this.overlay == Some(Overlay::Automation) => {
+                        this.workflow.set_plan_error(error.to_string())
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }

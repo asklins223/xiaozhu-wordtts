@@ -72,7 +72,7 @@ pub(super) fn bind(
     let mut candidates = if continuous {
         Vec::new()
     } else {
-        suggest_by_name(&sources, &segments)
+        suggest_by_name(&sources, &segments, manuscript.review.is_none())
     };
     if continuous || !candidates.iter().all(|candidate| candidate.exact) {
         batch.report(RecordingPhase::Recognizing, 0, 0)?;
@@ -127,7 +127,7 @@ fn collect_questions(groups: &[ReviewGroup], numbers: &mut HashMap<u32, u16>) {
     }
 }
 
-fn suggest_by_name(sources: &[Source], segments: &[&Segment]) -> Vec<Candidate> {
+fn suggest_by_name(sources: &[Source], segments: &[&Segment], plain: bool) -> Vec<Candidate> {
     let single = sources.len() == 1 && segments.len() == 1;
     let unique_sequence = sources.len() == segments.len()
         && sources
@@ -144,6 +144,10 @@ fn suggest_by_name(sources: &[Source], segments: &[&Segment]) -> Vec<Candidate> 
         .iter()
         .map(|source| {
             let name = file_stem(&source.name);
+            if plain && name.bytes().all(|b| b.is_ascii_digit()) {
+                let id = name.parse::<u32>().ok()?;
+                return segments.iter().find(|s| s.id == id).map(|s| s.id);
+            }
             let mut matches = segments.iter().filter(|segment| {
                 segment
                     .filename_stem

@@ -40,7 +40,7 @@ pub(super) struct SystemInput {
     pub(super) error: Option<String>,
     pub(super) lookup: Option<EntryLookup>,
     observing: bool,
-    previous_input: bool,
+    previous_input: Option<u64>,
     revision: u64,
     pub(super) textbook: Option<TextbookInputDraft>,
     title_lookup: Option<title_suggestion::TitleLookup>,
@@ -387,7 +387,7 @@ impl Default for SystemInput {
             error: None,
             lookup: None,
             observing: false,
-            previous_input: false,
+            previous_input: None,
             revision: 0,
             textbook: None,
             title_lookup: None,
@@ -550,17 +550,11 @@ impl Desktop {
             return;
         }
         let accepted = job.stage == Stage::Accepted;
-        if accepted
-            && (self.system_input.previous_input
-                || self
-                    .system_input
-                    .state
-                    .as_ref()
-                    .is_some_and(|s| !s.current_for(job)))
-        {
-            self.start_workflow(wordtts_protocol::AutomationGoal::Platform, cx);
-            return;
-        }
+        let current = self
+            .system_input
+            .state
+            .as_ref()
+            .is_some_and(|s| s.current_for(job));
         self.workflow.show_input_draft = false;
         self.stop_audio();
         self.system_input.copied = None;
@@ -568,7 +562,7 @@ impl Desktop {
             .setup_scroll
             .set_offset(point(px(0.), px(0.)));
         self.system_input.error = None;
-        if accepted && self.system_input.state.is_some() {
+        if accepted && current {
             self.review.entry_open = true;
             self.overlay = None;
             self.focus_after_render = Some("review-mode-entry");
@@ -647,6 +641,7 @@ impl Desktop {
             self.system_input.kind == EntryKind::Textbook && self.system_input.textbook.is_none();
         let fetch_paper = self.system_input.kind == EntryKind::Paper
             && !self.system_input.paper_setup.fetched_facts;
+        let current_job = job.clone();
         self.system_input.observing = true;
         self.system_input.loading = self.system_input.state.is_none();
         let delay = cx.background_executor().timer(wait);
@@ -656,12 +651,14 @@ impl Desktop {
             let result = bg
                 .spawn(async move {
                     let state = client.system_input(id)?;
-                    let draft = if fetch_draft && (state.is_none() || editing_workflow) {
+                    let setup = editing_workflow
+                        || state.as_ref().is_none_or(|s| !s.current_for(&current_job));
+                    let draft = if fetch_draft && setup {
                         Some(client.textbook_input_draft(id)?)
                     } else {
                         None
                     };
-                    let facts = if fetch_paper && (state.is_none() || editing_workflow) {
+                    let facts = if fetch_paper && setup {
                         client
                             .automation(id)
                             .ok()
@@ -681,19 +678,16 @@ impl Desktop {
                     this.refresh_system_input(cx);
                     return;
                 }
-                if !editing_workflow
-                    && let Ok((Some(state), _, _)) = &result
-                    && this.job.as_ref().is_none_or(|job| !state.current_for(job))
+                let mut result = result;
+                if let Ok((state, _, _)) = &mut result
+                    && let Some(previous) = state
+                        .as_ref()
+                        .filter(|s| this.job.as_ref().is_none_or(|j| !s.current_for(j)))
                 {
-                    this.system_input.loading = false;
-                    this.system_input.previous_input = true;
+                    this.system_input.previous_input = Some(previous.version);
                     this.system_input.state = None;
                     this.review.entry_open = false;
-                    if this.overlay == Some(Overlay::SystemInput) {
-                        this.start_workflow(wordtts_protocol::AutomationGoal::Platform, cx);
-                    }
-                    cx.notify();
-                    return;
+                    *state = None;
                 }
                 if !editing_workflow
                     && let Ok((Some(state), _, _)) = &result
@@ -851,7 +845,7 @@ impl Desktop {
             .state
             .as_ref()
             .is_none_or(|current| current.status != state.status);
-        self.system_input.previous_input = false;
+        self.system_input.previous_input = None;
         self.system_input.state = Some(Arc::new(state));
         if outcome_changed
             && self.overlay == Some(Overlay::SystemInput)
@@ -1027,7 +1021,10 @@ impl Desktop {
         };
         let id = job.id;
         let revision = self.system_input.revision;
-        let input_version = self.system_input.paper_edit_version;
+        let input_version = self
+            .system_input
+            .paper_edit_version
+            .or(self.system_input.previous_input);
         self.busy = Some("正在准备录入");
         self.system_input.error = None;
         Self::request(
@@ -1064,6 +1061,7 @@ impl Desktop {
                         let running = state.status.is_active();
                         this.review.entry_open = true;
                         this.overlay = None;
+                        this.workflow.show_input_draft = false;
                         this.system_input.paper_edit_version = None;
                         this.focus_after_render = Some("review-mode-entry");
                         this.receive_system_input(state, cx);

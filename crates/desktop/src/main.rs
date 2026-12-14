@@ -147,6 +147,7 @@ struct Desktop {
 
 impl Desktop {
     fn new(pending_document: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window_shape::install(window);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let appearance_observer = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
@@ -910,6 +911,40 @@ impl Desktop {
                 }
             },
         );
+    }
+
+    fn generate(&mut self, cx: &mut Context<Self>) {
+        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
+            return;
+        };
+        if self.busy.is_some() || self.workflow.active() || job.archived {
+            return;
+        }
+        let id = job.id;
+        self.workflow.reset_plan();
+        let request = wordtts_protocol::GenerateRequest {
+            intent: wordtts_protocol::GenerationIntent::RefreshChanged,
+            expected_version: job.version,
+            segments: job
+                .manuscript
+                .segments
+                .iter()
+                .map(|segment| wordtts_protocol::SegmentEdit {
+                    id: segment.id,
+                    included: segment.included,
+                })
+                .collect(),
+            settings: job.settings.clone(),
+        };
+        self.stop_audio();
+        self.busy = Some("正在开始生成");
+        self.error = None;
+        Self::request(
+            cx,
+            move || client.generate(id, &request),
+            Self::on_command_result,
+        );
+        cx.notify();
     }
 
     fn set_generation_paused(&mut self, paused: bool, cx: &mut Context<Self>) {

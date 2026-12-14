@@ -152,6 +152,7 @@ fn reports_unmatched_segments_without_installing_a_model() -> Result<()> {
     let pending = start_import(&server, &job, &format!("{stem}.wav"))?;
     let result = finished_import(&server, &job, &pending)?;
     assert_eq!(result.phase, RecordingPhase::Failed);
+    assert!(result.needs_asr);
     // A single recording for a multi-segment document requires recognition.
     assert!(
         result
@@ -180,6 +181,7 @@ fn reports_unmatched_segments_without_installing_a_model() -> Result<()> {
     let pending = send_archive(&server, &job, &archive)?;
     let result = finished_import(&server, &job, &pending)?;
     assert_eq!(result.phase, RecordingPhase::Failed);
+    assert!(!result.needs_asr);
     assert_eq!(
         result.match_issues,
         segments[2..]
@@ -287,4 +289,57 @@ fn test_wav() -> Result<Vec<u8>> {
     }
     writer.finalize()?;
     Ok(wav)
+}
+
+#[test]
+fn plain_recordings_use_selected_ids_and_commit_only_after_matching() -> Result<()> {
+    let server = Server::start()?;
+    let job = server.import_bytes(
+        "plain.docx",
+        &paragraph_docx(&["One", "Two", "Three", "Four"])?,
+    )?;
+    let route = format!("/jobs/{}", job.id);
+    let post = |mask: &str, archive: &[u8]| -> Result<Response<Body>> {
+        Ok(server
+            .agent
+            .post(server.url(&format!("{route}/audio-import")))
+            .query("expected_version", job.version.to_string())
+            .query("selection", mask)
+            .header("Authorization", server.auth())
+            .header("Content-Type", "application/zip")
+            .send(archive)?)
+    };
+    let single = test_archive("03.wav")?;
+    for mask in ["0000", "01", "00a1"] {
+        assert_eq!(
+            post(mask, &single)?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let pending: RecordingImport = json(post("1010", &single)?)?;
+    assert!(finished_import(&server, &job, &pending)?.needs_asr);
+    let same: Job = json(server.get(&route)?)?;
+    assert_eq!(same.version, job.version);
+    assert!(same.manuscript.segments.iter().all(|s| s.included));
+    let archive = test_archive_for(["03.wav", "01.wav"])?;
+    let pending: RecordingImport = json(post("1010", &archive)?)?;
+    assert_eq!(
+        finished_import(&server, &job, &pending)?.phase,
+        RecordingPhase::Completed
+    );
+    let saved: Job = json(server.get(&route)?)?;
+    assert_eq!(
+        saved.audio.iter().map(|c| c.segment_id).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert_eq!(
+        saved
+            .manuscript
+            .segments
+            .iter()
+            .map(|s| s.included)
+            .collect::<Vec<_>>(),
+        [true, false, true, false]
+    );
+    Ok(())
 }

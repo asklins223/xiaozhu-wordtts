@@ -15,7 +15,9 @@ use uuid::Uuid;
 use super::page;
 use super::plan::Work;
 use crate::speech::{sha256_file, xunfei};
-use crate::store::{Store, read_json, write_json};
+use crate::store::{Store, write_json};
+mod upgrade;
+pub(crate) use upgrade::upgrade_pending;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct PendingWork {
@@ -24,6 +26,8 @@ struct PendingWork {
     account: String,
     name: String,
     segments: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unresolved_jobs: Vec<Uuid>,
     candidate: Option<String>,
     works_id: String,
     #[serde(default)]
@@ -38,10 +42,12 @@ fn pending_path(root: &Path) -> PathBuf {
 
 fn load_pending(root: &Path) -> Result<BTreeMap<String, PendingWork>> {
     let path = pending_path(root);
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    read_json(&path).context("无法读取讯飞待提交记录，已停止以避免重复计费")
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).context("无法读取讯飞待提交记录，已停止以避免重复计费"),
+    };
+    serde_json::from_slice(&raw).context("无法读取讯飞待提交记录，已停止以避免重复计费")
 }
 
 fn save_pending(root: &Path, pending: &BTreeMap<String, PendingWork>) -> Result<()> {
@@ -148,6 +154,12 @@ fn check_overlap(
     works: &[Work],
     keys: &[String],
 ) -> Result<()> {
+    ensure!(
+        !pending
+            .values()
+            .any(|p| p.unresolved_jobs.contains(&job_id)),
+        "旧版讯飞作品归属待确认，已暂停此任务的付费提交"
+    );
     for (key, old) in pending.iter().filter(|(_, entry)| entry.job_id == job_id) {
         if old.submission_uncertain
             || !keys.contains(key)
@@ -197,31 +209,40 @@ pub(crate) fn reconcile(
     let key = key.clone();
     let lookup = |entry: &PendingWork| {
         xunfei::with_page(root, job_id, &|| Ok(true), |page, context| {
+            let account = xunfei::account_scope(page, context)?;
             ensure!(
-                xunfei::account_scope(page, context)? == entry.account,
+                account == entry.account || entry.account.is_empty(),
                 "请切回原讯飞账号再核对"
             );
-            xunfei::lookup_work_by_name(page, context, &entry.name)
+            let found = xunfei::lookup_work_by_name(page, context, &entry.name)?;
+            ensure!(
+                entry.works_id.is_empty() || found.as_ref() == Some(&entry.works_id),
+                "请用原讯飞账号核对旧作品编号"
+            );
+            Ok((account, found))
         })
     };
     let result = match check.resolution {
         SpeechResolution::Lookup => {
-            entry.candidate = lookup(entry)?;
+            entry.candidate = lookup(entry)?.1;
             entry.candidate.clone()
         }
         SpeechResolution::ConfirmMatch { works_id } => {
+            let (account, found) = lookup(entry)?;
             ensure!(
-                entry.candidate.as_ref() == Some(&works_id)
-                    && lookup(entry)?.as_ref() == Some(&works_id),
+                entry.candidate.as_ref() == Some(&works_id) && found.as_ref() == Some(&works_id),
                 "作品编号与查询结果不一致，请重新核对"
             );
+            entry.account = account;
             entry.works_id = works_id.clone();
             entry.submission_uncertain = false;
             Some(works_id)
         }
         SpeechResolution::ConfirmAbsent { checked_name } => {
             ensure!(
-                entry.name == checked_name && lookup(entry)?.is_none(),
+                !entry.account.is_empty()
+                    && entry.name == checked_name
+                    && lookup(entry)?.1.is_none(),
                 "存在对应作品，请核对原作品"
             );
             let audit = root

@@ -564,6 +564,16 @@ impl Desktop {
         let job = self.job.as_ref().unwrap();
         let headline = job.manuscript.title.clone();
         let format = job.manuscript.format.extension().to_uppercase();
+        let editable = matches!(job.stage, Stage::Draft | Stage::Failed)
+            && !job.archived
+            && !self.workflow.active();
+        let count = job
+            .manuscript
+            .segments
+            .iter()
+            .filter(|s| s.included)
+            .count();
+        let total = job.manuscript.segments.len();
         let playback = self.scrubber(palette, cx);
         let scroll_inset = playback.as_ref().map_or(px(0.), |dock| dock.scroll_inset);
         let entity = cx.entity();
@@ -589,11 +599,51 @@ impl Desktop {
                     .items_center()
                     .gap(px(7.))
                     .child(icon(Icon::Paper, palette.muted, 14.))
-                    .child(caption(format!("音频预览 · {format}"), palette.muted)),
+                    .child(caption(
+                        if editable {
+                            format!("选择朗读段落 · {format}")
+                        } else {
+                            format!("音频预览 · {format}")
+                        },
+                        palette.muted,
+                    ))
+                    .children(editable.then(|| {
+                        self.control(
+                            "manual-select-all",
+                            if count == total {
+                                "取消全选"
+                            } else {
+                                "全选"
+                            },
+                            Tone::Quiet,
+                            self.busy.is_none() && self.overlay.is_none(),
+                            palette,
+                            cx,
+                            move |this, _, cx| this.set_manual_selection(None, count != total, cx),
+                        )
+                    })),
             )
             .child(title(headline, 31.).truncate().mt(px(7.)).mb(px(16.)))
             .child(div().flex_1().min_h_0().overflow_hidden().child(document))
             .children(playback.map(|dock| dock.element))
+    }
+
+    fn set_manual_selection(&mut self, id: Option<u32>, included: bool, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.workflow.active() || self.overlay.is_some() {
+            return;
+        }
+        if let Some(job) = self
+            .job
+            .as_mut()
+            .filter(|job| !job.archived && matches!(job.stage, Stage::Draft | Stage::Failed))
+        {
+            for s in &mut job.manuscript.segments {
+                if id.is_none_or(|id| id == s.id) {
+                    s.included = included;
+                }
+            }
+            cx.notify();
+        }
     }
 
     fn segment_row(
@@ -612,6 +662,9 @@ impl Desktop {
         let kind = segment.kind;
         let body = segment.text.clone();
         let included = segment.included;
+        let editable = matches!(job.stage, Stage::Draft | Stage::Failed)
+            && !job.archived
+            && !self.workflow.active();
         let is_sheet = job.manuscript.format == SourceFormat::Xlsx;
         let location = is_sheet.then(|| segment.location.clone());
         let selected = self.selected == Some(id) && (included || self.player.is_some());
@@ -652,17 +705,40 @@ impl Desktop {
                     .child(body),
             );
 
-        let marker = div()
-            .size(px(23.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(selected, |marker| {
-                marker.child(div().w(px(2.)).h(px(16.)).rounded_full().bg(palette.blue))
-            })
-            .into_any_element();
-        let tag = self.audio_tag(id, "", palette, cx);
+        let marker = if editable {
+            div()
+                .size(px(18.))
+                .flex_none()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if included {
+                    palette.blue
+                } else {
+                    palette.muted
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(included, |d| {
+                    d.bg(palette.blue)
+                        .child(icon(Icon::Check, palette.on_action, 13.))
+                })
+                .into_any_element()
+        } else {
+            div()
+                .size(px(23.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |marker| {
+                    marker.child(div().w(px(2.)).h(px(16.)).rounded_full().bg(palette.blue))
+                })
+                .into_any_element()
+        };
+        let tag = (!editable)
+            .then(|| self.audio_tag(id, "", palette, cx))
+            .flatten();
 
         div()
             .id(("manuscript-line", index))
@@ -684,18 +760,27 @@ impl Desktop {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&focus_on_click, cx);
-                        this.select_segment(id, cx);
+                        if editable {
+                            this.set_manual_selection(Some(id), !included, cx);
+                        } else {
+                            this.select_segment(id, cx);
+                        }
                     }))
                     .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space")
                             && !event.is_held
                         {
-                            this.select_segment(id, cx);
+                            if editable {
+                                this.set_manual_selection(Some(id), !included, cx);
+                            } else {
+                                this.select_segment(id, cx);
+                            }
                             cx.stop_propagation();
                         }
                     }))
             })
             .child(marker)
+            .children(editable.then(|| caption(format!("{id:02}"), palette.muted).ml(px(4.))))
             .child(text)
             .into_any_element()
     }
@@ -885,11 +970,7 @@ impl Desktop {
                 && let Some(state) = self.system_input.state.as_ref()
             {
                 if state.can_run() {
-                    let goal = wordtts_protocol::AutomationGoal::Platform;
-                    let automatic = self.workflow_resume_goal() == Some(goal);
-                    let label = if automatic {
-                        "核对录入计划".to_owned()
-                    } else if state.status == InputRunStatus::Ready {
+                    let label = if state.status == InputRunStatus::Ready {
                         "开始录入".to_owned()
                     } else if state.status == InputRunStatus::Cancelled {
                         "继续录入".to_owned()
@@ -905,16 +986,10 @@ impl Desktop {
                         "system-input-run",
                         label,
                         Tone::Primary,
-                        idle && (!automatic || self.can_resume_workflow()),
+                        idle && !self.workflow.active(),
                         palette,
                         cx,
-                        move |this, _, cx| {
-                            if automatic {
-                                this.start_workflow(goal, cx);
-                            } else {
-                                this.run_system_input(cx);
-                            }
-                        },
+                        |this, _, cx| this.run_system_input(cx),
                     ));
                 } else if !state.status.is_active() {
                     let complete = state.status == InputRunStatus::Succeeded;
@@ -944,11 +1019,7 @@ impl Desktop {
                         {
                             secondary = Some(self.control(
                                 "import-existing-audio",
-                                if self.busy == Some(crate::audio_import::CHECKING_AUDIO_MODEL) {
-                                    "正在检查模型…"
-                                } else {
-                                    "导入已有音频"
-                                },
+                                "导入已有音频",
                                 Tone::Quiet,
                                 idle,
                                 palette,
@@ -1038,7 +1109,10 @@ impl Desktop {
             palette,
             cx,
         );
-        if let Some(message) = self.workflow_message() {
+        if self.error.is_none()
+            && self.overlay != Some(Overlay::Automation)
+            && let Some(message) = self.workflow_message()
+        {
             status = Some((message, palette.muted));
         }
         let plan_button = (!self.workflow.active()
@@ -1047,7 +1121,11 @@ impl Desktop {
                 self.visible_stage(),
                 Stage::Draft | Stage::Failed | Stage::Ready | Stage::Accepted
             )
-            && !self.review.entry_open
+            && !self
+                .system_input
+                .state
+                .as_ref()
+                .is_some_and(|s| s.status.is_active())
             && self.audio_import_state.is_none())
         .then(|| {
             let draft = matches!(self.visible_stage(), Stage::Draft | Stage::Failed);
@@ -1255,7 +1333,7 @@ impl Desktop {
         )
     }
 
-    fn visible_stage(&self) -> Stage {
+    pub(crate) fn visible_stage(&self) -> Stage {
         if self.adjustments.is_some() {
             Stage::Draft
         } else {

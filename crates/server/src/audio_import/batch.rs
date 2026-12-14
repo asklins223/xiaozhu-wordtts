@@ -40,6 +40,7 @@ impl Recordings {
                 completed: 0,
                 total: 0,
                 message: None,
+                needs_asr: false,
                 match_issues: Vec::new(),
             }),
             work: staging,
@@ -140,6 +141,7 @@ impl Batch {
         }
         if let Err(error) = result {
             state.phase = RecordingPhase::Failed;
+            state.needs_asr = error.is::<super::recognition::MissingModel>();
             state.message = Some(error.to_string());
             if let Some(issues) = error.downcast_ref::<IncompleteMatch>() {
                 state.match_issues.clone_from(&issues.0);

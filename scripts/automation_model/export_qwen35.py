@@ -9,12 +9,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-def export(fused, llama_cpp, quantize, output, contract, answer_head=None, quantization="Q8_0"):
+def export(fused, llama_cpp, quantize, output, contract, answer_head=None, quantization="Q8_0",
+           diagnostic_f16=None):
     config = json.loads((fused / "config.json").read_bytes())
     if config.get("model_type") != "qwen3_5" or config.get("quantization"):
         raise ValueError("Expected dequantized Qwen3.5 MLX weights")
     if output.exists():
         raise FileExistsError(output)
+
+    if diagnostic_f16 is not None:
+        if diagnostic_f16 == output or diagnostic_f16.exists():
+            raise FileExistsError(diagnostic_f16)
+        if diagnostic_f16.parent != output.parent:
+            raise ValueError("Keep the diagnostic file alongside the quantized output")
 
     sys.path[:0] = [str(llama_cpp / "gguf-py"), str(llama_cpp)]
     import gguf
@@ -97,6 +104,9 @@ def export(fused, llama_cpp, quantize, output, contract, answer_head=None, quant
         if expected:
             raise ValueError(f"GGUF is missing RMSNorm tensors: {', '.join(expected)}")
         del reader
+        if diagnostic_f16 is not None:
+            # Intermediate file has no decision metadata. Only for offline comparisons.
+            diagnostic_f16.hardlink_to(f16)
         output.hardlink_to(staged)
     print(f"Exported {output} with {len(corrected)} RMSNorm scales preserved.")
 
@@ -110,10 +120,13 @@ if __name__ == "__main__":
     parser.add_argument("--contract", required=True)
     parser.add_argument("--answer-head", type=Path, help="Trained residuals for the candidate answer tokens")
     parser.add_argument("--quantization", choices=("Q8_0", "Q4_K_M"), default="Q8_0")
+    parser.add_argument("--diagnostic-f16", type=Path,
+                        help="Retain intermediate F16 GGUF for offline replay only")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
         export(args.fused.resolve(), args.llama_cpp.resolve(), args.quantize.resolve(),
-               args.output.resolve(), args.contract, args.answer_head, args.quantization)
+               args.output.resolve(), args.contract, args.answer_head, args.quantization,
+               args.diagnostic_f16.resolve() if args.diagnostic_f16 else None)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")

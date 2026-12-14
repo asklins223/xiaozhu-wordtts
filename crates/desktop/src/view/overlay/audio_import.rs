@@ -5,7 +5,7 @@ use gpui::{Context, Div, FontWeight, Rgba, Window, div, prelude::*, px, relative
 use wordtts_protocol::{RecordingImport, RecordingMatchIssueKind, RecordingPhase};
 
 use crate::Desktop;
-use crate::audio_import::{AudioImportRetry, AudioImportStep, CHECKING_AUDIO_MODEL};
+use crate::audio_import::{AudioImportRetry, AudioImportStep};
 use crate::components::material::alpha;
 use crate::components::timeline::progress_track;
 use crate::components::{Icon, Palette, Tone, caption, icon, title};
@@ -24,15 +24,14 @@ impl Desktop {
         let target_count = state.target_count;
         let started = state.started;
         let (label, reading, can_cancel) = match &state.step {
-            AudioImportStep::NeedsModel(model) => {
-                return self.audio_model_prompt(model.busy, model.total, palette, cx);
+            AudioImportStep::NeedsModel => {
+                return self.audio_model_prompt(palette, cx);
             }
             AudioImportStep::Failed { message, retry } => {
                 let message = message.clone();
                 let retry = *retry;
                 return self.audio_import_error(message, retry, source.is_some(), palette, cx);
             }
-            AudioImportStep::CheckingModel => (CHECKING_AUDIO_MODEL, None, false),
             AudioImportStep::ChoosingFiles => ("正在选择音频", None, false),
             AudioImportStep::Sending => ("正在读取所选音频", None, true),
             AudioImportStep::Cancelling => ("正在取消导入", None, false),
@@ -107,7 +106,7 @@ impl Desktop {
                     .bg(palette.paper)
                     .child(audio_mark(Icon::Waveform, palette.selected_text))
                     .child(title(name, 14.).min_w_0().flex_1().truncate())
-                    .child(caption(format!("文稿共 {target_count} 段"), palette.muted).flex_none())
+                    .child(caption(format!("待匹配 {target_count} 段"), palette.muted).flex_none())
             }))
             .child(
                 div()
@@ -131,33 +130,22 @@ impl Desktop {
             .child(div().flex().justify_end().min_h(px(36.)).children(footer))
     }
 
-    fn audio_model_prompt(
-        &mut self,
-        downloading: bool,
-        bytes: u64,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (heading, detail) = if downloading {
-            (
-                "语音识别模型正在下载",
-                "在「设置 → 扩展资源」查看进度，下载完成后即可继续导入。".into(),
-            )
+    fn audio_model_prompt(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let heading = "部分录音无法按文件名匹配";
+        let detail = if self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.manuscript.review.is_none())
+        {
+            "每段一份录音，按原文段号命名，如 01.mp3、03.mp3。整段录音自动切分需要语音识别模型。"
         } else {
-            let size = if bytes > 0 {
-                format!("（约 {:.0} MB）", bytes as f64 / 1_000_000.0)
-            } else {
-                String::new()
-            };
-            (
-                "需要语音识别模型",
-                format!("请在「设置 → 扩展资源」下载模型{size}。录音在本机识别。"),
-            )
-        };
+            "可按文稿中的音频名重新选择文件。整段录音自动切分或按内容匹配需要语音识别模型。"
+        }
+        .to_string();
         let settings = self.control(
             "audio-model-settings",
-            "前往设置",
-            Tone::Primary,
+            "设置识别模型",
+            Tone::Secondary,
             true,
             palette,
             cx,
@@ -180,7 +168,16 @@ impl Desktop {
                     .justify_end()
                     .gap(px(8.))
                     .child(self.close_audio_import_button("取消", palette, cx))
-                    .child(settings),
+                    .child(settings)
+                    .child(self.control(
+                        "audio-reselect",
+                        "重新选择",
+                        Tone::Primary,
+                        true,
+                        palette,
+                        cx,
+                        |this, _, cx| this.retry_audio_import(AudioImportRetry::Start, cx),
+                    )),
             )
     }
 

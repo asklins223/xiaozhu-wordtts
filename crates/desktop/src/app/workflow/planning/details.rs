@@ -307,35 +307,35 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut header = section(Icon::Microphone, "角色与音色", p);
+        let suggest = matches!(stage, Stage::Draft | Stage::Failed)
+            && !self.voice_ui.dirty
+            && self.workflow.plan.readout.has_named_speakers;
+        let suggestions = suggest.then(|| self.plan_suggestions(false, p, cx));
         if matches!(stage, Stage::Draft | Stage::Failed | Stage::Ready) {
             header = header.child(self.plan_link("plan-voices", "调整", p, cx, Self::plan_voices));
         }
         let job = self.job.as_ref().unwrap();
         let info = &self.workflow.plan.readout;
-        let has_named_speakers = info.has_named_speakers;
         let n = info.roles.len();
         let open = self.workflow.plan.show_voices;
-        let mut body =
-            group(p)
-                .child(header)
-                .children(
-                    info.roles
-                        .iter()
-                        .take(if open { n } else { 3 })
-                        .map(|(key, id)| {
-                            let name = id
-                                .as_deref()
-                                .and_then(|id| {
-                                    self.catalog
-                                        .iter()
-                                        .chain(&job.voice_snapshot)
-                                        .find(|v| v.id == id)
-                                })
-                                .map(|v| v.name.clone());
-                            let color = if name.is_some() { p.ink } else { p.warning };
-                            pair(key, name.unwrap_or_else(|| "待确认".into()), p).text_color(color)
-                        }),
-                );
+        let mut body = group(p).child(header).children(suggestions).children(
+            info.roles
+                .iter()
+                .take(if open { n } else { 3 })
+                .map(|(key, id)| {
+                    let name = id
+                        .as_deref()
+                        .and_then(|id| {
+                            self.catalog
+                                .iter()
+                                .chain(&job.voice_snapshot)
+                                .find(|v| v.id == id)
+                        })
+                        .map(|v| v.name.clone());
+                    let color = if name.is_some() { p.ink } else { p.warning };
+                    pair(key, name.unwrap_or_else(|| "待确认".into()), p).text_color(color)
+                }),
+        );
         if n > 3 {
             body = body.child(
                 self.plan_link(
@@ -352,12 +352,6 @@ impl Desktop {
                 .justify_start()
                 .px_0(),
             );
-        }
-        if matches!(stage, Stage::Draft | Stage::Failed)
-            && !self.voice_ui.dirty
-            && has_named_speakers
-        {
-            body = body.child(self.plan_suggestions(false, p, cx));
         }
         body
     }

@@ -22,7 +22,8 @@ use wordtts_protocol::{
 
 #[path = "local_workflow/automation.rs"]
 mod automation;
-
+#[path = "local_workflow/manual.rs"]
+mod manual;
 #[path = "local_workflow/mcp.rs"]
 mod mcp;
 
@@ -623,6 +624,9 @@ fn textbook_docx(sentence: &str) -> Result<Vec<u8>> {
 }
 
 fn textbook_docx_with_paragraphs(paragraphs: &[&str]) -> Result<Vec<u8>> {
+    paragraph_docx(&[&["课文跟读", "Section A"][..], paragraphs].concat())
+}
+fn paragraph_docx(paragraphs: &[&str]) -> Result<Vec<u8>> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut bytes);
     zip.start_file(
@@ -641,8 +645,6 @@ fn textbook_docx_with_paragraphs(paragraphs: &[&str]) -> Result<Vec<u8>> {
     let document = format!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <w:body>
-        <w:p><w:r><w:t>课文跟读</w:t></w:r></w:p>
-        <w:p><w:r><w:t>Section A</w:t></w:r></w:p>
         {paragraphs}
         </w:body></w:document>"#
     );

@@ -36,6 +36,7 @@ impl RemovalWizard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::window_shape::install(window);
         let removing = Arc::new(AtomicBool::new(false));
         let busy = removing.clone();
         window.on_window_should_close(cx, move |_, _| !busy.load(Ordering::Relaxed));

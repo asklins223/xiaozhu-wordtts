@@ -3,15 +3,14 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, PathPromptOptions, Window};
 use uuid::Uuid;
-use wordtts_protocol::{ExtensionItem, Job, RecordingImport, RecordingPhase, Stage};
+use wordtts_protocol::{Job, RecordingImport, RecordingPhase, Stage};
 
 use crate::{Desktop, Notice, NoticeKind, Overlay};
-
-pub(crate) const CHECKING_AUDIO_MODEL: &str = "正在检查语音识别模型";
 
 pub(crate) struct AudioImport {
     job: Uuid,
     version: u64,
+    selection: Option<wordtts_protocol::RecordingSelection>,
     operation: Uuid,
     batch: Option<Uuid>,
     pending_paths: Option<Vec<PathBuf>>,
@@ -22,8 +21,7 @@ pub(crate) struct AudioImport {
 }
 
 pub(crate) enum AudioImportStep {
-    CheckingModel,
-    NeedsModel(ExtensionItem),
+    NeedsModel,
     ChoosingFiles,
     Sending,
     Processing(RecordingImport),
@@ -52,7 +50,7 @@ impl Desktop {
     }
 
     fn begin_audio_import(&mut self, paths: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
-        let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
+        let (Some(_), Some(job)) = (self.client.as_ref(), self.job.as_ref()) else {
             return;
         };
         if self.busy.is_some() {
@@ -78,66 +76,32 @@ impl Desktop {
         let next = AudioImport {
             job: job.id,
             version: job.version,
+            selection: job.manuscript.review.is_none().then(|| {
+                wordtts_protocol::RecordingSelection::from_segments(&job.manuscript.segments)
+            }),
             operation,
             batch: None,
-            pending_paths: paths,
+            pending_paths: None,
             source_label: None,
             target_count,
             started: Instant::now(),
-            step: AudioImportStep::CheckingModel,
+            step: AudioImportStep::ChoosingFiles,
         };
-        let keep_sheet = self.overlay == Some(Overlay::AudioImport);
         self.close_recording_review(cx);
         self.audio_import_state = Some(next);
         self.error = None;
-        self.busy = Some(CHECKING_AUDIO_MODEL);
-        Self::request(
-            cx,
-            move || client.extensions(),
-            move |this, result, cx| {
-                if this.current_audio_import(operation).is_none() {
-                    return;
-                }
-                let status = match result {
-                    Ok(status) => status,
-                    Err(error) => {
-                        eprintln!("检查录音识别模型失败：{error:#}");
-                        this.fail_audio_import(
-                            "无法检查语音识别模型，请重试。".into(),
-                            AudioImportRetry::Start,
-                        );
-                        return;
-                    }
-                };
-                let model = status.asr.clone();
-                this.extension_settings.observe_audio_model(status);
-                let Some(state) = this.current_audio_import(operation) else {
-                    return;
-                };
-                if !model.installed {
-                    state.step = AudioImportStep::NeedsModel(model);
-                    this.busy = None;
-                    this.overlay = Some(Overlay::AudioImport);
-                    this.focus_after_render = Some("audio-model-settings");
-                    return;
-                }
-                let paths = state.pending_paths.take();
-                if let Some(paths) = paths {
-                    this.upload_audio_files(operation, paths, cx);
-                } else {
-                    this.choose_audio_files(operation, cx);
-                }
-            },
-        );
-        if !keep_sheet {
-            self.overlay = None;
+        // 先让后端按文件名匹配。只有无法直接关联的录音才需要识别模型。
+        if let Some(paths) = paths {
+            self.upload_audio_files(operation, paths, cx);
+        } else {
+            self.choose_audio_files(operation, cx);
         }
         cx.notify();
     }
 
     pub(crate) fn audio_model_settings_requested(&self) -> bool {
         self.audio_import_state.as_ref().is_some_and(|state| {
-            matches!(&state.step, AudioImportStep::NeedsModel(_))
+            matches!(&state.step, AudioImportStep::NeedsModel)
                 && self
                     .job
                     .as_ref()
@@ -167,7 +131,13 @@ impl Desktop {
         };
         match retry {
             AudioImportRetry::Start => {
-                let paths = state.pending_paths.take();
+                let paths = if matches!(self.overlay, Some(Overlay::Settings))
+                    && matches!(state.step, AudioImportStep::NeedsModel)
+                {
+                    state.pending_paths.take()
+                } else {
+                    None
+                };
                 self.begin_audio_import(paths, cx);
             }
             AudioImportRetry::Progress => {
@@ -239,13 +209,15 @@ impl Desktop {
             _ => Some(format!("{} 个音频来源", paths.len())),
         };
         state.step = AudioImportStep::Sending;
+        state.pending_paths = Some(paths.clone());
         let (job, version) = (state.job, state.version);
+        let selection = state.selection.clone();
         self.overlay = Some(Overlay::AudioImport);
         self.busy = Some("正在导入音频");
         let worker = client.clone();
         Self::request(
             cx,
-            move || worker.start_audio_import(job, version, &paths),
+            move || worker.start_audio_import(job, version, selection.as_ref(), &paths),
             move |this, result, cx| {
                 let Some(state) = this.current_audio_import(operation) else {
                     if let Ok(progress) = result {
@@ -309,6 +281,13 @@ impl Desktop {
                     Ok(progress) => {
                         let phase = progress.phase;
                         if let Some(state) = this.current_audio_import(operation) {
+                            if progress.needs_asr && phase == RecordingPhase::Failed {
+                                state.step = AudioImportStep::NeedsModel;
+                                this.busy = None;
+                                this.focus_after_render = Some("audio-model-settings");
+                                cx.notify();
+                                return;
+                            }
                             if matches!(&state.step, AudioImportStep::Processing(current) if current == &progress) && phase.is_processing() {
                                 this.poll_recording_import(id, operation, batch, cx);
                                 return;
@@ -480,9 +459,6 @@ impl Desktop {
         let Some(state) = self.audio_import_state.take() else {
             return;
         };
-        if self.busy == Some(CHECKING_AUDIO_MODEL) {
-            self.busy = None;
-        }
         if let (Some(client), Some(batch)) = (self.client.clone(), state.batch) {
             Self::request(
                 cx,

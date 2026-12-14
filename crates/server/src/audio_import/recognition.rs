@@ -17,14 +17,21 @@ const CONTEXT_SECONDS: f64 = 18.0;
 const CONTEXT_GAP_SECONDS: f64 = 1.6;
 const OPENING_SECONDS: f64 = 12.0;
 
+#[derive(Debug)]
+pub(super) struct MissingModel;
+impl std::fmt::Display for MissingModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("语音识别模型不可用，请在设置的「扩展资源」中下载模型")
+    }
+}
+
 pub(super) struct Recognizer {
     inner: OfflineRecognizer,
 }
 
 impl Recognizer {
     pub fn load(root: &Path) -> Result<Self> {
-        let directory = model::installed_path(root)
-            .context("语音识别模型不可用，请在设置的「扩展资源」中下载模型")?;
+        let directory = model::installed_path(root).context(MissingModel)?;
         let path = |name| {
             directory
                 .join(name)

@@ -50,6 +50,13 @@ pub(crate) struct WorkflowUi {
 }
 
 impl WorkflowUi {
+    pub(crate) fn set_plan_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    pub(crate) fn reset_plan(&mut self) {
+        self.plan = Default::default();
+    }
     fn pending(&self) -> bool {
         self.choices
             .iter()
@@ -288,13 +295,17 @@ impl Desktop {
         Some(control)
     }
 
-    pub(crate) fn start_workflow(&mut self, goal: AutomationGoal, cx: &mut Context<Self>) {
-        self.overlay = Some(Overlay::Automation);
-        self.workflow.show_input_draft = false;
-        self.workflow.review = Default::default();
+    pub(crate) fn assist_entry(&mut self, cx: &mut Context<Self>) {
+        self.persist_input_choice(
+            match self.system_input.kind {
+                EntryKind::Textbook => "textbook:configuration",
+                EntryKind::Paper => "paper:configuration",
+            },
+            cx,
+        );
         self.workflow.plan = Default::default();
-        self.load_plan(goal, cx);
-        self.focus_workflow_menu();
+        self.workflow.plan.goal = Some(AutomationGoal::Platform);
+        self.return_to_plan(cx);
     }
 
     pub(crate) fn return_to_plan(&mut self, cx: &mut Context<Self>) {
@@ -312,14 +323,20 @@ impl Desktop {
     }
 
     pub(crate) fn return_from_reading(&mut self, cx: &mut Context<Self>) {
+        let returning = self.workflow.plan.editing_voices;
+        if !returning {
+            self.workflow.plan = Default::default();
+            self.workflow.plan.goal = Some(AutomationGoal::Audio);
+        }
+        // 正在编辑的音色先落盘，建议和计划才能引用相同的任务版本。
         if self.voice_ui.dirty && self.adjustments.is_none() {
+            self.overlay = Some(Overlay::Automation);
+            self.workflow.plan.ready = None;
+            self.workflow.plan.editing_voices = false;
             self.save_reading_settings(cx);
+            return;
         }
-        if self.workflow.plan.editing_voices {
-            self.return_to_plan(cx);
-        } else {
-            self.start_workflow(AutomationGoal::Audio, cx);
-        }
+        self.return_to_plan(cx);
     }
 
     fn execute_plan(&mut self, cx: &mut Context<Self>) {

@@ -271,6 +271,9 @@ impl Store {
             states.insert(id, status);
         }
         drop(states);
+        if let Err(error) = crate::speech::composite::submit::upgrade_pending(&store) {
+            eprintln!("讯飞旧记录无法升级，保留原文件并暂停提交 {error:#}");
+        }
         crate::automation::workflow::recover(&store)?;
         Ok(store)
     }

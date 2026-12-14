@@ -3,12 +3,12 @@ use std::io;
 use std::path::Path;
 
 use gpui::{Context, Div, Window, div, prelude::*, px};
-use wordtts_protocol::data_dir;
+use wordtts_protocol::{Stage, data_dir};
 
+use crate::Desktop;
 use crate::components::material::{Surface, surface};
 use crate::components::workflow_orb::{POPOVER_BOTTOM, anchor_right};
 use crate::components::{Palette, Tone, caption, title};
-use crate::{Desktop, Overlay};
 
 // Increment this when a later workflow release needs a new introduction.
 const WELCOME_MARKER: &str = "workflow-intro-v1.seen";
@@ -43,7 +43,10 @@ impl Desktop {
             && self.document_import.is_none()
             && self.audio_import_state.is_none()
             && self.file_drop.is_none()
-            && self.job.as_ref().is_none_or(|job| !job.archived)
+            && self
+                .job
+                .as_ref()
+                .is_some_and(|job| !job.archived && job.stage == Stage::Draft)
     }
 
     pub(crate) fn begin_workflow_welcome(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -93,31 +96,10 @@ impl Desktop {
         if !self.workflow_welcome_visible() {
             return None;
         }
-        let has_document = self.job.is_some();
-        let through = self.control(
-            "workflow-welcome-continue",
-            if has_document {
-                "查看执行计划"
-            } else {
-                "选择文稿"
-            },
-            Tone::Primary,
-            true,
-            palette,
-            cx,
-            move |this, window, cx| {
-                this.dismiss_workflow_welcome(cx);
-                if has_document {
-                    this.present(Overlay::Automation, window, cx);
-                } else {
-                    this.show_files(window, cx);
-                }
-            },
-        );
         let close = self.control(
             "workflow-welcome-dismiss",
             "知道了",
-            Tone::Quiet,
+            Tone::Secondary,
             true,
             palette,
             cx,
@@ -139,23 +121,12 @@ impl Desktop {
                         .flex_col()
                         .gap(px(7.))
                         .p(px(12.))
-                        .child(title("先看执行计划", 15.))
+                        .child(title("随时使用智能辅助", 15.))
                         .child(caption(
-                            if has_document {
-                                "生成前先核对段落、计费批次和录入目标。可随时点小球查看进度。"
-                            } else {
-                                "导入文稿后，打开执行计划查看待生成的段落和录入目标。"
-                            },
+                            "可直接调整朗读设置或导入已有音频。需要建议时，点右下角的小球。",
                             palette.muted,
                         ))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(4.))
-                                .child(close.h(px(30.)))
-                                .child(through.h(px(30.))),
-                        ),
+                        .child(div().flex().justify_end().child(close.h(px(30.)))),
                 ),
         )
     }

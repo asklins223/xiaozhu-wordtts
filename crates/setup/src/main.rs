@@ -90,6 +90,7 @@ struct Wizard {
 
 impl Wizard {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window_shape::install(window);
         let (options, error) = match platform::load() {
             Ok(options) => (Some(options), None),
             Err(error) => (None, Some(format!("{error:#}"))),

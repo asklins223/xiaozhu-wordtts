@@ -334,6 +334,9 @@ impl Client {
         self.post(&format!("/jobs/{id}/workflow/speech-check"), request)
     }
 
+    pub fn generate(&self, id: Uuid, request: &wordtts_protocol::GenerateRequest) -> Result<Job> {
+        self.post(&format!("/jobs/{id}/generate"), request)
+    }
     pub fn save_voice_settings(&self, id: Uuid, request: &VoiceSettingsRequest) -> Result<Job> {
         let (url, authorization) = self.target(&format!("/jobs/{id}/voice-settings"));
         let response = self
@@ -370,6 +373,7 @@ impl Client {
         &self,
         id: Uuid,
         expected_version: u64,
+        selection: Option<&wordtts_protocol::RecordingSelection>,
         paths: &[PathBuf],
     ) -> Result<RecordingImport> {
         let files = crate::local::collect_audio_files(paths)?;
@@ -413,10 +417,14 @@ impl Client {
             archive = temporary.reopen()?;
         }
         let (url, authorization) = self.target(&format!("/jobs/{id}/audio-import"));
-        let response = self
+        let mut request = self
             .agent
             .post(url)
-            .query("expected_version", &expected_version.to_string())
+            .query("expected_version", &expected_version.to_string());
+        if let Some(selection) = selection {
+            request = request.query("selection", selection.as_str());
+        }
+        let response = request
             .header(header::AUTHORIZATION, authorization)
             .header(header::CONTENT_TYPE, "application/zip")
             .send(archive)

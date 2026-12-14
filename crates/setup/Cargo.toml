@@ -14,10 +14,12 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 xz2 = { version = "0.1.7", features = ["static"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 roxmltree = "0.21"
 semver = "1"
 tempfile = "3"
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader"] }
 winreg = "0.56"
 xz2 = { version = "0.1.7", features = ["static"] }
 

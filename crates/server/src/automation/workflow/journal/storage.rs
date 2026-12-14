@@ -163,7 +163,48 @@ impl Journal {
             }
             Err(error) => return Err(error.into()),
         };
-        let journal: Self = serde_json::from_slice(&bytes).context("自动执行记录格式错误")?;
+        let journal: Self = match serde_json::from_slice(&bytes) {
+            Ok(current) => current,
+            Err(error) => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Legacy {
+                    schema_version: u32,
+                    state: AutomationState,
+                    events: Vec<serde_json::Value>,
+                }
+                let Ok(mut old) = serde_json::from_slice::<Legacy>(&bytes) else {
+                    return Err(error).context("自动执行记录格式错误");
+                };
+                ensure!(old.schema_version == 1, "自动执行记录版本不受支持");
+                for event in &mut old.events {
+                    if event["event"] == "started" {
+                        event["plan_id"] = "".into();
+                        event["submission"] =
+                            serde_json::to_value(wordtts_protocol::SubmissionPolicy::default())?;
+                        event["intent"] =
+                            serde_json::to_value(wordtts_protocol::GenerationIntent::default())?;
+                    }
+                }
+                let events = old
+                    .events
+                    .into_iter()
+                    .map(serde_json::from_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let backup = store.job_dir(id).join("automation-v1.backup.json");
+                if !backup.try_exists()? {
+                    write_bytes(&backup, &bytes)?;
+                }
+                Self {
+                    state: old.state,
+                    recent: Records {
+                        events,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }
+        };
         ensure!(
             journal.schema_version == VERSION,
             "自动执行记录版本不受支持"

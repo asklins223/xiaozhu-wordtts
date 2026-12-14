@@ -52,6 +52,15 @@ fn publish(
         }
         fs::rename(encoded, &destination).map_err(ServiceError::internal)?;
         moved_to = Some(destination);
+        // 匹配和编码全部成功后，选段和音频随同一版本一起发布。
+        for (to, from) in latest
+            .manuscript
+            .segments
+            .iter_mut()
+            .zip(&job.manuscript.segments)
+        {
+            to.included = from.included;
+        }
         latest.audio = clips;
         latest.approval = None;
         latest.stage = Stage::Ready;

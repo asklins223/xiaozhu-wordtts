@@ -91,3 +91,19 @@ class DataTests(unittest.TestCase):
     def test_less_consistent_predictions_cannot_hide_behind_abstentions(self):
         with self.assertRaisesRegex(ValueError, "consistent"):
             compare(self.report(disagree=True), [self.report(None)])
+
+    def test_only_repeated_synthetic_inputs_are_excluded(self):
+        from train import audit_rows
+        original = dict(id="a", task="voice", evidence="speaker", expected="m",
+                        options=[dict(id="m", label="男声"), dict(id="f", label="女声")],
+                        source="synthetic_contrast")
+        other = dict(original, id="b", expected="2",
+                     options=[dict(id="1", label="女声"), dict(id="2", label="男声")])
+        real = dict(original, id="c", source="manual_choice")
+        rows, removed = audit_rows([original, other, real], [])
+        self.assertEqual(rows, [original, real])
+        self.assertEqual(removed, {"b": "a"})
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            audit_rows([original, dict(other, expected=None)], [])
+        with self.assertRaisesRegex(ValueError, "validation"):
+            audit_rows([original], [other])

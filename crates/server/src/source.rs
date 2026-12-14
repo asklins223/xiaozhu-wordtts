@@ -79,9 +79,19 @@ pub(super) fn parse_with_progress(
             });
             let title = title.map_or(fallback_title, |p| p.text.as_str()).to_owned();
             report(DocumentPhase::Analyzing);
-            let mut review = exam::parse(&document, &title, &mut segments)?;
-            if review.is_none() {
-                review = textbook::parse(&document.paragraphs, &title, &mut segments)?;
+            let mut review = exam::parse(&document, &title, &mut segments)
+                .and_then(|review| match review {
+                    Some(review) => Ok(Some(review)),
+                    None => textbook::parse(&document.paragraphs, &title, &mut segments),
+                })
+                .unwrap_or_else(|err| {
+                    eprintln!("文稿结构解析失败，按段落读取 {err:#}");
+                    None
+                });
+            if segments.items.is_empty()
+                && review.as_ref().is_some_and(|r| r.kind != ReviewKind::Paper)
+            {
+                review = None;
             }
             if let Some(review) = &mut review {
                 review
@@ -124,14 +134,19 @@ pub(super) fn parse_with_progress(
                     }
                 };
             } else {
-                anyhow::bail!("未识别到任何题型内容");
+                segments = Segments::default();
+                for p in &document.paragraphs {
+                    segments.append_named(
+                        &p.text,
+                        format!("第 {} 段", p.number),
+                        SegmentKind::Text,
+                        None,
+                    )?;
+                }
             }
             (title, review)
         }
-        SourceFormat::Xlsx => (
-            fallback_title.to_owned(),
-            Some(read_xlsx(path, &mut segments)?),
-        ),
+        SourceFormat::Xlsx => (fallback_title.to_owned(), read_xlsx(path, &mut segments)?),
     };
     ensure!(
         review
@@ -147,8 +162,10 @@ pub(super) fn parse_with_progress(
         segments: segments.items,
         review,
     };
-    speakers::populate(&mut manuscript);
-    speakers::correct_textbook_speakers(&mut manuscript);
+    if manuscript.review.is_some() {
+        speakers::populate(&mut manuscript);
+        speakers::correct_textbook_speakers(&mut manuscript);
+    }
     Ok(ParsedSource {
         manuscript,
         images,
@@ -323,7 +340,7 @@ fn is_heading(label: &str) -> bool {
         || label.starts_with("标题 ")
 }
 
-fn read_xlsx(path: &Path, segments: &mut Segments) -> Result<ManuscriptReview> {
+fn read_xlsx(path: &Path, segments: &mut Segments) -> Result<Option<ManuscriptReview>> {
     check_xlsx_size(path)?;
     let mut workbook: Xlsx<_> = open_workbook(path).context("无法读取 XLSX 文件")?;
     let mut layouts = sheet::read_layouts(path).context("无法读取工作表原始布局")?;
@@ -460,11 +477,30 @@ fn read_xlsx(path: &Path, segments: &mut Segments) -> Result<ManuscriptReview> {
         }
         sheets.push(layout);
     }
-    ensure!(recognized, "表格需要「单词名称」或「例句」列");
+    if !recognized {
+        *segments = Segments::default();
+        for name in workbook.sheet_names().to_vec() {
+            let range = workbook.worksheet_range(&name).context("无法读取工作表")?;
+            let (r, c) = range.start().unwrap_or_default();
+            for (y, x, cell) in range.used_cells() {
+                segments.append_named(
+                    &cell.to_string(),
+                    format!(
+                        "{name} · 第 {} 行第 {} 列",
+                        r as usize + y + 1,
+                        c as usize + x + 1
+                    ),
+                    SegmentKind::Text,
+                    None,
+                )?;
+            }
+        }
+        return Ok(None);
+    }
     let mut review = ManuscriptReview::new(ReviewKind::Vocabulary, groups);
     review.rows = rows;
     review.sheets = sheets;
-    Ok(review)
+    Ok(Some(review))
 }
 
 fn vocabulary_columns(row: &[calamine::Data]) -> Option<(Option<usize>, Option<usize>)> {

@@ -60,14 +60,6 @@ impl ExtensionSettings {
         }
     }
 
-    pub(crate) fn observe_audio_model(&mut self, status: ExtensionsStatus) {
-        if let Some(current) = &mut self.status {
-            current.asr = status.asr;
-        } else {
-            self.status = Some(status);
-        }
-    }
-
     fn apply_status(&mut self, mut status: ExtensionsStatus, request_revision: u64) {
         // 资源查询可以与导入并行。保留查询期间刚确认写入的模型。
         if request_revision != self.model_revision

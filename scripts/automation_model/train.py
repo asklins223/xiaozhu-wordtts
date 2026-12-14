@@ -49,6 +49,40 @@ def load_cases(server, data, tokenizer, contract):
     return cases
 
 
+def audit_rows(training, validation):
+    """Match what the renderer can distinguish, ignoring candidate IDs and ordering."""
+    seen, synthetic, keep, skipped = {}, {}, [], {}
+    ids = set()
+    for split, rows in (("train", training), ("valid", validation)):
+        for row in rows:
+            name = row["id"]
+            if not name.strip() or name in ids:
+                raise ValueError(f"Invalid or repeated example ID: {name}")
+            ids.add(name)
+            choices = {item["id"]: item["label"].replace("<", "＜") for item in row["options"]}
+            if len(choices) != len(row["options"]) or len(set(choices.values())) != len(choices):
+                raise ValueError(f"Indistinguishable candidates: {name}")
+            expected = row["expected"]
+            if expected is not None and expected not in choices:
+                raise ValueError(f"Missing answer: {name}")
+            answer = choices.get(expected)
+            key = (row["task"], row["evidence"].strip().replace("<", "＜"), tuple(sorted(choices.values())))
+            previous, prior, origin = seen.setdefault(key, (name, answer, split))
+            if origin != split:
+                raise ValueError(f"Training evidence appears in validation: {previous}, {name}")
+            if prior != answer:
+                raise ValueError(f"Conflicting answers: {previous}, {name}")
+            if split != "train":
+                continue
+            if row.get("source") in {"constructed_structure", "constructed_scope", "synthetic_contrast"}:
+                first = synthetic.setdefault(key, name)
+                if first != name:
+                    skipped[name] = first
+                    continue
+            keep.append(row)
+    return keep, skipped
+
+
 def sample_weight(row):
     if row["task"] == "paper_category":
         if row["expected"] is None:
@@ -112,14 +146,21 @@ def log_probs(weight, hidden, logits, indices):
     return scores - mx.logsumexp(scores, axis=-1, keepdims=True)
 
 
-def objective(weight, blocks, penalty):
+def objective(weight, blocks, penalty, margin=0.0):
     import mlx.core as mx
 
     total = 0.0
     views = 0.0
     for hidden, logits, indices, expected, importance, _ in blocks:
         log_probabilities = log_probs(weight, hidden, logits, indices)
-        nll = -mx.take_along_axis(log_probabilities, expected[..., None], axis=-1).sum(axis=(1, 2))
+        target = mx.take_along_axis(log_probabilities, expected[..., None], axis=-1)
+        if margin:
+            # Lower the target logit during training only. The abstain token
+            # receives the same margin as any other independently labelled answer.
+            mask = mx.arange(log_probabilities.shape[-1]) == expected[..., None]
+            shifted = log_probabilities - mask.astype(mx.float32) * margin
+            target = target - margin - mx.logsumexp(shifted, axis=-1, keepdims=True)
+        nll = -target.sum(axis=(1, 2))
         probabilities = mx.exp(log_probabilities)
         mean_log = mx.log(mx.maximum(probabilities.mean(axis=1, keepdims=True), 1e-9))
         disagreement = (probabilities * (log_probabilities - mean_log)).sum(axis=(1, 2))
@@ -170,7 +211,7 @@ def no_regression(metrics, baseline):
     return True
 
 
-def fit(training, validation, valid_rows, token_count, hidden_size, steps):
+def fit(training, validation, valid_rows, token_count, hidden_size, steps, margin=0.0):
     import mlx.core as mx
     import mlx.optimizers as optim
 
@@ -179,7 +220,7 @@ def fit(training, validation, valid_rows, token_count, hidden_size, steps):
     reports["base"]["validation_objective"] = float(objective(start, validation, 0.0))
     best = (reports["base"]["score"], -reports["base"]["validation_objective"])
     winner = ("base", start)
-    checkpoints = set(CHECKPOINTS) | {steps}
+    checkpoints = set(CHECKPOINTS) | set(range(400, steps, 400)) | {steps}
     for penalty in PENALTIES:
         weight = start
         optimizer = optim.Adam(learning_rate=LEARNING_RATE)
@@ -187,7 +228,7 @@ def fit(training, validation, valid_rows, token_count, hidden_size, steps):
 
         @mx.compile
         def gradient(value):
-            return mx.value_and_grad(lambda w: objective(w, training, penalty))(value)
+            return mx.value_and_grad(lambda w: objective(w, training, penalty, margin))(value)
 
         for step in range(1, steps + 1):
             loss, derivative = gradient(weight)
@@ -240,6 +281,11 @@ def train(args):
             raise ValueError(f"{path.name} does not match its manifest")
         if split != "test":
             dataset[split] = path.read_bytes()
+    training_rows, skipped = audit_rows(jsonl(dataset["train"]), jsonl(dataset["valid"]))
+    if skipped:
+        print(f"Excluded {len(skipped)} duplicate synthetic examples", flush=True)
+        dataset["train"] = b"".join((json.dumps(row, ensure_ascii=False) + "\n").encode()
+                                    for row in training_rows)
     mx.set_default_device(mx.gpu)
     mx.set_cache_limit(512 * 1024 * 1024)
     model, tokenizer = load(str(args.base), trust_remote_code=False)
@@ -265,7 +311,7 @@ def train(args):
     indices = {id: index for index, id in enumerate(ids)}
     training = feature_blocks(features["train"], rows["train"], indices, training=True)
     validation = feature_blocks(features["valid"], rows["valid"], indices, training=False)
-    weight, validation_report = fit(training, validation, rows["valid"], len(ids), hidden_size, args.steps)
+    weight, validation_report = fit(training, validation, rows["valid"], len(ids), hidden_size, args.steps, args.margin)
     ids, weights = extend_head(ids, weight / np.sqrt(hidden_size), args.frozen_head)
     args.output.mkdir()
     mx.save_safetensors(str(args.output / "answer-head.safetensors"), {
@@ -279,6 +325,9 @@ def train(args):
         "trainer": file_digest(Path(__file__)),
         "packages": {name: version(name) for name in ("mlx", "mlx-lm", "numpy", "transformers")},
         "steps": args.steps,
+        "margin": args.margin,
+        "excluded_synthetic_duplicates": skipped,
+        "effective_training_rows": len(training_rows),
         "frozen_head": file_digest(args.frozen_head) if args.frozen_head else None,
         "learning_rate": LEARNING_RATE,
         "l2_penalties": PENALTIES,
@@ -296,7 +345,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path, help="New directory for the answer head and training provenance")
     parser.add_argument("--frozen-head", type=Path, help="Existing output rows for tasks with disjoint answer tokens")
     parser.add_argument("--steps", type=int, default=400)
+    parser.add_argument("--margin", type=float, default=0.0,
+                        help="Training-only target logit penalty, including the abstain class")
     args = parser.parse_args()
+    if not 0 <= args.margin <= 5:
+        parser.error("margin must be between 0 and 5")
     if args.steps <= 0:
         parser.error("steps must be positive")
     try:

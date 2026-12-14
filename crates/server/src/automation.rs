@@ -346,14 +346,19 @@ fn extract_volume(text: &str) -> Option<String> {
 }
 
 fn extract_unit(text: &str) -> Option<String> {
+    if paper_scope::spans_units(text) {
+        return None;
+    }
     static UNIT: OnceLock<Regex> = OnceLock::new();
     let regex = UNIT.get_or_init(|| {
-        Regex::new(r"(?i)(?:unit|u|g[789]\s*[-－])\s*([0-9]{1,2})(?:[^0-9]|$)").unwrap()
+        Regex::new(r"(?i)(?-u:\b)(?:unit|u|starter|g[789]\s*[-－])\s*([0-9]{1,2})(?-u:\b)").unwrap()
     });
-    regex
-        .captures(text)
-        .and_then(|captures| captures.get(1))
-        .map(|value| value.as_str().to_owned())
+    unique_value(
+        regex
+            .captures_iter(text)
+            .filter_map(|captures| captures.get(1)?.as_str().parse::<u8>().ok()),
+    )
+    .map(|unit| unit.to_string())
 }
 
 fn extract_year(text: &str) -> Option<&str> {
@@ -426,6 +431,25 @@ mod tests {
             .iter()
             .find(|fact| fact.key == key)
             .map(|fact| (fact.value.as_str(), fact.confidence))
+    }
+
+    #[test]
+    fn starter_and_unit_ranges_keep_their_real_scope() {
+        let title = "佛山七上Starter 1";
+        let assessment = assess(&job(
+            title,
+            "佛山七上Starter 1.docx",
+            Some(ManuscriptReview::new(ReviewKind::Paper, Vec::new())),
+        ));
+        assert_eq!(fact_value(&assessment, "entry.unit"), Some(("1", 90)));
+        assert_eq!(
+            fact_value(&assessment, "entry.paper_type"),
+            Some(("单元测试题", 95))
+        );
+        assert_eq!(extract_unit("武汉新题型-U5-1.docx U5"), Some("5".into()));
+        for ambiguous in ["U5-U6", "Us1-4.docx Unit 1", "U3.docx Unit 4", "Menu2"] {
+            assert_eq!(extract_unit(ambiguous), None);
+        }
     }
 
     #[test]

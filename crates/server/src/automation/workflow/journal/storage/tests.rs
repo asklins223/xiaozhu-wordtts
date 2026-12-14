@@ -222,3 +222,23 @@ fn a_missing_or_incompatible_head_cannot_reset_existing_history() -> Result<()> 
     assert_eq!(Journal::load(&store, id)?.event_count(), PAGE_EVENTS);
     Ok(())
 }
+
+#[test]
+fn loads_v1_manual_history_without_losing_events() -> Result<()> {
+    let (_dir, store, id) = setup()?;
+    let path = store.job_dir(id).join(FILE);
+    write_json(
+        &path,
+        &json!({"schema_version":1,"state":AutomationState::default(),"events":[configuration()]}),
+    )?;
+    let old = fs::read(&path)?;
+    let mut j = Journal::load(&store, id)?;
+    assert_eq!(j.event_count(), 1);
+    j.save(&store, id)?;
+    assert_eq!(
+        fs::read(store.job_dir(id).join("automation-v1.backup.json"))?,
+        old
+    );
+    assert_eq!(Journal::load(&store, id)?.event_count(), 1);
+    Ok(())
+}

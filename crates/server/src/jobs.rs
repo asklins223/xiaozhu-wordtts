@@ -131,7 +131,9 @@ pub(crate) fn preview(
         voices
     };
     let mut settings = request.settings;
-    crate::source::speakers::populate(&mut job.manuscript);
+    if job.manuscript.review.is_some() {
+        crate::source::speakers::populate(&mut job.manuscript);
+    }
     keep_document_roles(&job, &mut settings);
     let mut required_slots = HashSet::new();
     let mut snapshot = Vec::<Voice>::new();
@@ -270,7 +272,9 @@ pub fn save_voice_settings(
             return Err(ServiceError::conflict("请先停止生成再修改朗读设置"));
         }
         let mut settings = request.settings;
-        crate::source::speakers::populate(&mut job.manuscript);
+        if job.manuscript.review.is_some() {
+            crate::source::speakers::populate(&mut job.manuscript);
+        }
         keep_document_roles(job, &mut settings);
         if job.settings != settings {
             job.settings = settings;
@@ -359,6 +363,11 @@ pub(crate) fn planned_batches(store: &Store, job: &Job, resume: bool) -> Result<
     composite::submit::new_batches(&store.root, job.id, job.generation, &works)
 }
 
+pub(crate) fn previous_works(store: &Store, job: &Job) -> Result<Vec<composite::plan::Work>> {
+    let seeded = reuse::seeded(&store.generation_dir(job))?;
+    let completed = job.audio.iter().map(|clip| clip.segment_id).collect();
+    planned_works(job, &seeded, &completed)
+}
 fn planned_works(
     job: &Job,
     seeded: &HashSet<u32>,

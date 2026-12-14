@@ -233,6 +233,13 @@ impl Desktop {
         let idle = self.busy.is_none();
         let can_start = issues.is_empty()
             && (is_textbook || self.system_input.paper_setup.templates.has_data());
+        // 已确认音频且没有在执行的录入任务时，两个入口使用同一个表单和提交动作。
+        let direct = self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.stage == Stage::Accepted)
+            && self.system_input.state.is_none();
+        let return_only = self.workflow.show_input_draft && !direct;
         let (action_label, action_enabled) = if !idle {
             ("正在准备…", false)
         } else if editing {
@@ -241,13 +248,34 @@ impl Desktop {
             ("同步教材目录", !catalog_busy)
         } else if locate_issue {
             ("定位待填项", !catalog_busy)
-        } else if self.workflow.show_input_draft {
+        } else if return_only {
             ("返回执行计划", can_start && !catalog_busy)
         } else if self.system_input.paper_edit_version.is_some() {
             ("保存并录入", can_start && !catalog_busy)
         } else {
             ("开始录入", can_start && !catalog_busy)
         };
+        let assist = (!editing
+            && picker.is_none()
+            && !return_only
+            && self.system_input.paper_edit_version.is_none())
+        .then(|| {
+            self.control(
+                "input-assist",
+                if self.workflow.show_input_draft {
+                    "返回执行计划"
+                } else {
+                    "智能辅助"
+                },
+                Tone::Secondary,
+                idle && !catalog_busy && !self.workflow.active(),
+                palette,
+                cx,
+                |this, _, cx| {
+                    this.assist_entry(cx);
+                },
+            )
+        });
         let footer_action = self
             .control(
                 "system-input-start",
@@ -267,16 +295,8 @@ impl Desktop {
                         } else if let Some(field) = field {
                             this.locate_paper_issue(field, window, cx);
                         }
-                    } else if this.workflow.show_input_draft {
-                        this.persist_input_choice(
-                            if is_textbook {
-                                "textbook:configuration"
-                            } else {
-                                "paper:configuration"
-                            },
-                            cx,
-                        );
-                        this.return_to_plan(cx);
+                    } else if return_only {
+                        this.assist_entry(cx);
                     } else {
                         this.start_system_input(cx);
                     }
@@ -357,7 +377,8 @@ impl Desktop {
                             .child(caption(format!("乐学 · {totals}"), palette.muted).flex_none()),
                     )
                     .children(sync)
-                    .children(import),
+                    .children(import)
+                    .children(assist),
             )
             .child(content)
             .children(error.map(|error| caption(error, palette.error).flex_none()))

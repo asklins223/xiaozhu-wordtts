@@ -40,7 +40,11 @@ impl Desktop {
     pub(crate) fn begin_plan(&mut self, cx: &mut Context<Self>) {
         self.workflow.plan = Default::default();
         self.workflow.review = review::Picker::default();
-        let goal = self.workflow_resume_goal().unwrap_or(AutomationGoal::Audio);
+        let goal = if self.review.entry_open {
+            AutomationGoal::Platform
+        } else {
+            self.workflow_resume_goal().unwrap_or(AutomationGoal::Audio)
+        };
         self.load_plan(goal, cx);
     }
 
@@ -450,6 +454,9 @@ impl Desktop {
             .pt(px(17.))
             .pb(px(18.))
             .child(self.plan_heading(goal, p, cx));
+        if self.busy == Some("正在保存音色") {
+            return panel.child(caption("正在保存音色…", p.muted).pt(px(14.)));
+        }
         if self.workflow.command {
             return panel.child(caption("正在确认执行范围…", p.muted).pt(px(14.)));
         }
@@ -482,7 +489,55 @@ impl Desktop {
                     .items_center()
                     .gap(px(14.))
                     .pt(px(28.))
-                    .child(message),
+                    .child(message)
+                    .children(
+                        (self.workflow.plan.loading.is_none() && !self.workflow.active()).then(
+                            || {
+                                let entry =
+                                    matches!(self.visible_stage(), Stage::Ready | Stage::Accepted);
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(self.control(
+                                        "plan-retry",
+                                        "重试",
+                                        Tone::Quiet,
+                                        true,
+                                        p,
+                                        cx,
+                                        move |this, _, cx| this.load_plan(goal, cx),
+                                    ))
+                                    .children((!entry || self.entry_available()).then(|| {
+                                        self.control(
+                                            "plan-manual",
+                                            if entry {
+                                                "手动录入"
+                                            } else {
+                                                "手动配音"
+                                            },
+                                            Tone::Secondary,
+                                            self.busy.is_none(),
+                                            p,
+                                            cx,
+                                            move |this, window, cx| {
+                                                this.workflow.plan = Default::default();
+                                                this.workflow.error = None;
+                                                this.overlay = None;
+                                                if entry {
+                                                    this.show_system_input(cx);
+                                                } else {
+                                                    this.present(
+                                                        Overlay::ReadingSettings,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        )
+                                    }))
+                            },
+                        ),
+                    ),
             );
         };
         let animate = !self.appearance.reduced_motion

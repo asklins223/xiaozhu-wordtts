@@ -87,12 +87,6 @@ impl Desktop {
                     .items_center()
                     .pb(px(if small { 24. } else { 62. }))
                     .child(art)
-                    .child(title("文稿智能配音", if small { 30. } else { 34. }).mt(px(10.)))
-                    .child(
-                        caption("识别文稿结构，匹配角色音色，按段生成音频", p.muted)
-                            .text_size(px(15.))
-                            .mt(px(9.)),
-                    )
                     .child(
                         next.h(px(44.))
                             .px(px(27.))

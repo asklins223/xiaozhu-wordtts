@@ -171,7 +171,7 @@ fn export_collection(server: &Server) -> Result<zip::ZipArchive<Cursor<Vec<u8>>>
     Ok(zip::ZipArchive::new(Cursor::new(bytes))?)
 }
 
-fn request(job: &Job, goal: AutomationGoal) -> AutomationRunRequest {
+pub(super) fn request(job: &Job, goal: AutomationGoal) -> AutomationRunRequest {
     AutomationRunRequest {
         plan_id: None,
         submission: Default::default(),

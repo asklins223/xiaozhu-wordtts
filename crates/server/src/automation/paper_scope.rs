@@ -100,7 +100,7 @@ pub(super) fn paper_type(job: &Job) -> PaperTypeHint {
     }
 }
 
-fn spans_units(heading: &str) -> bool {
+pub(super) fn spans_units(heading: &str) -> bool {
     static UNITS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"(?ix)(?-u:\b)(?:u|unit|module)\s*(\d{1,2})\s*(?:[-–—~至到]|to)\s*(?:u|unit|module)\s*(\d{1,2})(?-u:\b)",
@@ -119,7 +119,7 @@ fn spans_units(heading: &str) -> bool {
 fn names_unit(heading: &str) -> bool {
     static UNIT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)(?-u:\b)(?:u|unit|us|units|module|modules|s|g[789]\s*-)\s*[0-9]{1,2}(?-u:\b)",
+            r"(?i)(?-u:\b)(?:u|unit|us|units|module|modules|starter|s|g[789]\s*-)\s*[0-9]{1,2}(?-u:\b)",
         )
         .unwrap()
     });

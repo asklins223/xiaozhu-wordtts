@@ -634,7 +634,9 @@ async fn delete_job(
 async fn snapshot(State(state): State<StateData>, Path(id): Path<Uuid>) -> ApiResult<Json<Job>> {
     blocking(move || {
         let mut job = state.store.read(id)?;
-        source::speakers::populate(&mut job.manuscript);
+        if job.manuscript.review.is_some() {
+            source::speakers::populate(&mut job.manuscript);
+        }
         Ok(job_response(job))
     })
     .await
@@ -654,7 +656,9 @@ async fn automation_assessment(
     blocking(move || {
         let mut job = state.store.read(id)?;
         state.store.restore_review_paragraphs(&mut job)?;
-        source::speakers::populate(&mut job.manuscript);
+        if job.manuscript.review.is_some() {
+            source::speakers::populate(&mut job.manuscript);
+        }
         Ok(Json(automation::assess(&job)))
     })
     .await
@@ -839,6 +843,7 @@ async fn generate(
 
 #[derive(Deserialize)]
 struct AudioImportQuery {
+    selection: Option<wordtts_protocol::RecordingSelection>,
     expected_version: u64,
 }
 
@@ -873,9 +878,17 @@ async fn import_audio(
         .map_err(|_| ServiceError::conflict("已有任务正在导入"))?;
     let upload = receive_audio_archive(&state.store, body, content_length).await?;
     blocking(move || {
-        let job = state.store.read(id)?;
+        let mut job = state.store.read(id)?;
         if job.version != query.expected_version {
             return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
+        }
+        if let Some(selection) = query.selection {
+            if job.manuscript.review.is_some() {
+                return Err(ServiceError::invalid("结构化文稿应按原文音频清单匹配"));
+            }
+            selection
+                .apply(&mut job.manuscript.segments)
+                .map_err(ServiceError::invalid)?;
         }
         let batch = state.recordings.start(&state.store, &job)?;
         let progress = batch.progress();
