@@ -441,6 +441,7 @@ impl Desktop {
                         if deleted && this.job.as_ref().is_some_and(|job| job.id == id) {
                             this.close_recording_review(cx);
                             this.stop_audio();
+                            this.undock_plan();
                             this.job = None;
                             this.progress = None;
                             this.selected = None;
@@ -594,6 +595,7 @@ impl Desktop {
         };
         self.close_recording_review(cx);
         self.overlay = None;
+        self.undock_plan();
         self.busy = Some(READING_DOCUMENT);
         let token = Uuid::new_v4();
         self.document_import = Some(DocumentImport {

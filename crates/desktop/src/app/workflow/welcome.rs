@@ -39,6 +39,7 @@ impl Desktop {
     fn workflow_can_show_welcome(&self) -> bool {
         self.client.is_some()
             && self.overlay.is_none()
+            && !self.plan_docked()
             && self.busy.is_none()
             && self.document_import.is_none()
             && self.audio_import_state.is_none()

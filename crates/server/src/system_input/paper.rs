@@ -1195,50 +1195,46 @@ fn card_expression(kind: &str, index: usize) -> String {
 }
 
 pub(super) fn card_number_expression(kind: &str, number: u16) -> String {
-    let title = format!(r"^(?:小题|第)\s*{number}\s*(?:题\s*)?[（(]\s*{kind}\s*[）)]$");
-    format!(
-        r#"(() => {{
-            const title = new RegExp({title:?});
-            const headings = Array.from(document.querySelectorAll('*')).filter(el =>
-                !el.children.length && !el.closest('.qBox') && title.test(el.textContent.trim())
-                && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0
-                && getComputedStyle(el).visibility !== 'hidden');
-            const cards = headings.map(heading => {{
-                const question = heading.closest('.optionBack');
-                if (question) return question;
-                for (let node = heading.parentElement; node && node !== document.body; node = node.parentElement) {{
-                    if (node.querySelector('.editor-content[contenteditable="true"]')
-                        && (node.querySelector('.answerNormal,.answerSelected') || node.textContent.includes('添加答案'))
-                        && node.querySelectorAll('input:not([type="file"])').length <= 24) return node;
-                }}
-                return null;
-            }});
-            const uniqueCards = [...new Set(cards.filter(Boolean))];
-            return uniqueCards.length === 1 ? uniqueCards[0] : null;
-        }})()"#
-    )
+    let cards = matching_cards(kind, Some(number));
+    format!("(() => {{ const cards = {cards}; return cards.length === 1 ? cards[0] : null; }})()")
 }
 
 fn cards_expression(kind: &str) -> String {
-    let title = format!(r"^(?:小题|第)\s*\d+\s*(?:题\s*)?[（(]\s*{kind}\s*[）)]$");
+    matching_cards(kind, None)
+}
+
+// 参考答案行数随文稿而变。用可见题号界定题卡，不能靠输入框数量猜测边界。
+fn matching_cards(kind: &str, number: Option<u16>) -> String {
+    let number = number.map_or_else(|| "null".to_owned(), |n| n.to_string());
     format!(
         r#"(() => {{
-            const title = new RegExp({title:?});
-            const headings = Array.from(document.querySelectorAll('*')).filter(el =>
-                !el.children.length && !el.closest('.qBox') && title.test(el.textContent.trim())
-                && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0
-                && getComputedStyle(el).visibility !== 'hidden');
-            const cards = headings.map(heading => {{
-                const question = heading.closest('.optionBack');
-                if (question) return question;
-                for (let node = heading.parentElement; node && node !== document.body; node = node.parentElement) {{
-                    if (node.querySelector('.editor-content[contenteditable="true"]')
-                        && (node.querySelector('.answerNormal,.answerSelected') || node.textContent.includes('添加答案'))
-                        && node.querySelectorAll('input:not([type="file"])').length <= 24) return node;
+            const number = {number};
+            const title = /^(?:小题|第)\s*(\d+)\s*(?:题\s*)?[（(]\s*([^）)]+)[）)]$/;
+            const headings = [];
+            for (const el of document.querySelectorAll('*')) {{
+                if (el.children.length) continue;
+                const match = title.exec(el.textContent.trim());
+                if (!match || el.closest('.qBox') || !el.getBoundingClientRect().width
+                    || !el.getBoundingClientRect().height || getComputedStyle(el).visibility === 'hidden') continue;
+                headings.push({{el, number: Number(match[1]), kind: match[2].trim()}});
+            }}
+            const cards = [];
+            for (const heading of headings) {{
+                if (heading.kind !== {kind:?} || (number !== null && heading.number !== number)) continue;
+                let node = heading.el.closest('.optionBack');
+                if (!node) {{
+                    node = heading.el.parentElement;
+                    while (node && node !== document.body) {{
+                        if (node.querySelector('.editor-content[contenteditable="true"]')
+                            && (node.querySelector('.answerNormal,.answerSelected') || node.textContent.includes('添加答案'))) break;
+                        node = node.parentElement;
+                    }}
                 }}
-                return null;
-            }});
-            return [...new Set(cards.filter(Boolean))];
+                // 若模板尚未渲染完整，不能把下一题前移，或借用相邻题卡的控件。
+                if (!node || node === document.body || headings.some(h => h !== heading && node.contains(h.el))) return [];
+                cards.push(node);
+            }}
+            return cards;
         }})()"#
     )
 }

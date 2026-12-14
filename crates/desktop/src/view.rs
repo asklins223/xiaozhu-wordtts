@@ -171,7 +171,11 @@ impl Render for Desktop {
         }
         self.begin_workflow_welcome(window, cx);
         let available = dock_plan(window.viewport_size().width);
-        let docked = available && self.overlay == Some(Overlay::Automation) && self.showing_plan();
+        let plan = self.showing_plan();
+        let docked = self
+            .view_motion
+            .split
+            .arrange(&mut self.overlay, available, plan);
         let animate = available
             && !self.appearance.reduced_motion
             && !cx.reduce_motion()
@@ -194,8 +198,10 @@ impl Render for Desktop {
         };
         let footer = self.footer(window.viewport_size().width, palette, cx);
         let workflow_welcome = self.workflow_welcome_layer(window, palette, cx);
+        let dock = docked.then(|| self.plan_view(None, palette, window, cx));
         let layer = self
             .overlay_frame(window, cx)
+            .filter(|(overlay, _)| !docked || *overlay != Overlay::Automation)
             .map(|(overlay, frame)| self.overlay_view(overlay, frame, palette, window, cx));
         let import_layer = self.document_import_layer(palette, window, cx);
         let drop_layer = self.file_drop_layer(window, palette, cx);
@@ -248,7 +254,7 @@ impl Render for Desktop {
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| tray::close_window(window)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !event.is_held {
-                    if this.overlay == Some(Overlay::Automation) {
+                    if this.front_panel() == Some(Overlay::Automation) {
                         this.close_overlay_panel(window, cx);
                     } else if this.overlay.is_some() {
                         this.dismiss_overlay(window, cx);
@@ -284,6 +290,7 @@ impl Render for Desktop {
             )
             .child(footer)
             .children(workflow_welcome)
+            .children(dock)
             .children(layer)
             .children(notice)
             .children(import_layer)
@@ -566,7 +573,7 @@ impl Desktop {
         let format = job.manuscript.format.extension().to_uppercase();
         let editable = matches!(job.stage, Stage::Draft | Stage::Failed)
             && !job.archived
-            && !self.workflow.active();
+            && self.workflow.allows_manual_changes();
         let count = job
             .manuscript
             .segments
@@ -629,7 +636,7 @@ impl Desktop {
     }
 
     fn set_manual_selection(&mut self, id: Option<u32>, included: bool, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.workflow.active() || self.overlay.is_some() {
+        if self.busy.is_some() || !self.workflow.allows_manual_changes() || self.overlay.is_some() {
             return;
         }
         if let Some(job) = self
@@ -641,6 +648,9 @@ impl Desktop {
                 if id.is_none_or(|id| id == s.id) {
                     s.included = included;
                 }
+            }
+            if self.plan_docked() {
+                self.reload_workflow_plan(cx);
             }
             cx.notify();
         }
@@ -664,7 +674,7 @@ impl Desktop {
         let included = segment.included;
         let editable = matches!(job.stage, Stage::Draft | Stage::Failed)
             && !job.archived
-            && !self.workflow.active();
+            && self.workflow.allows_manual_changes();
         let is_sheet = job.manuscript.format == SourceFormat::Xlsx;
         let location = is_sheet.then(|| segment.location.clone());
         let selected = self.selected == Some(id) && (included || self.player.is_some());
@@ -967,7 +977,7 @@ impl Desktop {
                     |_, _, _| {},
                 ));
             } else if self.review.entry_open
-                && let Some(state) = self.system_input.state.as_ref()
+                && let Some(state) = self.workflow_input()
             {
                 if state.can_run() {
                     let label = if state.status == InputRunStatus::Ready {
@@ -986,7 +996,7 @@ impl Desktop {
                         "system-input-run",
                         label,
                         Tone::Primary,
-                        idle && !self.workflow.active(),
+                        idle && self.workflow.allows_manual_changes(),
                         palette,
                         cx,
                         |this, _, cx| this.run_system_input(cx),
@@ -1110,7 +1120,7 @@ impl Desktop {
             cx,
         );
         if self.error.is_none()
-            && self.overlay != Some(Overlay::Automation)
+            && !self.workflow_open()
             && let Some(message) = self.workflow_message()
         {
             status = Some((message, palette.muted));
@@ -1344,7 +1354,7 @@ impl Desktop {
     fn entry_flow_is_current(&self) -> bool {
         self.job.is_some()
             && self.visible_stage() == Stage::Accepted
-            && (self.system_input.state.is_some()
+            && (self.workflow_input().is_some()
                 || matches!(
                     self.overlay,
                     Some(

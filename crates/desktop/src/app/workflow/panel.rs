@@ -370,7 +370,7 @@ impl Desktop {
     }
 
     pub(crate) fn focus_workflow_menu(&mut self) {
-        if self.overlay == Some(Overlay::Automation) && self.keyboard_focus {
+        if self.front_panel() == Some(Overlay::Automation) && self.keyboard_focus {
             self.focus_after_render = Some("automation-menu");
         }
     }

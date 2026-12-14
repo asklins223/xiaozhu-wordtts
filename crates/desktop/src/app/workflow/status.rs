@@ -1,6 +1,6 @@
 use wordtts_protocol::{
     AutomationBlocker, AutomationGoal, AutomationPhase, AutomationRun, AutomationStatus,
-    InputRunStatus, Stage, SystemInputState, WorkflowAction,
+    InputRunStatus, InputUnitStatus, Stage, SystemInputState, WorkflowAction,
 };
 
 use crate::components::workflow_orb::OrbMood;
@@ -31,12 +31,27 @@ impl Desktop {
         }
     }
 
-    pub(super) fn workflow_input(&self) -> Option<&SystemInputState> {
+    pub(crate) fn workflow_input(&self) -> Option<&SystemInputState> {
         let job = self.job.as_ref()?;
         self.system_input
             .state
             .as_deref()
             .filter(|input| input.current_for(job))
+    }
+
+    pub(crate) fn input_failure_detail(&self) -> Option<&str> {
+        let input = self.workflow_input()?;
+        let status = match input.status {
+            InputRunStatus::Failed | InputRunStatus::Partial => InputUnitStatus::FailedRetryable,
+            InputRunStatus::Ambiguous => InputUnitStatus::NeedsReconcile,
+            _ => return None,
+        };
+        input
+            .units
+            .iter()
+            .filter(|unit| unit.status == status)
+            .filter_map(|unit| unit.error.as_deref())
+            .find(|message| !message.trim().is_empty())
     }
 
     pub(super) fn current_workflow_run(&self) -> Option<&AutomationRun> {
@@ -163,6 +178,19 @@ mod tests {
             finished_job_version: Some(12),
             finished_input_version: Some(7),
         }
+    }
+
+    #[test]
+    fn manual_changes_wait_for_the_command_and_its_active_run() {
+        let mut workflow = super::super::WorkflowUi::default();
+        assert!(workflow.allows_manual_changes());
+        workflow.command = true;
+        assert!(!workflow.allows_manual_changes());
+        workflow.command = false;
+        workflow.state.run = Some(run(AutomationStatus::Running, AutomationPhase::Input));
+        assert!(!workflow.allows_manual_changes());
+        workflow.state.run = Some(run(AutomationStatus::Failed, AutomationPhase::Input));
+        assert!(workflow.allows_manual_changes());
     }
 
     #[test]

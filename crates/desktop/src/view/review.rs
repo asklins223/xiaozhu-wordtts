@@ -45,7 +45,7 @@ fn room(width: f32) -> f32 {
 
 impl Desktop {
     fn can_browse_paper(&self) -> bool {
-        self.overlay.is_none() || self.view_motion.split.docked
+        self.overlay.is_none()
     }
 
     pub(super) fn review_workspace(
@@ -57,7 +57,7 @@ impl Desktop {
     ) -> AnyElement {
         let model = self.review.model.clone().unwrap();
         let compact = viewport_width < 800.;
-        let has_entry = self.review.entry_open && self.system_input.state.is_some();
+        let has_entry = self.review.entry_open && self.workflow_input().is_some();
         let source_open = self.review.source_open;
         let show_audio = matches!(self.visible_stage(), Stage::Ready | Stage::Accepted);
         let mode = if has_entry {
@@ -93,7 +93,8 @@ impl Desktop {
         }
         let width = frame.width;
         let stage = self.visible_stage();
-        let active = self.overlay.is_none() && self.busy.is_none();
+        let active =
+            self.overlay.is_none() && self.busy.is_none() && self.workflow.allows_manual_changes();
         let flow = self.flow_entry(palette, cx);
         let action = match stage {
             Stage::Draft | Stage::Failed => None,

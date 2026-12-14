@@ -1078,15 +1078,19 @@ impl Desktop {
     }
 
     pub(super) fn run_system_input(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || !self.workflow.allows_manual_changes() {
+            return;
+        }
         let (Some(client), Some(job), Some(state)) = (
             self.client.clone(),
             self.job.as_ref(),
-            self.system_input.state.as_ref(),
+            self.workflow_input().filter(|input| input.can_run()),
         ) else {
             return;
         };
         let version = state.version;
         let id = job.id;
+        self.undock_plan();
         self.change_system_input("正在启动浏览器录入", cx, move || {
             client.run_system_input(id, version)
         });

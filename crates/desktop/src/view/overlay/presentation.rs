@@ -211,9 +211,10 @@ impl Desktop {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<(Overlay, LayerFrame)> {
-        let plan = self.overlay == Some(Overlay::Automation) && self.showing_plan();
+        let panel = self.front_panel();
+        let plan = panel == Some(Overlay::Automation) && self.showing_plan();
         let motion = &mut self.view_motion.overlay;
-        let Some(overlay) = self.overlay else {
+        let Some(overlay) = panel else {
             *motion = OverlayMotion::default();
             return None;
         };
@@ -226,7 +227,7 @@ impl Desktop {
             let entity = cx.weak_entity();
             window.on_next_frame(move |window, app| {
                 let _ = entity.update(app, |this, cx| {
-                    if this.overlay == Some(overlay)
+                    if this.front_panel() == Some(overlay)
                         && this.view_motion.overlay.current == Some(overlay)
                         && this.view_motion.overlay.closing
                     {
@@ -256,7 +257,7 @@ impl Desktop {
     }
 
     pub(crate) fn close_overlay_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(overlay) = self.overlay else {
+        let Some(overlay) = self.front_panel() else {
             return;
         };
         if overlay == Overlay::AutomationReview && self.saving_workflow_review() {

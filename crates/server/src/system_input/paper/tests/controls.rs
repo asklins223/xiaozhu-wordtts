@@ -2,6 +2,54 @@ use super::*;
 
 #[test]
 #[ignore = "requires an installed Chromium browser"]
+fn recording_card_keeps_long_answer_lists_and_scoring_in_the_same_question() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut browser = Browser::open_headless(directory.path(), "about:blank")?;
+    let mut page = browser.page();
+    page.eval(
+        r#"document.body.innerHTML = `<main>
+            <div class="qBox">第7题(录音题)</div>
+            <section id="first"><span>小题 7(录音题)</span>
+                <div class="editor-content" contenteditable="true"></div>
+                <button onclick="addAnswer(this)">添加答案</button>
+                <input placeholder="请输入关键词"><input placeholder="请输入错误回答">
+                <div class="weightInputContent"><input value="0.8"></div>
+            </section>
+            <section id="second"><span>第 8 题（录音题）</span>
+                <div class="editor-content" contenteditable="true"></div>
+                <button>添加答案</button><input placeholder="请输入关键词" value="unchanged">
+            </section></main>`;
+        window.addAnswer = button => {
+            const n = button.parentElement.querySelectorAll('.answer-row').length + 1;
+            button.insertAdjacentHTML('beforebegin', '<div class="answer-row"><span>答案' + n + '</span><input></div>');
+        };"#,
+    )?;
+    let first = card_expression("录音题", 0);
+    let by_number = card_number_expression("录音题", 7);
+    let answers = (1..=36).map(|n| format!("Answer {n}")).collect::<Vec<_>>();
+    fill_answer_rows(&mut page, &first, &answers)?;
+    let fields = test_scoring(
+        "about seventy billion||around seventy billion",
+        Some("a*b||c"),
+    );
+    scoring::fill(&mut page, &first, &fields)?;
+    scoring::fill_keyword_weight(&mut page, &first, 0.7)?;
+    scoring::verify(&mut page, &by_number, &fields)?;
+    assert_eq!(page.eval(&format!("({by_number}).id"))?, "first");
+    assert_eq!(
+        page.eval("document.querySelector('#second input').value")?,
+        "unchanged"
+    );
+    page.eval("document.querySelector('#first button').remove()")?;
+    assert_eq!(
+        page.eval(&format!("({first}) === null && ({by_number}) === null"))?,
+        true
+    );
+    browser.close()
+}
+
+#[test]
+#[ignore = "requires an installed Chromium browser"]
 fn option_count_changes_only_delete_the_matching_option_row() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut browser = Browser::open_headless(directory.path(), "about:blank")?;

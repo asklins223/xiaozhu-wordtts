@@ -271,7 +271,7 @@ fn finish_run(store: &Store, id: Uuid, result: Result<()>) -> Result<SystemInput
         state.status,
         InputRunStatus::Cancelling | InputRunStatus::Cancelled
     );
-    let error = result.err().map(|error| error.to_string());
+    let error = result.err().map(|error| format!("{error:#}"));
     for unit in &mut state.units {
         if unit.status == InputUnitStatus::Submitted {
             unit.status = InputUnitStatus::NeedsReconcile;

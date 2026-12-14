@@ -789,12 +789,12 @@ impl Desktop {
                                 progress.stage = job.stage;
                                 progress.generated = job.audio.len();
                             }
-                            if this.overlay == Some(Overlay::Automation) {
-                                this.return_to_plan(cx);
+                            if this.workflow_open() {
+                                this.reload_workflow_plan(cx);
                             }
                         }
                     }
-                    Err(error) if this.overlay == Some(Overlay::Automation) => {
+                    Err(error) if this.workflow_open() => {
                         this.workflow.set_plan_error(error.to_string())
                     }
                     Err(error) => this.error = Some(error.to_string()),

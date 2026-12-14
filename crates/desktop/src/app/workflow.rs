@@ -70,6 +70,11 @@ impl WorkflowUi {
             .is_some_and(|run| run.status.is_active())
     }
 
+    // 启动请求发出后、服务端返回运行状态前，仍可浏览，但不能再发起手动操作。
+    pub(crate) fn allows_manual_changes(&self) -> bool {
+        !self.command && !self.active()
+    }
+
     pub(crate) fn clear_error(&mut self) {
         self.error = None;
     }
@@ -77,6 +82,7 @@ impl WorkflowUi {
 
 impl Desktop {
     pub(crate) fn open_workflow(&mut self, cx: &mut Context<Self>) {
+        self.undock_plan();
         self.workflow.job_id = self.job.as_ref().map(|job| job.id);
         self.workflow.state = AutomationState::default();
         self.workflow.plan = Default::default();
@@ -198,13 +204,16 @@ impl Desktop {
         }
         let mood = self.workflow_mood();
         let enabled = enabled && self.client.is_some();
-        let can_show_hint = enabled && self.overlay.is_none() && !self.workflow_welcome_visible();
+        let can_show_hint = enabled
+            && self.overlay.is_none()
+            && !self.plan_docked()
+            && !self.workflow_welcome_visible();
         if !can_show_hint {
             self.workflow.orb_hovered = false;
         }
         let style = OrbStyle {
             mood,
-            open: self.overlay == Some(Overlay::Automation),
+            open: self.workflow_open(),
             reduced_motion: self.appearance.reduced_motion,
             greeting: self.workflow.welcome == Welcome::Showing,
             palette,
@@ -240,8 +249,10 @@ impl Desktop {
                     if !hovered && let Some(orb) = &this.workflow.orb {
                         orb.update(cx, WorkflowOrb::rest);
                     }
-                    let show =
-                        *hovered && this.overlay.is_none() && !this.workflow_welcome_visible();
+                    let show = *hovered
+                        && this.overlay.is_none()
+                        && !this.plan_docked()
+                        && !this.workflow_welcome_visible();
                     if this.workflow.orb_hovered != show {
                         this.workflow.orb_hovered = show;
                         cx.notify();
@@ -552,10 +563,7 @@ impl Desktop {
                             this.observe_workflow(Duration::from_millis(650), cx);
                         }
                         this.refresh_open_workflow_review(cx);
-                        if was_active
-                            && !this.workflow.active()
-                            && this.overlay == Some(Overlay::Automation)
-                        {
+                        if was_active && !this.workflow.active() && this.workflow_open() {
                             let goal = this.workflow_resume_goal().unwrap_or(AutomationGoal::Audio);
                             this.load_plan(goal, cx);
                         }
@@ -691,7 +699,7 @@ impl Desktop {
                     if self.overlay == Some(Overlay::SystemInput) {
                         self.apply_workflow_draft();
                     }
-                    if !self.workflow.pending() && self.overlay == Some(Overlay::Automation) {
+                    if !self.workflow.pending() && self.workflow_open() {
                         let goal = self.workflow.plan.goal.unwrap_or(AutomationGoal::Platform);
                         self.load_plan(goal, cx);
                     }
@@ -779,7 +787,7 @@ impl Desktop {
                         if this.workflow.job_id == Some(id) && !this.workflow.pending() {
                             this.workflow.error = None;
                             this.observe_workflow(Duration::ZERO, cx);
-                            if this.overlay == Some(Overlay::Automation) {
+                            if this.workflow_open() {
                                 let goal = this.workflow.plan.goal.unwrap_or(AutomationGoal::Audio);
                                 this.load_plan(goal, cx);
                             }

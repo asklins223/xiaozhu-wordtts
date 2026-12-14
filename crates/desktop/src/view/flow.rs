@@ -47,8 +47,8 @@ struct FlowSnapshot {
 impl Desktop {
     fn flow_snapshot(&self) -> FlowSnapshot {
         let stage = self.visible_stage();
-        let entry_status = self.system_input.state.as_ref().map(|state| state.status);
-        let entry_progress = self.system_input.state.as_ref().map(|state| {
+        let entry_status = self.workflow_input().map(|state| state.status);
+        let entry_progress = self.workflow_input().map(|state| {
             let verified = state
                 .units
                 .iter()
@@ -200,6 +200,22 @@ impl Desktop {
 
     pub(super) fn flow_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
         let snapshot = self.flow_snapshot();
+        let detail = match self.visible_stage() {
+            Stage::Accepted => self.input_failure_detail(),
+            Stage::Failed => self
+                .job
+                .as_ref()
+                .filter(|job| !job.generation_stopped)
+                .and_then(|job| job.error.as_deref()),
+            _ => None,
+        }
+        .map(|message| {
+            div()
+                .id("flow-error")
+                .max_h(px(100.))
+                .overflow_y_scroll()
+                .child(caption(message.to_owned(), palette.error))
+        });
         let can_open_entry = self.entry_available()
             && self.busy.is_none()
             && matches!(self.visible_stage(), Stage::Ready | Stage::Accepted);
@@ -261,6 +277,7 @@ impl Desktop {
                     row.px(px(8.)).when(current, |row| row.bg(palette.selected))
                 }
             }))
+            .children(detail)
     }
 }
 

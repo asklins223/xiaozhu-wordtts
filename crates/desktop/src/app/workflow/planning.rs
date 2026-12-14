@@ -48,6 +48,11 @@ impl Desktop {
         self.load_plan(goal, cx);
     }
 
+    pub(crate) fn reload_workflow_plan(&mut self, cx: &mut Context<Self>) {
+        let goal = self.workflow.plan.goal.unwrap_or(AutomationGoal::Audio);
+        self.load_plan(goal, cx);
+    }
+
     pub(super) fn load_plan(&mut self, goal: AutomationGoal, cx: &mut Context<Self>) {
         self.workflow.plan.loading = None;
         self.workflow.plan.segment_page = None;
@@ -522,6 +527,7 @@ impl Desktop {
                                             move |this, window, cx| {
                                                 this.workflow.plan = Default::default();
                                                 this.workflow.error = None;
+                                                this.undock_plan();
                                                 this.overlay = None;
                                                 if entry {
                                                     this.show_system_input(cx);
@@ -611,6 +617,10 @@ impl Desktop {
             .or(self.workflow.connection_error.as_ref())
         {
             content = content.child(caption(error.clone(), p.error).pb(px(8.)));
+        } else if goal == AutomationGoal::Platform
+            && let Some(reason) = self.input_failure_detail()
+        {
+            content = content.child(caption(format!("录入详情 · {reason}"), p.error).pb(px(8.)));
         } else if let Some(error) = self
             .current_workflow_run()
             .filter(|r| r.status == AutomationStatus::Failed)
@@ -723,7 +733,9 @@ impl Desktop {
                     Next::Start => this.execute_plan(cx),
                     Next::Confirm => this.confirm_workflow_audio(cx),
                     Next::Export => {
-                        this.dismiss_overlay(window, cx);
+                        if !this.plan_docked() {
+                            this.dismiss_overlay(window, cx);
+                        }
                         this.choose_export(window, cx);
                     }
                 },
@@ -748,7 +760,9 @@ impl Desktop {
                     p,
                     cx,
                     |this, window, cx| {
-                        this.dismiss_overlay(window, cx);
+                        if !this.plan_docked() {
+                            this.dismiss_overlay(window, cx);
+                        }
                         if this.review.model.is_some() {
                             this.open_audio_review(cx);
                         } else {

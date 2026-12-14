@@ -21,6 +21,10 @@ pub(super) use presentation::OverlayMotion;
 
 impl Desktop {
     pub(crate) fn present(&mut self, layer: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if layer == Overlay::Automation && self.plan_docked() && self.overlay.is_none() {
+            self.close_overlay_panel(window, cx);
+            return;
+        }
         self.return_to_settings =
             self.overlay == Some(Overlay::ReadingSettings) && matches!(layer, Overlay::Voices(_));
         if layer == Overlay::ReadingSettings {
@@ -51,9 +55,13 @@ impl Desktop {
         if self.overlay == Some(Overlay::AudioImport) && self.cancel_recording_import(cx) {
             return;
         }
-        let Some(overlay) = self.overlay.take() else {
+        let Some(overlay) = self.front_panel() else {
             return;
         };
+        self.overlay = None;
+        if overlay == Overlay::Automation {
+            self.undock_plan();
+        }
         let id = match overlay {
             Overlay::History => "history",
             Overlay::Settings if self.audio_model_settings_requested() => {
@@ -226,7 +234,8 @@ impl Desktop {
         } else {
             28.
         };
-        let right = ((width - px(content_width)) / 2.).max(px(inset));
+        let reserved = px(self.view_motion.split.reserved());
+        let right = reserved + ((width - reserved - px(content_width)) / 2.).max(px(inset));
         let stable_height = matches!(
             overlay,
             Overlay::AutomationReview
@@ -414,6 +423,80 @@ impl Desktop {
             .into_any_element()
     }
 
+    pub(super) fn plan_view(
+        &mut self,
+        frame: Option<LayerFrame>,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let docked = frame.is_none();
+        let focus = self.focus_item("automation-menu", cx);
+        let body = self.workflow_panel(palette, window, cx);
+        let split = &self.view_motion.split;
+        let panel = surface(
+            if docked {
+                Surface::Paper
+            } else {
+                Surface::Popover
+            },
+            palette,
+        )
+        .id("automation-menu")
+        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            if this.move_plan_view(&event.keystroke.key, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .tab_group()
+        .track_focus(&focus)
+        .size_full()
+        .max_w(px(super::PLAN_WIDTH))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .opacity(
+            frame
+                .as_ref()
+                .map_or_else(|| split.progress.sqrt(), |frame| frame.opacity),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.resume_overlay_panel(cx)),
+        )
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(body);
+        let container = div()
+            .id("plan-frame")
+            .absolute()
+            .flex()
+            .justify_end()
+            .occlude();
+        let lift = frame.as_ref().map_or(0., |frame| frame.lift);
+        let container = if let Some(frame) = frame {
+            container
+                .inset_0()
+                .p(px(12.))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(palette.scrim)
+                        .opacity(frame.scrim),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.close_overlay_panel(window, cx)))
+        } else {
+            container
+                .right(px(split.right()))
+                .top(px(super::TITLE_BAR_HEIGHT + 1.))
+                .bottom(px(78.))
+                .w(px(super::PLAN_WIDTH))
+        };
+        container
+            .child(translated(panel, point(px(lift), px(0.))))
+            .into_any_element()
+    }
+
     fn workflow_popover(
         &mut self,
         frame: LayerFrame,
@@ -423,80 +506,14 @@ impl Desktop {
     ) -> AnyElement {
         use crate::components::workflow_orb::{POPOVER_BOTTOM, anchor_right};
 
+        if self.showing_plan() {
+            return self.plan_view(Some(frame), palette, window, cx);
+        }
         let width = window.viewport_size().width;
         let margin = if width < px(720.) { px(12.) } else { px(25.) };
         let right = anchor_right(width);
         let focus = self.focus_item("automation-menu", cx);
         let body = self.workflow_panel(palette, window, cx);
-        if self.showing_plan() {
-            let docked = self.view_motion.split.docked;
-            let split = &self.view_motion.split;
-            let panel = surface(
-                if docked {
-                    Surface::Paper
-                } else {
-                    Surface::Popover
-                },
-                palette,
-            )
-            .id("automation-menu")
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if this.move_plan_view(&event.keystroke.key, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .tab_group()
-            .track_focus(&focus)
-            .size_full()
-            .max_w(px(super::PLAN_WIDTH))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .opacity(if docked {
-                split.progress.sqrt()
-            } else {
-                frame.opacity
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.resume_overlay_panel(cx)),
-            )
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(body);
-            let container = div()
-                .id("plan-frame")
-                .absolute()
-                .flex()
-                .justify_end()
-                .occlude();
-            let container = if docked {
-                container
-                    .right(px(split.right()))
-                    .top(px(super::TITLE_BAR_HEIGHT + 1.))
-                    .bottom(px(78.))
-                    .w(px(super::PLAN_WIDTH))
-            } else {
-                container
-                    .inset_0()
-                    .p(px(12.))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .bg(palette.scrim)
-                            .opacity(frame.scrim),
-                    )
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.close_overlay_panel(window, cx)),
-                    )
-            };
-            return container
-                .child(translated(
-                    panel,
-                    point(px(if docked { 0. } else { frame.lift }), px(0.)),
-                ))
-                .into_any_element();
-        }
         div()
             .id("workflow-popover-layer")
             .absolute()

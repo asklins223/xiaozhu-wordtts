@@ -64,7 +64,7 @@ impl Desktop {
         let comparing = self.review.source_open;
         let audio = self.review.audio_open;
         let entry = self.review.entry_open;
-        let has_entry = self.system_input.state.is_some();
+        let has_entry = self.workflow_input().is_some();
         let show_audio = matches!(
             self.visible_stage(),
             wordtts_protocol::Stage::Ready | wordtts_protocol::Stage::Accepted
@@ -135,7 +135,7 @@ impl Desktop {
                         "review-mode-audio",
                         "试听列表",
                         rail.tone("review-mode-audio"),
-                        self.overlay.is_none(),
+                        active,
                         palette,
                         cx,
                         |this, _, cx| this.open_audio_review(cx),
@@ -149,7 +149,7 @@ impl Desktop {
                         "review-mode-entry",
                         "录入",
                         rail.tone("review-mode-entry"),
-                        self.overlay.is_none(),
+                        active,
                         palette,
                         cx,
                         |this, _, cx| this.show_system_input(cx),

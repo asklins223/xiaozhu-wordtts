@@ -471,6 +471,24 @@ fn blocks_duplicate_runs_until_a_submitted_unit_is_reconciled() -> Result<()> {
 }
 
 #[test]
+fn browser_start_failure_keeps_the_reason_before_any_unit_is_submitted() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_path_buf())?;
+    let id = Uuid::new_v4();
+    std::fs::create_dir_all(store.job_dir(id))?;
+    let running = input_state(InputRunStatus::Running, InputUnitStatus::Pending);
+    save(&store, id, &running)?;
+    let reason = "浏览器进程在调试端口就绪前退出";
+    let result = Err(anyhow::anyhow!(reason)).context("连接外部浏览器调试端口失败");
+    let failed = finish_run(&store, id, result)?;
+    assert_eq!(failed.status, InputRunStatus::Failed);
+    assert!(failed.can_run());
+    let message = failed.units[0].error.as_deref().unwrap();
+    assert!(message.contains("连接外部浏览器调试端口失败") && message.contains(reason));
+    Ok(())
+}
+
+#[test]
 fn cancel_preserves_stopped_state_and_allows_resume() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;

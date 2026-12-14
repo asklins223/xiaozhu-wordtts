@@ -16,6 +16,7 @@ mod glow;
 mod lifecycle;
 #[cfg(target_os = "macos")]
 mod macos_launcher;
+mod startup;
 
 use control::ControlFeedback;
 
@@ -95,57 +96,7 @@ impl Browser {
     }
 
     fn open_with_mode(profile: &Path, url: &str, headless: bool) -> Result<Self> {
-        fs::create_dir_all(profile)?;
-        let port_file = profile.join("DevToolsActivePort");
-        let existing = port_file
-            .is_file()
-            .then(|| Cdp::connect(profile, None).ok())
-            .flatten();
-        let (mut cdp, process) = match existing {
-            Some(cdp) => (cdp, None),
-            None => {
-                if port_file.is_file() {
-                    fs::remove_file(port_file)?;
-                    // 崩溃残留的 Chrome 单实例锁会让下次启动直接失败；
-                    // 端口文件已失效说明没有活的调试会话，可以安全清理。
-                    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
-                        let _ = fs::remove_file(profile.join(name));
-                    }
-                }
-                let executable = browser_executable()?;
-                let mut command = Command::new(&executable);
-                if headless {
-                    command.arg("--headless=new");
-                }
-                command
-                    .arg(format!("--user-data-dir={}", profile.display()))
-                    .arg("--remote-debugging-port=0")
-                    .arg("--no-first-run")
-                    .arg("--no-default-browser-check")
-                    .arg("--disable-background-networking")
-                    .arg("--disable-backgrounding-occluded-windows")
-                    // 与旧版浏览器启动参数保持一致，避免自动化特征被平台识别。
-                    .arg("--disable-blink-features=AutomationControlled")
-                    .arg("--lang=zh-CN")
-                    .arg("--mute-audio")
-                    .arg("--disable-extensions")
-                    .arg("--disable-background-mode")
-                    .arg("--disable-sync")
-                    .arg("--disable-component-update")
-                    .arg("--disable-background-timer-throttling")
-                    .arg("--disable-renderer-backgrounding")
-                    .arg("--disable-features=CalculateNativeWinOcclusion")
-                    .arg("--window-size=1280,900")
-                    .arg(url);
-                // The isolated profile must persist cookies without a system keychain prompt.
-                #[cfg(target_os = "macos")]
-                command.arg("--use-mock-keychain");
-                let process = launch_browser(command, profile, headless)?;
-                let cdp =
-                    Cdp::connect(profile, Some(&process)).context("连接外部浏览器调试端口失败")?;
-                (cdp, Some(process))
-            }
-        };
+        let (mut cdp, process) = startup::connect(profile, url, headless)?;
         let target = match cdp.find_page(url)? {
             Some(target) => target,
             None => cdp.create_page("about:blank")?,
@@ -267,9 +218,12 @@ impl Drop for Browser {
 }
 
 impl Cdp {
-    fn connect(profile: &Path, process: Option<&BrowserProcess>) -> Result<Self> {
-        let timeout = if process.is_some() { 30 } else { 15 };
-        let endpoint = wait_for_endpoint(profile, Duration::from_secs(timeout), || {
+    fn connect(
+        profile: &Path,
+        process: Option<&BrowserProcess>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let endpoint = wait_for_endpoint(profile, timeout, || {
             process.is_none_or(BrowserProcess::running)
         })?;
         let (mut socket, _) =

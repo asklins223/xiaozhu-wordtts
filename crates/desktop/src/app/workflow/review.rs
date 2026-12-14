@@ -147,7 +147,7 @@ impl Desktop {
     }
 
     pub(crate) fn refresh_open_workflow_review(&mut self, cx: &mut Context<Self>) {
-        if self.overlay == Some(Overlay::Automation)
+        if self.workflow_open()
             && self.workflow.review.target.is_some()
             && self.workflow.review.target != self.workflow_review_target()
         {
