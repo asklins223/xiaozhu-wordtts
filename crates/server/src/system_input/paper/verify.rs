@@ -39,7 +39,7 @@ pub(in crate::system_input) fn verify_saved_groups(
                     Some(&answers),
                 )
                 .with_context(|| format!("第 {number} 题"))?;
-                if section.title == "回答问题" {
+                if section.title == "回答问题" && scoring::has_keyword(&entry.scoring) {
                     scoring::verify_keyword_weight(
                         page,
                         &card_expression(kind, index),

@@ -5,6 +5,15 @@ use crate::browser::Page;
 
 pub(super) const RESPONSE_QUESTION_KEYWORD_WEIGHT: f32 = 0.7;
 
+/// 平台的“关键词得分权重”随关键词一起存进 keyPoints；没有关键词的题
+/// 平台不落这份数据，权重会一直是模板默认值，不能按 0.7 填写或校验。
+pub(super) fn has_keyword(scoring: &ReviewScoring) -> bool {
+    scoring
+        .keyword
+        .as_ref()
+        .is_some_and(|field| !field.text.trim().is_empty())
+}
+
 pub(super) fn fill(page: &mut Page<'_>, card: &str, scoring: &ReviewScoring) -> Result<()> {
     for (label, expected) in fields(scoring) {
         let inputs = field_inputs(card, label);

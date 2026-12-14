@@ -369,8 +369,8 @@ fn fill_section(
         .as_ref()
         .map_or(&[][..], |review| review.figures.as_slice());
     for (index, entry) in section.entries.iter().enumerate() {
-        let keyword_weight =
-            (section.title == "回答问题").then_some(scoring::RESPONSE_QUESTION_KEYWORD_WEIGHT);
+        let keyword_weight = (section.title == "回答问题" && scoring::has_keyword(&entry.scoring))
+            .then_some(scoring::RESPONSE_QUESTION_KEYWORD_WEIGHT);
         for material in &entry.materials {
             if info_acquisition && material.is_prompt_audio() {
                 continue;
