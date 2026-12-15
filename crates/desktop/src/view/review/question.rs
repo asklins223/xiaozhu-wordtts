@@ -2,13 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{ColorExt, Context, Div, FontWeight, div, prelude::*, px};
 use wordtts_protocol::{
-    Manuscript, ReviewEntry, ReviewGroup, ReviewMaterial, ReviewScoringField, Segment,
+    Manuscript, PaperSection, ReviewEntry, ReviewFigureContent, ReviewGroup, ReviewMaterial,
+    ReviewScoringField, Segment,
 };
 
 use crate::Desktop;
 use crate::components::motion::revealing;
 use crate::components::{Icon, Palette, Tone, caption, icon, title};
 use crate::review::ReviewModel;
+use crate::view::review::FigureSize;
 
 use super::reading::align_audio_parts;
 use super::{audio_line, row_with_disclosure};
@@ -84,6 +86,7 @@ impl Desktop {
                     .iter()
                     .any(|line| entry.answer_source == line.material.source && *answer == line.text)
         });
+        let response_stem = model.response_stem(entry);
         if show_prompt || !audio.stem.is_empty() {
             let prompt = if audio.stem.is_empty() {
                 passage(entry.prompt.clone(), 18., 26.)
@@ -97,18 +100,39 @@ impl Desktop {
                         audio_line(passage(line.text, 18., 26.), tag)
                     }))
             };
-            body = body.child(prompt);
+            body = body.child(if response_stem.is_some() {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(caption("听力原文", palette.muted))
+                    .child(prompt)
+            } else {
+                prompt
+            });
         }
-        if !entry.options.is_empty() {
+        let answer_in_choices = response_stem.is_none() && entry.answer_is_option();
+        if let Some(stem) = response_stem {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(caption("题干", palette.muted))
+                    .child(passage(stem, 16., 24.)),
+            );
+        } else if !entry.options.is_empty() {
             body = body.child(self.question_choices(entry, palette, cx));
         }
         if let Some(translation) = &entry.translation {
             body = body.child(passage(translation.clone(), 14., 22.).text_color(palette.muted));
         }
-        if !entry.answers.is_empty() && !entry.answer_is_option() && !reference_in_script {
+        if !entry.answers.is_empty() && !answer_in_choices && !reference_in_script {
             body = body.child(self.question_answers(entry, palette, cx));
         }
         body = body.children(self.question_scoring(entry, palette, cx));
+        let retelling_map =
+            group.and_then(|group| group.paper_section) == Some(PaperSection::Retelling);
         for id in &entry.figure_ids {
             if let Some(figure) = model
                 .document
@@ -116,7 +140,14 @@ impl Desktop {
                 .iter()
                 .find(|figure| figure.id == *id)
             {
-                body = body.child(self.figure(figure, palette, cx));
+                body = body.child(
+                    if retelling_map && matches!(figure.content, ReviewFigureContent::Table { .. })
+                    {
+                        self.figure_preview(figure, FigureSize::Thumbnail, palette, cx)
+                    } else {
+                        self.figure(figure, palette, cx)
+                    },
+                );
             }
         }
         if !audio.guidance.is_empty() {

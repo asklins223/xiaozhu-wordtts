@@ -14,6 +14,9 @@ impl Desktop {
     }
 
     pub(crate) fn plan_button_label(&self, compact: bool) -> &'static str {
+        if self.plan_docked() {
+            return "收起计划";
+        }
         if let Some(id) = self.workflow.job_id {
             if self.workflow.conflicts.contains_key(&id) {
                 return "核对草稿";

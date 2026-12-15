@@ -5,13 +5,18 @@ use gpui::{
     Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, Stateful, canvas, div,
     prelude::*, px, relative,
 };
-use wordtts_protocol::{Stage, VoiceParams, VoiceSettings, VoiceSettingsRequest, VoiceSlot};
+use wordtts_protocol::{Job, Stage, VoiceParams, VoiceSettings, VoiceSettingsRequest, VoiceSlot};
 
 use super::clipboard::ImportFeedback;
 use super::{Speaker, VoiceTarget};
 use crate::app::config_clipboard::ConfigCopy;
 use crate::components::{Icon, Palette, Tone, caption, icon, title, with_tip};
 use crate::{Desktop, Overlay};
+
+enum VoiceSave {
+    Saved(Job),
+    Conflict(Job),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Parameter {
@@ -142,11 +147,13 @@ impl Desktop {
                     ),
                     ImportFeedback::Failed(error) => caption(error.clone(), palette.error),
                 });
+        let from_plan = self.editing_plan_voices();
         let targets = [VoiceSlot::EnglishFemale, VoiceSlot::EnglishMale]
             .into_iter()
             .chain(extra_slots)
             .map(VoiceTarget::Slot)
             .chain((0..speakers.len()).map(VoiceTarget::Speaker))
+            .filter(|target| !from_plan || used.is_empty() || used.contains(target))
             .collect::<Vec<_>>();
         let active = if targets.contains(&self.voice_ui.active) {
             self.voice_ui.active
@@ -239,6 +246,8 @@ impl Desktop {
             .opacity(page.opacity);
         let summary = if selected == 0 {
             "未选择朗读段落".into()
+        } else if from_plan {
+            format!("已选 {selected} 段 · 返回计划核对生成范围")
         } else {
             format!("已选 {selected} 段 · 讯飞合成可能产生费用")
         };
@@ -265,12 +274,16 @@ impl Desktop {
             });
         let assist = self.control(
             "voice-assist",
-            if self.editing_plan_voices() {
-                "返回执行计划"
+            if from_plan {
+                "保存并返回计划"
             } else {
                 "智能辅助"
             },
-            Tone::Secondary,
+            if from_plan {
+                Tone::Primary
+            } else {
+                Tone::Secondary
+            },
             idle && !self.workflow.active(),
             palette,
             cx,
@@ -281,8 +294,8 @@ impl Desktop {
                 this.return_from_reading(cx);
             },
         );
-        let generate = self
-            .control(
+        let generate = (!from_plan).then(|| {
+            self.control(
                 "voice-generate",
                 if failed {
                     "生成剩余音频"
@@ -303,7 +316,8 @@ impl Desktop {
             )
             .h(px(40.))
             .px(px(19.))
-            .rounded_full();
+            .rounded_full()
+        });
         let copy = self.control(
             "voice-copy-config",
             ConfigCopy::Voice.label(),
@@ -376,8 +390,10 @@ impl Desktop {
                     )
                     .children(fix)
                     .child(copy)
-                    .child(assist)
-                    .child(generate),
+                    .child(assist.when(from_plan, |button| {
+                        button.h(px(40.)).px(px(19.)).rounded_full()
+                    }))
+                    .children(generate),
             )
     }
 
@@ -763,18 +779,29 @@ impl Desktop {
             expected_version: job.version,
             settings: job.settings.clone(),
         };
+        let from_plan = self.workflow_open();
         self.busy = Some("正在保存音色");
         self.error = None;
         Self::request(
             cx,
-            move || client.save_voice_settings(id, &request),
+            move || match client.save_voice_settings(id, &request) {
+                Ok(job) => Ok(VoiceSave::Saved(job)),
+                Err(error) if from_plan => match client.job(id) {
+                    Ok(job) if job.archived || job.version > request.expected_version => {
+                        Ok(VoiceSave::Conflict(job))
+                    }
+                    _ => Err(error),
+                },
+                Err(error) => Err(error),
+            },
             move |this, result, cx| {
                 this.busy = None;
                 if this.job.as_ref().is_none_or(|j| j.id != id) {
                     return;
                 }
                 match result {
-                    Ok(saved) => {
+                    Ok(VoiceSave::Conflict(latest)) => this.receive_newer_job(latest, cx),
+                    Ok(VoiceSave::Saved(saved)) => {
                         if let Some(job) = this.job.as_mut().filter(|job| job.id == id) {
                             job.settings = saved.settings;
                             job.version = saved.version;

@@ -748,6 +748,7 @@ impl Desktop {
             };
         }
         self.adjustments = None;
+        self.workflow.original_selection = None;
         self.voice_ui.dirty = false;
         let load_input = job.stage == Stage::Accepted
             && (new_document || previous.is_some_and(|(_, _, stage)| stage != Stage::Accepted));
@@ -817,6 +818,7 @@ impl Desktop {
             self.selected = job.audio.first().map(|clip| clip.segment_id);
         }
         self.error = None;
+        self.invalidate_reading_plan(cx);
         if self.keyboard_focus {
             self.focus_after_render = Some("adjust-voice");
         }
@@ -919,7 +921,11 @@ impl Desktop {
         let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
             return;
         };
-        if self.busy.is_some() || self.workflow.active() || job.archived {
+        if self.busy.is_some()
+            || !self.workflow.allows_manual_changes()
+            || self.editing_plan_voices()
+            || job.archived
+        {
             return;
         }
         let id = job.id;

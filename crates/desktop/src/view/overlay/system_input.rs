@@ -76,7 +76,7 @@ impl Desktop {
                     .count();
                 format!("{count} {unit} · 已选 {selected} 段音频")
             } else {
-                format!("{count} {unit} · {} 段音频", job.audio.len())
+                format!("{count} {unit} · 已确认 {} 段音频", job.audio.len())
             },
         )
     }
@@ -233,13 +233,7 @@ impl Desktop {
         let idle = self.busy.is_none();
         let can_start = issues.is_empty()
             && (is_textbook || self.system_input.paper_setup.templates.has_data());
-        // 已确认音频且没有在执行的录入任务时，两个入口使用同一个表单和提交动作。
-        let direct = self
-            .job
-            .as_ref()
-            .is_some_and(|j| j.stage == Stage::Accepted)
-            && self.system_input.state.is_none();
-        let return_only = self.workflow.show_input_draft && !direct;
+        let return_only = self.workflow.show_input_draft;
         let (action_label, action_enabled) = if !idle {
             ("正在准备…", false)
         } else if editing {
@@ -249,7 +243,7 @@ impl Desktop {
         } else if locate_issue {
             ("定位待填项", !catalog_busy)
         } else if return_only {
-            ("返回执行计划", can_start && !catalog_busy)
+            ("保存并返回计划", !catalog_busy)
         } else if self.system_input.paper_edit_version.is_some() {
             ("保存并录入", can_start && !catalog_busy)
         } else {
@@ -262,11 +256,7 @@ impl Desktop {
         .then(|| {
             self.control(
                 "input-assist",
-                if self.workflow.show_input_draft {
-                    "返回执行计划"
-                } else {
-                    "智能辅助"
-                },
+                "智能辅助",
                 Tone::Secondary,
                 idle && !catalog_busy && !self.workflow.active(),
                 palette,
@@ -296,7 +286,7 @@ impl Desktop {
                             this.locate_paper_issue(field, window, cx);
                         }
                     } else if return_only {
-                        this.assist_entry(cx);
+                        this.dismiss_overlay(window, cx);
                     } else {
                         this.start_system_input(cx);
                     }

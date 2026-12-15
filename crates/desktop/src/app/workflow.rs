@@ -30,6 +30,7 @@ pub(crate) struct WorkflowUi {
     job_id: Option<Uuid>,
     pub(crate) state: AutomationState,
     plan: planning::PlanUi,
+    pub(crate) original_selection: Option<Vec<bool>>,
     connection_error: Option<String>,
     writing: bool,
     queued_write: bool,
@@ -50,6 +51,18 @@ pub(crate) struct WorkflowUi {
 }
 
 impl WorkflowUi {
+    pub(crate) fn input_draft_for_editor(&self) -> Option<&SystemInputConfig> {
+        // 首次进入时显示计划里的识别结果，保留真实草稿作为保存和冲突合并的基准。
+        if self.show_input_draft
+            && let Some((_, plan)) = &self.plan.ready
+            && plan.draft_revision == self.state.draft_revision
+            && plan.config.is_some()
+        {
+            return plan.config.as_ref();
+        }
+        self.state.draft.as_ref()
+    }
+
     pub(crate) fn set_plan_error(&mut self, error: String) {
         self.error = Some(error);
     }
@@ -159,27 +172,6 @@ impl Desktop {
             }
             .into(),
         )
-    }
-
-    pub(crate) fn workflow_resume_goal(&self) -> Option<AutomationGoal> {
-        let job = self.job.as_ref()?;
-        if self.workflow.job_id != Some(job.id) || job.archived || self.workflow.active() {
-            return None;
-        }
-        self.current_workflow_run()
-            .filter(|run| {
-                matches!(
-                    run.status,
-                    AutomationStatus::Stopped
-                        | AutomationStatus::Waiting
-                        | AutomationStatus::Failed
-                )
-            })
-            .map(|run| run.goal)
-            .or_else(|| {
-                (job.stage == Stage::Failed && job.generation_stopped)
-                    .then_some(AutomationGoal::Audio)
-            })
     }
 
     pub(crate) fn can_resume_workflow(&self) -> bool {
@@ -329,6 +321,11 @@ impl Desktop {
         self.focus_workflow_menu();
     }
 
+    pub(crate) fn begin_plan_voice_edit(&mut self) {
+        self.workflow.plan.editing_voices = true;
+        self.workflow.plan.feedback = None;
+    }
+
     pub(crate) fn editing_plan_voices(&self) -> bool {
         self.workflow.plan.editing_voices
     }
@@ -339,10 +336,14 @@ impl Desktop {
             self.workflow.plan = Default::default();
             self.workflow.plan.goal = Some(AutomationGoal::Audio);
         }
+        if self.adjustments.is_some() && !self.reading_changed() {
+            self.adjustments = None;
+            self.voice_ui.dirty = false;
+        }
         // 正在编辑的音色先落盘，建议和计划才能引用相同的任务版本。
         if self.voice_ui.dirty && self.adjustments.is_none() {
             self.overlay = Some(Overlay::Automation);
-            self.workflow.plan.ready = None;
+            self.workflow.plan.invalidate();
             self.workflow.plan.editing_voices = false;
             self.save_reading_settings(cx);
             return;
@@ -361,10 +362,16 @@ impl Desktop {
         if !self.can_resume_workflow() || self.workflow.active() || plan.blocked() {
             return;
         }
+        if !self.request_is_current(&request)
+            || plan.draft_revision != self.workflow.state.draft_revision
+        {
+            self.reload_workflow_plan(cx);
+            return;
+        }
         request.plan_id = Some(plan.plan_id.clone());
         request.submission = self.workflow.plan.policy;
-        self.workflow.plan = Default::default();
-        self.workflow.plan.goal = Some(request.goal);
+        self.workflow.plan.invalidate();
+        self.workflow.plan.feedback = None;
         self.workflow.show_input_draft = false;
         self.stop_audio();
         self.error = None;
@@ -380,7 +387,15 @@ impl Desktop {
                 }
                 this.workflow.command = false;
                 match result {
-                    Ok(state) => this.workflow.state = state,
+                    Ok(state) => {
+                        this.workflow.state = state;
+                        if let Some(run) = &this.workflow.state.run {
+                            this.workflow.plan.observe_run(run);
+                        }
+                        if !this.workflow.active() && this.workflow_open() {
+                            this.reload_workflow_plan(cx);
+                        }
+                    }
                     Err(error) => this.workflow.error = Some(error.to_string()),
                 }
                 this.observe_workflow(Duration::ZERO, cx);
@@ -401,6 +416,21 @@ impl Desktop {
             || self.busy.is_some()
             || self.workflow.command
         {
+            return;
+        }
+        if !self
+            .workflow
+            .plan
+            .ready
+            .as_ref()
+            .is_some_and(|(request, plan)| {
+                self.request_is_current(request)
+                    && !plan.blocked()
+                    && plan.scheduled.is_empty()
+                    && plan.draft_revision == self.workflow.state.draft_revision
+            })
+        {
+            self.reload_workflow_plan(cx);
             return;
         }
         let (id, version) = (job.id, job.version);
@@ -514,9 +544,7 @@ impl Desktop {
                         this.workflow.state.seq = state.seq;
                         this.workflow.state.pending_speech = state.pending_speech;
                         this.workflow.state.actions = state.actions;
-                        if !this.workflow.command {
-                            this.workflow.state.run = state.run;
-                        }
+                        this.workflow.state.run = state.run;
                         if !this.workflow.choices.iter().any(|(job, _)| *job == id)
                             && !this.workflow.review.applying
                             && !matches!(
@@ -532,22 +560,22 @@ impl Desktop {
                             this.workflow.state.voice_draft = state.voice_draft;
                             this.workflow.state.input_reviewed = state.input_reviewed;
                         }
+                        if was_active && let Some(run) = &this.workflow.state.run {
+                            this.workflow.plan.observe_run(run);
+                        }
                         if let Some(job) = updated {
-                            this.adopt(job, cx);
+                            if was_active || this.workflow.active() {
+                                this.adopt(job, cx);
+                            } else {
+                                this.receive_newer_job(job, cx);
+                            }
                         }
-                        let input_blocked = this.workflow.state.run.as_ref().is_some_and(|run| {
-                            run.status == AutomationStatus::Waiting
-                                && run.blocker == Some(wordtts_protocol::AutomationBlocker::Input)
-                        });
-                        if input_blocked
-                            && was_active
-                            && this.overlay != Some(Overlay::SystemInput)
-                            && !this.workflow.show_input_draft
+                        if !this.workflow.active()
+                            && this.restore_reviewed_voices()
+                            && !was_active
+                            && this.workflow_open()
                         {
-                            this.open_workflow_draft(cx);
-                        }
-                        if !this.workflow.active() {
-                            this.restore_reviewed_voices();
+                            this.reload_workflow_plan(cx);
                         }
                         if this
                             .workflow
@@ -564,7 +592,14 @@ impl Desktop {
                         }
                         this.refresh_open_workflow_review(cx);
                         if was_active && !this.workflow.active() && this.workflow_open() {
-                            let goal = this.workflow_resume_goal().unwrap_or(AutomationGoal::Audio);
+                            let goal = this
+                                .workflow
+                                .state
+                                .run
+                                .as_ref()
+                                .map(|run| run.goal)
+                                .or(this.workflow.plan.goal)
+                                .unwrap_or(AutomationGoal::Audio);
                             this.load_plan(goal, cx);
                         }
                     }
@@ -598,6 +633,7 @@ impl Desktop {
         if self.system_input.paper_edit_version.is_some() {
             return;
         }
+        self.workflow.plan.feedback = None;
         let Some(id) = self.job.as_ref().map(|job| job.id) else {
             return;
         };

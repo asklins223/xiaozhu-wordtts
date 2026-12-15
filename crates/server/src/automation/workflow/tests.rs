@@ -9,9 +9,7 @@ use wordtts_protocol::{
 
 use super::*;
 
-#[tokio::test]
-async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_choice() -> Result<()>
-{
+fn fixture(stage: Stage) -> Result<(tempfile::TempDir, StateData, Job, AutomationRunRequest)> {
     let directory = tempfile::tempdir()?;
     let store = Arc::new(Store::open(directory.path().into())?);
     let source = directory.path().join("source.docx");
@@ -20,7 +18,7 @@ async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_cho
         id: Uuid::new_v4(),
         created_at: 0,
         version: 1,
-        stage: Stage::Generating,
+        stage,
         archived: false,
         manuscript: Manuscript {
             title: "Sample".into(),
@@ -63,10 +61,10 @@ async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_cho
         recordings: Arc::new(crate::audio_import::Recordings::default()),
     };
     let run_id = Uuid::new_v4();
-    let mut command = AutomationRunRequest {
+    let command = AutomationRunRequest {
         plan_id: None,
         submission: Default::default(),
-        adopt_generation: Some(job.generation),
+        adopt_generation: (stage == Stage::Generating).then_some(job.generation),
         id: run_id,
         goal: AutomationGoal::Audio,
         generation: GenerateRequest {
@@ -79,6 +77,53 @@ async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_cho
             }],
         },
     };
+    Ok((directory, state, job, command))
+}
+
+#[tokio::test]
+async fn occupied_speech_slot_waits_before_committing_generation() -> Result<()> {
+    use wordtts_protocol::{Voice, VoiceRole, XUNFEI_AMANDA};
+
+    let (_dir, state, job, mut command) = fixture(Stage::Draft)?;
+    state.voices.write().unwrap().push(Voice {
+        id: XUNFEI_AMANDA.into(),
+        name: "Amanda".into(),
+        locale: "en-US".into(),
+        language: Language::English,
+        gender: Some(VoiceRole::Female),
+        avatar_url: None,
+        sample_url: None,
+        tags: vec![],
+    });
+    let _busy = state.speech_slot.clone().try_acquire_owned()?;
+    let plan = plan::build(&state, &job, &Journal::default(), &command)?;
+    assert!(!plan.blocked(), "{:?}", plan.issues);
+    assert_eq!(plan.scheduled, [1]);
+    command.plan_id = Some(plan.plan_id);
+    let _ = start(State(state.clone()), Path(job.id), Json(command)).await?;
+    for _ in 0..60 {
+        let run = plan::status(&state.store, job.id)?
+            .run
+            .context("missing run")?;
+        if !run.status.is_active() {
+            assert_eq!(run.status, AutomationStatus::Waiting);
+            assert_eq!(run.phase, AutomationPhase::Preparing);
+            assert_eq!(run.blocker, Some(AutomationBlocker::Resource));
+            assert!(run.message.unwrap().contains("已有任务正在生成"));
+            assert_eq!(state.store.read(job.id)?.version, job.version);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    anyhow::bail!("the coordinator did not report resource contention")
+}
+
+#[tokio::test]
+async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_choice() -> Result<()>
+{
+    let (_dir, state, job, mut command) = fixture(Stage::Generating)?;
+    let store = state.store.clone();
+    let run_id = command.id;
     let mut wrong = command.clone();
     wrong.adopt_generation = None;
     assert!(plan::build(&state, &job, &Journal::default(), &wrong).is_err());

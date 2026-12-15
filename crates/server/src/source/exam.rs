@@ -18,7 +18,8 @@ mod information;
 mod record_retelling;
 
 use answers::{
-    answer_lines, numbered_answers, reference_answers, scoring_annotation, scoring_fields,
+    answer_lines, answer_matches_option, numbered_answers, reference_answers, scoring_annotation,
+    scoring_fields,
 };
 use headings::{headings, is_major_boundary, section, split_markers};
 pub(crate) use information::retelling_has_reading_stage;
@@ -630,6 +631,9 @@ fn response(
                 if answer_label(text).is_some() {
                     break;
                 }
+                if scoring_annotation(text).is_some() {
+                    continue;
+                }
                 let body = without_tech(text);
                 if let Some(prompt) = body.strip_prefix("Q:").or_else(|| body.strip_prefix("Q："))
                 {
@@ -639,10 +643,11 @@ fn response(
                     entry.number = number_and_text(text)
                         .map(|(number, _)| number)
                         .or(entry.number);
-                    entry.options = star_options(p);
-                    if entry.options.iter().any(|option| option.correct) {
+                    let options = star_options(p, entry.options.len());
+                    if options.iter().any(|option| option.correct) {
                         entry.answer_source = Some(p.span());
                     }
+                    entry.options.extend(options);
                     prompt_seen = true;
                 } else if let Some(inline) = script_label(text) {
                     push_response_audio(
@@ -713,6 +718,16 @@ fn response(
             let answers = reference_answers(question);
             entry.answers = answers.values;
             entry.answer_source = answers.source.or(entry.answer_source);
+            if let [answer] = entry.answers.as_slice()
+                && entry
+                    .options
+                    .iter()
+                    .any(|option| answer_matches_option(&option.text, answer))
+            {
+                for option in &mut entry.options {
+                    option.correct = answer_matches_option(&option.text, answer);
+                }
+            }
             apply_marked_answer(&mut entry);
             entry.score = item_score_in(question);
             entry.scoring = scoring_fields(question);
@@ -1041,7 +1056,7 @@ fn retelling(
         source,
         prompt,
         materials,
-        figure_ids: figures_in(figures, source, false),
+        figure_ids: figures_in(figures, source, true),
         answers: answers.values,
         answer_source: answers.source,
         scoring: scoring_fields(paragraphs),
@@ -1423,7 +1438,7 @@ fn letter_options(paragraph: &Paragraph) -> Vec<ReviewOption> {
         .collect()
 }
 
-fn star_options(paragraph: &Paragraph) -> Vec<ReviewOption> {
+fn star_options(paragraph: &Paragraph, offset: usize) -> Vec<ReviewOption> {
     let markers: Vec<_> = paragraph
         .text
         .match_indices(['★', '☆', '*'])
@@ -1441,7 +1456,7 @@ fn star_options(paragraph: &Paragraph) -> Vec<ReviewOption> {
             let text = raw.trim();
             let start = start + marker_len + raw.len() - raw.trim_start().len();
             (!text.is_empty()).then(|| ReviewOption {
-                label: char::from(b'A' + index.min(25) as u8).to_string(),
+                label: char::from(b'A' + (offset + index).min(25) as u8).to_string(),
                 text: text.split_whitespace().collect::<Vec<_>>().join(" "),
                 correct: paragraph.red_in(start, start + text.len()),
             })

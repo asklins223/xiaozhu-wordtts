@@ -413,7 +413,14 @@ impl Desktop {
         if entry.inferred_number {
             body = body.child(caption("题号由相邻编号推断", palette.warning));
         }
-        if !entry.prompt.is_empty()
+        let response_stem = model.response_stem(entry);
+        let show_options = response_stem.is_none() && !entry.options.is_empty();
+        let answer_is_option = show_options && entry.answer_is_option();
+        if let Some(stem) = response_stem {
+            body = body
+                .child(caption("题干", palette.muted))
+                .child(text_block(stem, palette.ink));
+        } else if !entry.prompt.is_empty()
             && (model.document.kind != ReviewKind::Textbook || entry.materials.is_empty())
             && model.document.kind != ReviewKind::Vocabulary
             && entry.prompt != PROMPT_IMITATION_READING
@@ -424,8 +431,7 @@ impl Desktop {
             && source
                 .zip(entry.answer_source)
                 .is_some_and(|(source, answer)| answer.contains(source.first));
-        let answer_is_option = entry.answer_is_option();
-        if !entry.options.is_empty() {
+        if show_options {
             body = body.child(div().flex().flex_col().gap(px(2.)).children(
                 entry.options.iter().map(|option| {
                     div()

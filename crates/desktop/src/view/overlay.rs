@@ -28,6 +28,9 @@ impl Desktop {
         self.return_to_settings =
             self.overlay == Some(Overlay::ReadingSettings) && matches!(layer, Overlay::Voices(_));
         if layer == Overlay::ReadingSettings {
+            if self.plan_docked() {
+                self.begin_plan_voice_edit();
+            }
             self.clear_voice_import_feedback();
         }
         self.overlay = Some(layer);
@@ -155,6 +158,7 @@ impl Desktop {
             Overlay::ReadingSettings => "朗读设置".into(),
             Overlay::Voices(target) => format!("为{}选择音色", target.label(&self.speakers())),
             Overlay::AudioImport => "导入已有音频".into(),
+            Overlay::SystemInput if self.workflow.show_input_draft => "编辑乐学录入配置".into(),
             Overlay::SystemInput if self.system_input.paper_edit_version.is_some() => {
                 "修改录入配置".into()
             }
@@ -245,12 +249,12 @@ impl Desktop {
                 | Overlay::SystemInputReconcile(_)
                 | Overlay::SystemInputBatch
         );
-        let paper_setup = overlay == Overlay::SystemInput
-            && self.system_input.kind == EntryKind::Paper
-            && (self.system_input.state.is_none()
+        let editing_input = overlay == Overlay::SystemInput
+            && (self.workflow.show_input_draft
+                || self.system_input.state.is_none()
                 || self.system_input.paper_edit_version.is_some());
-        let entry_catalog_missing = overlay == Overlay::SystemInput
-            && self.system_input.state.is_none()
+        let paper_setup = editing_input && self.system_input.kind == EntryKind::Paper;
+        let entry_catalog_missing = editing_input
             && match self.system_input.kind {
                 EntryKind::Textbook => !self.system_input.catalog.has_data(),
                 EntryKind::Paper => !self.system_input.paper_setup.templates.has_data(),
@@ -260,10 +264,11 @@ impl Desktop {
             Overlay::ReadingSettings | Overlay::Voices(_) => 428.,
             Overlay::SystemInputReconcile(_) => 252.,
             Overlay::SystemInput
-                if self
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| job.stage == Stage::Ready) =>
+                if !self.workflow.show_input_draft
+                    && self
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.stage == Stage::Ready) =>
             {
                 208.
             }

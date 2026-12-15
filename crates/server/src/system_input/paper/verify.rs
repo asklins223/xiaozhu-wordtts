@@ -5,8 +5,8 @@ use anyhow::{Context, Result, ensure};
 use super::{
     Job, ReviewEntry, ReviewGroup, answer_rows_expression, answer_selected_expression, audio,
     card_expression, choice_answer, labeled_editor, labeled_editor_in_scope,
-    labeled_input_in_scope, option_editor_expression, platform_text, response, retelling, scoring,
-    section_card_prompt, visit_sections,
+    labeled_input_in_scope, option_editor_expression, platform_text, response, retelling,
+    saved_image, scoring, section_card_prompt, visit_sections,
 };
 use crate::browser::Page;
 
@@ -24,8 +24,19 @@ pub(in crate::system_input) fn verify_saved_groups(
                 return retelling::verify(page, job, group, section);
             }
             let mut materials = HashSet::new();
+            let shared_record_table = section.title == "第一节 · 听后记录";
+            let repeat_source = (section.title == "第二节 · 信息转述")
+                .then_some(section.source)
+                .flatten();
+            let figures = job
+                .manuscript
+                .review
+                .as_ref()
+                .map_or(&[][..], |review| review.figures.as_slice());
+            let mut seen_figures = HashSet::new();
             for (index, entry) in section.entries.iter().enumerate() {
                 let number = entry.number.unwrap_or(index as u16 + 1).to_string();
+                let card = card_expression(kind, index);
                 let answers =
                     super::answers::card_answers(&section.title, entry, &job.manuscript.segments);
                 verify_card(
@@ -42,9 +53,36 @@ pub(in crate::system_input) fn verify_saved_groups(
                 if section.title == "回答问题" && scoring::has_keyword(&entry.scoring) {
                     scoring::verify_keyword_weight(
                         page,
-                        &card_expression(kind, index),
+                        &card,
                         scoring::RESPONSE_QUESTION_KEYWORD_WEIGHT,
                     )?;
+                }
+                let mut figure_ids = entry.figure_ids.clone();
+                if let Some(source) = repeat_source {
+                    figure_ids.retain(|id| {
+                        figures
+                            .iter()
+                            .any(|figure| figure.id == *id && source.contains(figure.source.first))
+                    });
+                }
+                if shared_record_table {
+                    figure_ids.retain(|id| seen_figures.insert(*id));
+                }
+                if !figure_ids.is_empty() {
+                    let scope = if shared_record_table
+                        || matches!(section.title.as_str(), "听后转述" | "信息转述")
+                    {
+                        format!("({card})?.closest('.rightMiddleContent') || ({card})")
+                    } else {
+                        card.clone()
+                    };
+                    let image = saved_image(&scope);
+                    ensure!(
+                        page.eval(&format!("!!({image})?.getAttribute('src')"))?
+                            .as_bool()
+                            == Some(true),
+                        "第 {number} 题保存后缺少配图"
+                    );
                 }
                 for material in &entry.materials {
                     if info_acquisition && material.is_prompt_audio() {

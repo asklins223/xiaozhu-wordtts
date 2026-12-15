@@ -425,7 +425,16 @@ fn build(
                 || matches!(existing, Some(SystemInputConfig::Paper(_)));
             let proposed =
                 catalog::suggest(&state.store, job, kind, previous.clone(), category, decider)?;
-            input::plan(job, previous, proposed)
+            // 挑选页比较的是计划中可见的预填值。未勾选项仍从已保存的草稿恢复。
+            let preview = if decider.is_some() && kind == wordtts_protocol::EntryKind::Paper {
+                Some(
+                    catalog::suggest(&state.store, job, kind, previous.clone(), category, None)?
+                        .config,
+                )
+            } else {
+                None
+            };
+            input::plan(job, previous, proposed, preview)
         }
     }
 }

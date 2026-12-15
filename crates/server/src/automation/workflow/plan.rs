@@ -109,8 +109,9 @@ pub(super) fn recheck_input(
     )?;
     let run = journal.state.run.as_mut().unwrap();
     run.message = input
-        .waiting
-        .or_else(|| input.refresh_catalog.then(|| "请先同步乐学目录".to_owned()))
+        .refresh_catalog
+        .then(|| "请先同步乐学目录".to_owned())
+        .or(input.waiting)
         .or_else(|| {
             system_input::preview_plan(
                 job,
@@ -343,8 +344,7 @@ pub(super) fn build(
                 EntryKind::Textbook => "请先同步乐学教材目录和课名",
             };
             issues.push(issue(IssueKind::Catalog, "catalog", message));
-        }
-        if let Some(reason) = suggestion.waiting {
+        } else if let Some(reason) = suggestion.waiting {
             issues.push(issue(IssueKind::Input, "input", reason));
         }
         if previous
@@ -359,6 +359,7 @@ pub(super) fn build(
         }
         let target = suggestion.config;
         match &target {
+            SystemInputConfig::Textbook(_) if suggestion.refresh_catalog => {}
             SystemInputConfig::Textbook(book) => {
                 for (n, u) in book.units.iter().enumerate() {
                     if u.name_zh.trim().is_empty()
@@ -374,22 +375,8 @@ pub(super) fn build(
                 }
             }
             SystemInputConfig::Paper(paper) => {
-                for check in [
-                    paper.validate_name(),
-                    paper.validate_year(),
-                    paper.validate_duration(),
-                    paper.validate_region(),
-                    paper.validate_entry_mode(),
-                ] {
-                    if let Err(msg) = check {
-                        issues.push(issue(IssueKind::Input, "paper", msg));
-                    }
-                }
-                if paper.entry_mode.is_whole()
-                    && let Err(msg) = paper.validate_template()
-                {
-                    issues.push(issue(IssueKind::Input, "paper.template", msg));
-                }
+                // suggest 已按字段依赖顺序给出首个可操作的缺项。
+                // 名称、地区等未通过时，不再从模板和单元校验重复报告同一字段。
                 for (key, label, value) in [
                     ("paper.year", "年份", paper.year),
                     ("paper.duration", "时长（分钟）", paper.answer_time_minutes),
@@ -407,8 +394,11 @@ pub(super) fn build(
                         ));
                     }
                 }
-                if let Err(error) =
-                    system_input::paper_options::validate_target(store, &source, paper)
+                if !issues
+                    .iter()
+                    .any(|i| matches!(i.kind, IssueKind::Input | IssueKind::Catalog))
+                    && let Err(error) =
+                        system_input::paper_options::validate_target(store, &source, paper)
                 {
                     issues.push(issue(IssueKind::Input, "paper.target", error.message));
                 }
@@ -492,15 +482,14 @@ pub(super) fn build(
                     })
                     .collect();
             }
-            Err(error) => issues.push(issue(IssueKind::Input, "units", error.to_string())),
-        }
-        // 目录未就绪时，还不能选择模板。忽略同一个缺失字段在单元预检中的连带报错。
-        if suggestion.refresh_catalog
-            && let SystemInputConfig::Paper(paper) = &target
-            && paper.entry_mode.is_whole()
-            && let Err(missing) = paper.validate_template()
-        {
-            issues.retain(|i| i.kind != IssueKind::Input || i.message != missing);
+            Err(error) => {
+                if !issues
+                    .iter()
+                    .any(|i| matches!(i.kind, IssueKind::Input | IssueKind::Catalog))
+                {
+                    issues.push(issue(IssueKind::Input, "units", error.to_string()));
+                }
+            }
         }
         config = Some(target);
     }

@@ -1042,6 +1042,23 @@ impl Desktop {
             }
         }
     }
+
+    fn figure_preview(
+        &mut self,
+        figure: &ReviewFigure,
+        size: FigureSize,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_review_figure(figure.id, cx);
+        match self.review.gallery.get(figure.id) {
+            Some(FigureAsset::Ready(image)) => figure_image(image.clone(), size, 200.),
+            Some(FigureAsset::Missing(_)) => {
+                caption("配图读取失败", palette.error).into_any_element()
+            }
+            _ => caption("正在读取思维导图", palette.muted).into_any_element(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

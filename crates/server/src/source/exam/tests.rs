@@ -256,8 +256,7 @@ fn recognizes_numbered_family_headings_without_a_parent_title() -> Result<()> {
         .collect(),
         figures: Vec::new(),
         images: Vec::new(),
-        drawing_owners: Default::default(),
-        drawing_textboxes: Vec::new(),
+        drawings: Default::default(),
     };
     let mut segments = Segments::default();
     let review = parse(&docx, "专项", &mut segments)?.unwrap();
@@ -712,8 +711,7 @@ fn synthetic(paragraphs: &[&str]) -> Docx {
             .collect(),
         figures: Vec::new(),
         images: Vec::new(),
-        drawing_owners: Default::default(),
-        drawing_textboxes: Vec::new(),
+        drawings: Default::default(),
     }
 }
 
@@ -1251,5 +1249,79 @@ fn docx_extraction_removes_legacy_zero_width_characters() -> Result<()> {
             .contains(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', '\u{2060}'])
     );
     assert!(text.text.contains("place the seed gently"));
+    Ok(())
+}
+
+#[test]
+fn wuhan_response_keeps_option_lines_separate_from_scoring_markers() -> Result<()> {
+    let mut docx = synthetic(&[
+        "一、听后应答（共2小题，每小题1分）",
+        "11. 听下面一个句子。",
+        "Do you like fish?",
+        "11.★Yes, I do.",
+        "☆No, I'm not.",
+        "*Yes, I can.\n答案：Yes, I do.\n关键字：yes*do||yes*like\n错误答案：no||can",
+        "12. 听下面一个句子。",
+        "Can you swim?",
+        "★Yes, I do. ★Yes, I can.\n关键词：yes*can\n错误回答：do",
+    ]);
+    let offset = docx.paragraphs[8].text.find("Yes, I can.").unwrap();
+    docx.paragraphs[8]
+        .marked_red
+        .push(offset..offset + "Yes, I can.".len());
+    let mut segments = Segments::default();
+    let review = parse(&docx, "应答专项", &mut segments)?.unwrap();
+    let entries = &review.groups[0].groups[0].entries;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0].response_stem().as_deref(),
+        Some("★Yes, I do. ★No, I'm not. ★Yes, I can.")
+    );
+    assert_eq!(entries[0].answers, ["Yes, I do."]);
+    assert!(entries[0].options[0].correct);
+    assert_eq!(
+        entries[0].scoring.keyword.as_ref().unwrap().text,
+        "yes*do||yes*like"
+    );
+    assert_eq!(
+        entries[0].scoring.wrong_answer.as_ref().unwrap().text,
+        "no||can"
+    );
+    assert_eq!(entries[1].answers, ["Yes, I can."]);
+    assert_eq!(
+        entries[1].response_stem().as_deref(),
+        Some("★Yes, I do. ★Yes, I can.")
+    );
+    assert_eq!(entries[1].scoring.keyword.as_ref().unwrap().text, "yes*can");
+    assert_eq!(segments.items.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn response_answer_ignores_trailing_period_and_normalizes_scoring_spacing() -> Result<()> {
+    let docx = synthetic(&[
+        "一、听后应答（共1小题，每小题1分）",
+        "11. 听下面一个句子。",
+        "What club is he in?",
+        "11.★The sports club.★The nature club.★The art club.",
+        "答案：The nature club\n关键词：every Tuesday* Friday afternoon\n错误回答: sports || art",
+    ]);
+    let mut segments = Segments::default();
+    let review = parse(&docx, "应答专项", &mut segments)?.unwrap();
+    let entries = &review.groups[0].groups[0].entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].options.iter().position(|option| option.correct),
+        Some(1)
+    );
+    assert_eq!(entries[0].answers, ["The nature club"]);
+    assert_eq!(
+        entries[0].scoring.keyword.as_ref().unwrap().text,
+        "every Tuesday*Friday afternoon"
+    );
+    assert_eq!(
+        entries[0].scoring.wrong_answer.as_ref().unwrap().text,
+        "sports||art"
+    );
     Ok(())
 }

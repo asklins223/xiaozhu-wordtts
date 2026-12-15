@@ -120,13 +120,7 @@ pub(super) fn parse_with_progress(
                 }
                 images = document.images;
                 report(DocumentPhase::Rendering);
-                pages = match render::render(
-                    path,
-                    review,
-                    &mut images,
-                    &document.drawing_owners,
-                    &document.drawing_textboxes,
-                ) {
+                pages = match render::render(path, review, &mut images, &document.drawings) {
                     Ok(pages) => pages,
                     Err(error) => {
                         eprintln!("原文页面渲染失败：{error:#}");

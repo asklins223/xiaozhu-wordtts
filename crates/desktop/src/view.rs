@@ -644,6 +644,9 @@ impl Desktop {
             .as_mut()
             .filter(|job| !job.archived && matches!(job.stage, Stage::Draft | Stage::Failed))
         {
+            self.workflow.original_selection.get_or_insert_with(|| {
+                job.manuscript.segments.iter().map(|s| s.included).collect()
+            });
             for s in &mut job.manuscript.segments {
                 if id.is_none_or(|id| id == s.id) {
                     s.included = included;
@@ -977,6 +980,7 @@ impl Desktop {
                     |_, _, _| {},
                 ));
             } else if self.review.entry_open
+                && !self.plan_docked()
                 && let Some(state) = self.workflow_input()
             {
                 if state.can_run() {
@@ -1052,7 +1056,7 @@ impl Desktop {
                         let export = self.control(
                             "export",
                             "导出音频",
-                            if can_enter {
+                            if can_enter || self.plan_docked() {
                                 Tone::Secondary
                             } else {
                                 Tone::Primary
@@ -1062,7 +1066,7 @@ impl Desktop {
                             cx,
                             |this, window, cx| this.choose_export(window, cx),
                         );
-                        if can_enter {
+                        if can_enter && !self.plan_docked() {
                             secondary = Some(export);
                             let label = match self
                                 .system_input
@@ -1138,7 +1142,8 @@ impl Desktop {
                 .is_some_and(|s| s.status.is_active())
             && self.audio_import_state.is_none())
         .then(|| {
-            let draft = matches!(self.visible_stage(), Stage::Draft | Stage::Failed);
+            let draft =
+                !self.plan_docked() && matches!(self.visible_stage(), Stage::Draft | Stage::Failed);
             self.control(
                 "execution-plan",
                 div()

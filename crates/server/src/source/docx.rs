@@ -54,8 +54,7 @@ pub(super) struct Docx {
     pub paragraphs: Vec<Paragraph>,
     pub figures: Vec<ReviewFigure>,
     pub images: Vec<ExtractedImage>,
-    pub drawing_owners: HashMap<Vec<usize>, u32>,
-    pub drawing_textboxes: Vec<super::drawing::TextBoxLayout>,
+    pub drawings: super::drawing::Drawings,
 }
 
 pub(super) fn read(path: &Path) -> Result<Docx> {
@@ -97,16 +96,12 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
         paragraphs: Vec::new(),
         figures: Vec::new(),
         images: Vec::new(),
-        drawing_owners: HashMap::new(),
-        drawing_textboxes: Vec::new(),
+        drawings: Default::default(),
     };
     let mut bytes_read = 0;
     let mut total_chars = 0;
     let mut tables: BTreeMap<u32, (Node<'_, '_>, SourceSpan)> = BTreeMap::new();
     let mut diagram = Vec::new();
-    let mut diagram_images = Vec::new();
-    let mut diagram_image_complete = true;
-    let mut diagram_span = None::<SourceSpan>;
     let body = document
         .root_element()
         .children()
@@ -169,36 +164,29 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
                 _ => None,
             })
             .collect();
-        let shapes = drawing_row(node);
-        if let Some(shapes) = shapes {
+        let row = drawing_row(node);
+        if row.is_some() {
             if let Some(path) = source_path.as_ref() {
-                result.drawing_owners.insert(path.clone(), number);
+                result.drawings.owners.insert(path.clone(), number);
             }
             result
-                .drawing_textboxes
+                .drawings
+                .textboxes
                 .extend(super::drawing::paragraph_textboxes(node, number));
-            if diagram_span.is_none() {
-                diagram_span = Some(SourceSpan::paragraph(number));
-            }
-            diagram_span.as_mut().unwrap().last = number;
-            if !shapes.is_empty() {
-                diagram.push(shapes);
-                match super::drawing::render_paragraph(node) {
-                    Ok(Some(image)) => diagram_images.push(image),
-                    Ok(None) => diagram_image_complete = false,
-                    Err(_) => {
-                        diagram_image_complete = false;
-                    }
-                }
-            }
         } else if !text.is_empty() || !related_images.is_empty() {
-            finish_diagram(
-                &mut result,
-                &mut diagram_span,
-                &mut diagram,
-                &mut diagram_images,
-                &mut diagram_image_complete,
-            );
+            finish_diagram(&mut result, &mut diagram);
+        }
+        // 两排文本框之间的空段也可能单独放置了括号或连接线。
+        if row.is_some() || !diagram.is_empty() {
+            diagram.push(DiagramParagraph {
+                node,
+                number,
+                body_index: match source_path.as_deref() {
+                    Some([index]) => Some(*index),
+                    _ => None,
+                },
+                row,
+            });
         }
         let table = node
             .ancestors()
@@ -248,29 +236,41 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
             });
         }
     }
-    finish_diagram(
-        &mut result,
-        &mut diagram_span,
-        &mut diagram,
-        &mut diagram_images,
-        &mut diagram_image_complete,
-    );
+    finish_diagram(&mut result, &mut diagram);
     for (table, source) in tables.into_values() {
         let rows = table
             .children()
             .filter(|node| word(*node, "tr"))
-            .map(|row| {
-                row.children()
+            .map(|row| -> Vec<String> {
+                let cells = row
+                    .children()
                     .filter(|node| word(*node, "tc"))
                     .map(|cell| {
-                        cell.children()
+                        let text = cell
+                            .children()
                             .filter(|node| word(*node, "p"))
                             .map(|paragraph| paragraph_text(paragraph).0)
                             .filter(|text| !text.is_empty())
                             .collect::<Vec<_>>()
-                            .join("\n")
+                            .join("\n");
+                        let merged = child(cell, "tcPr")
+                            .and_then(|properties| child(properties, "gridSpan"))
+                            .and_then(|span| attr(span, "val"))
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .is_some_and(|value| value > 1);
+                        (text, merged)
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                // 合并单元格的表格靠空单元格占位，去掉它们后标题和内容才能对齐显示。
+                if cells.iter().any(|(_, merged)| *merged) {
+                    cells
+                        .into_iter()
+                        .filter(|(text, _)| !text.is_empty())
+                        .map(|(text, _)| text)
+                        .collect()
+                } else {
+                    cells.into_iter().map(|(text, _)| text).collect()
+                }
             })
             .filter(|cells| cells.iter().any(|cell| !cell.is_empty()))
             .collect::<Vec<_>>();
@@ -584,44 +584,49 @@ fn read_image(
     Ok(Some(ExtractedImage { id, format, bytes }))
 }
 
-fn finish_diagram(
-    docx: &mut Docx,
-    span: &mut Option<SourceSpan>,
-    rows: &mut Vec<Vec<String>>,
-    images: &mut Vec<Vec<u8>>,
-    image_complete: &mut bool,
-) {
-    if rows.is_empty() {
-        *span = None;
-        images.clear();
-        *image_complete = true;
-        return;
-    }
-    let Some(source) = span.take() else {
-        rows.clear();
-        images.clear();
-        *image_complete = true;
+pub(super) struct DiagramParagraph<'a, 'input> {
+    pub node: Node<'a, 'input>,
+    pub body_index: Option<usize>,
+    number: u32,
+    row: Option<Vec<String>>,
+}
+
+fn finish_diagram(docx: &mut Docx, paragraphs: &mut Vec<DiagramParagraph<'_, '_>>) {
+    let mut parts = std::mem::take(paragraphs);
+    let Some(end) = parts.iter().rposition(|part| part.row.is_some()) else {
         return;
     };
+    parts.truncate(end + 1);
+    let source = SourceSpan {
+        first: parts[0].number,
+        last: parts[end].number,
+    };
     let id = docx.figures.len() as u32 + 1;
-    let rows = std::mem::take(rows);
+    let anchored = super::drawing::AnchoredDiagram::read(id, &parts);
+    let (rows, text_nodes): (Vec<_>, Vec<_>) = parts
+        .into_iter()
+        .filter_map(|part| Some((part.row?, part.node)))
+        .unzip();
     docx.figures.push(ReviewFigure {
         id,
         source,
         content: ReviewFigureContent::Diagram { rows },
     });
-    if *image_complete
-        && !images.is_empty()
-        && let Some(bytes) = super::drawing::combine_vertical(images)
-    {
+    if let Some(diagram) = anchored {
+        docx.drawings.anchored.push(diagram);
+        return;
+    }
+    let images = text_nodes
+        .into_iter()
+        .map(|node| super::drawing::render_paragraph(node).ok().flatten())
+        .collect::<Option<Vec<_>>>();
+    if let Some(bytes) = images.and_then(|images| super::drawing::combine_vertical(&images)) {
         docx.images.push(ExtractedImage {
             id,
             format: ReviewImageFormat::Png,
             bytes,
         });
     }
-    images.clear();
-    *image_complete = true;
 }
 
 fn source_child_index(parent: Node<'_, '_>, child: Node<'_, '_>) -> Option<usize> {

@@ -489,7 +489,7 @@ impl Desktop {
     }
 
     pub(crate) fn apply_workflow_draft(&mut self) {
-        let config = self.workflow.state.draft.as_ref().or_else(|| {
+        let config = self.workflow.input_draft_for_editor().or_else(|| {
             self.system_input
                 .state
                 .as_ref()
@@ -555,6 +555,10 @@ impl Desktop {
             .state
             .as_ref()
             .is_some_and(|s| s.current_for(job));
+        if self.plan_docked() && !current {
+            self.edit_docked_input(cx);
+            return;
+        }
         self.workflow.show_input_draft = false;
         self.stop_audio();
         self.system_input.copied = None;
@@ -985,7 +989,9 @@ impl Desktop {
     }
 
     pub(super) fn start_system_input(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some()
+        if self.workflow.show_input_draft
+            || !self.workflow.allows_manual_changes()
+            || self.busy.is_some()
             || self.system_input.inline_editor_field.is_some()
             || self.system_input.paper_picker.is_some()
         {

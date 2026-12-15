@@ -77,6 +77,8 @@ impl Desktop {
                                     points.iter().map(|point| passage(point.clone(), 15., 22.)),
                                 )
                                 .into_any_element()
+                        } else if matches!(&figure.content, ReviewFigureContent::Table { .. }) {
+                            self.figure_preview(figure, FigureSize::FullWidth, palette, cx)
                         } else {
                             self.figure_with_size(figure, FigureSize::FullWidth, palette, cx)
                         }

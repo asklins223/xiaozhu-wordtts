@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use uuid::Uuid;
 use wordtts_protocol::{
-    EntryReceipt, EntryUnit, Job, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup,
-    ReviewImageFormat, SystemInputConfig,
+    EntryReceipt, EntryUnit, Job, PaperSection, ReviewEntry, ReviewFigureContent, ReviewGroup,
+    SystemInputConfig,
 };
 
 use crate::browser::{Browser, text_control};
@@ -20,6 +20,7 @@ use crate::store::Store;
 mod answers;
 mod audio;
 mod base;
+mod figures;
 mod response;
 mod retelling;
 mod scoring;
@@ -445,8 +446,21 @@ fn fill_section(
         } else {
             card
         };
-        fill_figure_fields(page, store, job, &figure_ids, &scope, &number)
-            .with_context(|| format!("录入「{}」第{number}题配图", section.title))?;
+        let retelling_format = section.paper_section == Some(PaperSection::Retelling)
+            || matches!(
+                section.title.as_str(),
+                "听后转述" | "信息转述" | "第二节 · 信息转述"
+            );
+        fill_figure_fields(
+            page,
+            store,
+            job,
+            &figure_ids,
+            &scope,
+            &number,
+            retelling_format,
+        )
+        .with_context(|| format!("录入「{}」第{number}题配图", section.title))?;
     }
     Ok(())
 }
@@ -508,60 +522,6 @@ fn material_plays(entry: &ReviewEntry, segment_id: u32, info_acquisition: bool) 
             .find(|material| material.segment_id == segment_id)
             .and_then(|material| material.plays)
     }
-}
-
-fn rendered_figure(store: &Store, job: &Job, figure: &ReviewFigure) -> Result<std::path::PathBuf> {
-    let render = store
-        .review_layout(job.id)?
-        .render
-        .context("文稿缺少真实页面渲染")?;
-    let (page_index, page) = render
-        .pages
-        .iter()
-        .enumerate()
-        .find(|(_, page)| {
-            page.blocks
-                .iter()
-                .any(|block| figure.source.contains(block.paragraph))
-        })
-        .context("无法定位配图所在原文页")?;
-    let blocks = page
-        .blocks
-        .iter()
-        .filter(|block| figure.source.contains(block.paragraph))
-        .collect::<Vec<_>>();
-    ensure!(!blocks.is_empty(), "原文配图块不存在");
-    let left = blocks
-        .iter()
-        .map(|block| block.x)
-        .fold(f32::INFINITY, f32::min);
-    let top = blocks
-        .iter()
-        .map(|block| block.y)
-        .fold(f32::INFINITY, f32::min);
-    let right = blocks
-        .iter()
-        .map(|block| block.x + block.width)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let bottom = blocks
-        .iter()
-        .map(|block| block.y + block.height)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let source = store.review_page_path(job.id, page_index as u32 + 1);
-    let image = image::open(&source).context("无法读取原文页面图片")?;
-    let scale_x = image.width() as f32 / page.width;
-    let scale_y = image.height() as f32 / page.height;
-    let x = ((left - 4.).max(0.) * scale_x).floor() as u32;
-    let y = ((top - 4.).max(0.) * scale_y).floor() as u32;
-    let right = (((right + 4.).min(page.width)) * scale_x).ceil() as u32;
-    let bottom = (((bottom + 4.).min(page.height)) * scale_y).ceil() as u32;
-    ensure!(right > x && bottom > y, "原文配图块尺寸无效");
-    let cropped = image.crop_imm(x, y, right - x, bottom - y);
-    let directory = store.job_dir(job.id).join("review/generated");
-    std::fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("{}.png", figure.id));
-    cropped.save(&path).context("无法生成原文配图")?;
-    Ok(path)
 }
 
 fn material_audio_description(entry: &ReviewEntry, occurrence: usize) -> String {
@@ -668,9 +628,18 @@ fn fill_figure_fields(
     figure_ids: &[u32],
     scope: &str,
     number: &str,
+    retelling_format: bool,
 ) -> Result<()> {
     for figure_id in figure_ids {
-        fill_figure_field(page, store, job, *figure_id, scope, number, false)?;
+        fill_figure_field(
+            page,
+            store,
+            job,
+            *figure_id,
+            scope,
+            number,
+            retelling_format,
+        )?;
     }
     Ok(())
 }
@@ -749,28 +718,20 @@ fn figure_path(
         .as_ref()
         .and_then(|review| review.figures.iter().find(|figure| figure.id == figure_id))
         .context("题目引用的图片不存在")?;
-    let path = match &figure.content {
-        ReviewFigureContent::Image { format } => {
-            store.review_image_path(job.id, figure.id, *format)
-        }
-        ReviewFigureContent::Diagram { .. } if retelling_format => {
-            let path = store.review_image_path(job.id, figure.id, ReviewImageFormat::Png);
-            ensure!(path.is_file(), "思维导图没有完整的矢量截图；已停止截图上传");
-            path
-        }
-        ReviewFigureContent::Table { .. }
-        | ReviewFigureContent::Diagram { .. }
-        | ReviewFigureContent::ParagraphRange { .. } => rendered_figure(store, job, figure)?,
-        ReviewFigureContent::Unavailable => {
-            anyhow::bail!("题目引用的配图无法读取，请先修复原文核对")
-        }
-    };
+    let path = figures::figure_source(store, job, figure)?;
     let path = if retelling_format && let Some(map_id) = prompt_map_id {
         ensure!(
-            matches!(figure.content, ReviewFigureContent::ParagraphRange { .. }),
+            matches!(figure.content, ReviewFigureContent::ParagraphRange { .. })
+                || figure.id == map_id,
             "首张阅图图片缺少独立的提示语区域"
         );
-        let map = store.review_image_path(job.id, map_id, ReviewImageFormat::Png);
+        let map_figure = job
+            .manuscript
+            .review
+            .as_ref()
+            .and_then(|review| review.figures.iter().find(|figure| figure.id == map_id))
+            .context("首张阅图图片引用的思维导图不存在")?;
+        let map = figures::figure_source(store, job, map_figure)?;
         ensure!(map.is_file(), "首张阅图图片引用的思维导图不存在");
         retelling_prompt_screenshot(
             store,
@@ -779,7 +740,7 @@ fn figure_path(
             cue_text.context("信息转述首图缺少录音提示文字")?,
             &map,
         )?
-    } else if retelling_format {
+    } else if retelling_format || matches!(figure.content, ReviewFigureContent::Diagram { .. }) {
         retelling_screenshot(store, job, figure.id, &path)?
     } else {
         path

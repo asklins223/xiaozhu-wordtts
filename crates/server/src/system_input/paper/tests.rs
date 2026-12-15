@@ -20,6 +20,7 @@ mod controls;
 mod images;
 mod imitation;
 mod retelling;
+mod wuhan;
 
 fn test_scoring(keyword: &str, wrong_answer: Option<&str>) -> ReviewScoring {
     let field = |text: &str| ReviewScoringField {
@@ -963,11 +964,14 @@ fn response_group() -> ReviewGroup {
     }
 }
 
-fn response_fixture_page() -> String {
-    response_fixture_page_with_misdirected_audio(false)
+enum ResponseFixture {
+    Sections,
+    MisdirectedAudio,
+    Continuous,
 }
 
-fn response_fixture_page_with_misdirected_audio(misdirected: bool) -> String {
+fn response_fixture_page(layout: ResponseFixture) -> String {
+    let continuous = matches!(layout, ResponseFixture::Continuous);
     let card = |prefix: &str, number: u32, second: bool, audio_target: &str, shown: &str| {
         let guidance = if second {
             format!(
@@ -990,43 +994,48 @@ fn response_fixture_page_with_misdirected_audio(misdirected: bool) -> String {
 <div><span>答案2</span><input id="{prefix}-a2"><button onclick="this.parentElement.remove()">删除</button></div>
 <button onclick="addAnswer(this,'{prefix}')">添加答案</button>
 <div class="weightInputContent"><input id="{prefix}-weight" value="0.6"></div>
+<div><span>关键字 *</span><input id="{prefix}-keyword" value="旧关键词"></div>
+<div><textarea id="{prefix}-wrong" placeholder="请输入错误答案">旧错误答案</textarea></div>
+<div class="contentImgBorder"><input type="file" accept="image/png" onchange="this.nextElementSibling.src=window.URL.createObjectURL(this.files[0])"><img width="40" height="24"></div>
 <div><span>分数</span><input id="{prefix}-score"></div>
 <div><span>答题时长(秒)</span><input id="{prefix}-time"></div>
 </div>"#
         )
     };
-    let mut outline = String::from(
-        r#"<div class="partName">二、听后应答</div><div class="oneWord">第一节 听句子，朗读正确应答语</div>"#,
-    );
-    for number in 1..=5 {
-        outline.push_str(&format!(
-            r#"<div class="qBox" onclick="mount('first')">第{number}题(录音题)</div>"#
-        ));
-    }
-    outline.push_str(r#"<div class="oneWord">第二节 听对话，口头回答问题</div>"#);
-    for number in 1..=5 {
-        outline.push_str(&format!(
-            r#"<div class="qBox" onclick="mount('second')">第{number}题(录音题)</div>"#
-        ));
-    }
-    let first: String = (1..=5)
-        .map(|number| {
-            let prefix = format!("s1c{number}");
-            let own = format!("{prefix}-name");
-            let (audio_target, shown) = match (misdirected, number) {
-                (true, 1) => (String::from("s1c2-name"), ""),
-                (true, 2) => (own, "0001.mp3"),
-                _ => (own, ""),
+    let mut outline = String::from(r#"<div class="partName">二、听后应答</div>"#);
+    let mut panels = String::new();
+    for (section, id, title) in [
+        (1, "first", "第一节 听句子，朗读正确应答语"),
+        (2, "second", "第二节 听对话，口头回答问题"),
+    ] {
+        let target = if continuous { "first" } else { id };
+        if !continuous {
+            outline.push_str(&format!(r#"<div class="oneWord">{title}</div>"#));
+        }
+        if !continuous || section == 1 {
+            panels.push_str(&format!(r#"<div id="{id}" class="panel">"#));
+        }
+        for index in 1..=5 {
+            let number = if continuous {
+                10 + 5 * (section - 1) + index
+            } else {
+                index
             };
-            card(&prefix, number, false, &audio_target, shown)
-        })
-        .collect();
-    let second: String = (1..=5)
-        .map(|number| {
-            let prefix = format!("s2c{number}");
-            card(&prefix, number, true, &format!("{prefix}-name"), "")
-        })
-        .collect();
+            outline.push_str(&format!(
+                r#"<div class="qBox" onclick="mount('{target}')">第{number}题(录音题)</div>"#
+            ));
+            let prefix = format!("s{section}c{index}");
+            let (audio_target, shown) = match (&layout, section, index) {
+                (ResponseFixture::MisdirectedAudio, 1, 1) => (String::from("s1c2-name"), ""),
+                (ResponseFixture::MisdirectedAudio, 1, 2) => (format!("{prefix}-name"), "0001.mp3"),
+                _ => (format!("{prefix}-name"), ""),
+            };
+            panels.push_str(&card(&prefix, number, section == 2, &audio_target, shown));
+        }
+        if !continuous || section == 2 {
+            panels.push_str("</div>");
+        }
+    }
     format!(
         r#"<!doctype html><meta charset="utf-8">
 <style>
@@ -1036,8 +1045,7 @@ fn response_fixture_page_with_misdirected_audio(misdirected: bool) -> String {
 .editor-content {{ min-height: 24px; min-width: 120px; border: 1px solid silver; white-space: pre-wrap; }}
 </style>
 <body><div id="outline">{outline}</div><div id="log"></div>
-<div id="first" class="panel">{first}</div>
-<div id="second" class="panel">{second}</div>
+{panels}
 <script>
 function mount(id) {{
   document.querySelectorAll('.panel').forEach(panel => panel.style.display = 'none');
@@ -1045,7 +1053,7 @@ function mount(id) {{
   document.getElementById('log').append(id + ';');
 }}
 function addAnswer(button, prefix) {{
-  const count = document.querySelectorAll('[id^="' + prefix + '-a"]').length + 1;
+  const count = document.querySelectorAll('input:not([type="file"])[id^="' + prefix + '-a"]').length + 1;
   button.insertAdjacentHTML('beforebegin', '<div><span>答案' + count + '</span><input id="' + prefix + '-a' + count + '"><button onclick="this.parentElement.remove()">删除</button></div>');
 }}
 </script></body>"#
@@ -1055,35 +1063,8 @@ function addAnswer(button, prefix) {{
 #[test]
 #[ignore = "requires an installed Chromium browser"]
 fn fills_response_sections_in_their_question_page_scope_and_reads_back() -> Result<()> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let server_stop = stop.clone();
-    let body = response_fixture_page();
-    let page_fixture = thread::spawn(move || -> Result<()> {
-        while !server_stop.load(Ordering::Relaxed) {
-            let (mut stream, _) = match listener.accept() {
-                Ok(client) => client,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_millis(300)))?;
-            let mut request = [0_u8; 4096];
-            if stream.read(&mut request).is_ok_and(|length| length > 0) {
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        }
-        Ok(())
-    });
+    let (address, stop, page_fixture) =
+        serve_fixture(response_fixture_page(ResponseFixture::Sections))?;
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
     let job = segmented_paper_job(&store, Uuid::new_v4(), response_group(), 10)?;
@@ -1135,7 +1116,7 @@ fn fills_response_sections_in_their_question_page_scope_and_reads_back() -> Resu
         assert_eq!(text("log").as_deref(), Some("first;second;first;second;"));
         assert_eq!(
             text("firstPrompt").as_deref(),
-            Some("★ Yes, I do. ★ No problem. ★ That's right.")
+            Some("★Yes, I do. ★No problem. ★That's right.")
         );
         assert_eq!(text("firstText").as_deref(), Some("Recording 1."));
         assert_eq!(text("firstAudio").as_deref(), Some("0001.mp3"));
@@ -1183,35 +1164,8 @@ fn fills_response_sections_in_their_question_page_scope_and_reads_back() -> Resu
 #[test]
 #[ignore = "requires an installed Chromium browser"]
 fn audio_wait_ignores_the_same_file_name_on_another_question() -> Result<()> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let server_stop = stop.clone();
-    let body = response_fixture_page_with_misdirected_audio(true);
-    let page_fixture = thread::spawn(move || -> Result<()> {
-        while !server_stop.load(Ordering::Relaxed) {
-            let (mut stream, _) = match listener.accept() {
-                Ok(client) => client,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_millis(300)))?;
-            let mut request = [0_u8; 4096];
-            if stream.read(&mut request).is_ok_and(|length| length > 0) {
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        }
-        Ok(())
-    });
+    let (address, stop, page_fixture) =
+        serve_fixture(response_fixture_page(ResponseFixture::MisdirectedAudio))?;
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
     let job = segmented_paper_job(&store, Uuid::new_v4(), response_group(), 10)?;
@@ -1251,7 +1205,8 @@ fn audio_wait_ignores_the_same_file_name_on_another_question() -> Result<()> {
     result
 }
 
-fn parsed_paper_job(store: &Store, id: Uuid, manuscript: Manuscript) -> Result<Job> {
+fn parsed_paper_job(store: &Store, id: Uuid, parsed: crate::source::ParsedSource) -> Result<Job> {
+    let manuscript = parsed.manuscript;
     let audio = manuscript
         .segments
         .iter()
@@ -1282,7 +1237,7 @@ fn parsed_paper_job(store: &Store, id: Uuid, manuscript: Manuscript) -> Result<J
         audio,
         error: None,
     };
-    store.create(&job, Vec::new(), None, None)?;
+    store.create(&job, parsed.images, parsed.pages, None)?;
     fs::create_dir_all(store.generation_dir(&job))?;
     for segment in &job.manuscript.segments {
         fs::write(store.clip_path(&job, segment.id), b"mp3")?;
@@ -1338,7 +1293,7 @@ function mount() {{
   document.getElementById('panel').style.display = 'block';
 }}
 function addAnswer(button, prefix) {{
-  const count = document.querySelectorAll('[id^="' + prefix + '-a"]').length + 1;
+  const count = document.querySelectorAll('input:not([type="file"])[id^="' + prefix + '-a"]').length + 1;
   button.insertAdjacentHTML('beforebegin', '<div><span>答案' + count + '</span><input id="' + prefix + '-a' + count + '"><button onclick="this.parentElement.remove()">删除</button></div>');
 }}
 </script></body>"#
@@ -1352,7 +1307,7 @@ fn standalone_response_fills_real_manuscript_and_reports_readback_errors() -> Re
         .join("../../examples/documents")
         .join("S1-听后应答.docx");
     let parsed = crate::source::parse(&path, "S1-听后应答.docx".into(), SourceFormat::Docx)?;
-    let manuscript = parsed.manuscript;
+    let manuscript = &parsed.manuscript;
     {
         let review = manuscript.review.as_ref().context("S1 未识别为试卷")?;
         assert_eq!(review.kind, ReviewKind::Paper);
@@ -1405,7 +1360,7 @@ fn standalone_response_fills_real_manuscript_and_reports_readback_errors() -> Re
     });
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_path_buf())?;
-    let job = parsed_paper_job(&store, Uuid::new_v4(), manuscript)?;
+    let job = parsed_paper_job(&store, Uuid::new_v4(), parsed)?;
     let suite = job
         .manuscript
         .review
@@ -1460,8 +1415,7 @@ fn standalone_response_fills_real_manuscript_and_reports_readback_errors() -> Re
             let prompt = entry
                 .options
                 .iter()
-                // 旧版把参考答案合并进卡片题干时保留每项开头的 ★。
-                .map(|option| format!("★ {}", option.text.trim()))
+                .map(|option| format!("★{}", option.text.trim()))
                 .collect::<Vec<_>>()
                 .join(" ");
             assert_eq!(actual[index]["prompt"].as_str(), Some(prompt.as_str()));

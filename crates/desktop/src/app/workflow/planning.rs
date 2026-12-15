@@ -9,6 +9,7 @@ use gpui::{FontWeight, Window};
 use std::time::Instant;
 mod decision;
 mod details;
+mod snapshot;
 use decision::{Next, PlanSummary};
 use wordtts_protocol::{
     AudioApproval, GenerationIntent, IssueKind, PendingSpeech, SpeechCheck, SpeechResolution,
@@ -27,23 +28,30 @@ pub(super) struct PlanUi {
     page_motion: PageMotion,
     received: Option<Instant>,
     readout: details::Readout,
-    scroll: gpui::ScrollHandle,
+    pub(super) scroll: gpui::ScrollHandle,
     show_intents: bool,
     show_units: bool,
     show_voices: bool,
     pub(super) editing_voices: bool,
     loading: Option<Uuid>,
+    conflict: Option<Box<wordtts_protocol::Job>>,
+    pub(super) feedback: Option<String>,
     check: Option<(Uuid, Option<String>)>,
 }
 
 impl Desktop {
     pub(crate) fn begin_plan(&mut self, cx: &mut Context<Self>) {
-        self.workflow.plan = Default::default();
         self.workflow.review = review::Picker::default();
+        self.workflow.plan.editing_voices = false;
+        self.workflow.plan.feedback = None;
         let goal = if self.review.entry_open {
             AutomationGoal::Platform
         } else {
-            self.workflow_resume_goal().unwrap_or(AutomationGoal::Audio)
+            self.workflow
+                .plan
+                .goal
+                .or_else(|| self.workflow.state.run.as_ref().map(|run| run.goal))
+                .unwrap_or(AutomationGoal::Audio)
         };
         self.load_plan(goal, cx);
     }
@@ -54,21 +62,17 @@ impl Desktop {
     }
 
     pub(super) fn load_plan(&mut self, goal: AutomationGoal, cx: &mut Context<Self>) {
-        self.workflow.plan.loading = None;
-        self.workflow.plan.segment_page = None;
-        self.workflow.plan.scroll = Default::default();
-        self.workflow.plan.show_intents = false;
-        self.workflow.plan.show_units = false;
+        self.workflow.plan.invalidate();
+        if self.workflow.plan.goal != Some(goal) {
+            self.workflow.plan.scroll = Default::default();
+            self.workflow.plan.show_units = false;
+            self.workflow.plan.feedback = None;
+        }
         if goal == AutomationGoal::Audio && self.workflow.plan.input_suggestions {
             self.workflow.plan.input_suggestions = false;
             self.workflow.review = Default::default();
         }
         self.workflow.plan.goal = Some(goal);
-        self.workflow.plan.policy = SubmissionPolicy::ReviewFirst;
-        self.workflow.plan.ready = None;
-        self.workflow.plan.received = None;
-        self.workflow.plan.page_motion = Default::default();
-        self.workflow.plan.readout = Default::default();
         if self.workflow.active() || self.workflow.pending() || self.workflow.command {
             return;
         }
@@ -109,7 +113,16 @@ impl Desktop {
                     .actions
                     .contains(&wordtts_protocol::WorkflowAction::Plan)
                     .then(|| client.workflow_plan(id, &query));
-                Ok((state, plan))
+                // 预检失败时才回读整份文稿，区分版本变化和普通请求失败。
+                let updated = if plan.as_ref().is_some_and(|p| p.is_err()) {
+                    client
+                        .job(id)
+                        .ok()
+                        .filter(|j| j.archived || j.version > query.generation.expected_version)
+                } else {
+                    None
+                };
+                Ok((state, plan, updated))
             },
             move |this, result, cx| {
                 if this.workflow.job_id != Some(id) || this.workflow.plan.loading != Some(token) {
@@ -117,7 +130,7 @@ impl Desktop {
                 }
                 this.workflow.plan.loading = None;
                 match result {
-                    Ok((state, plan)) => {
+                    Ok((state, plan, updated)) => {
                         if state.seq < this.workflow.state.seq
                             || this.workflow.pending()
                             || this.workflow.command
@@ -127,7 +140,19 @@ impl Desktop {
                             cx.notify();
                             return;
                         }
+                        if this.workflow.state.draft_revision != state.draft_revision {
+                            this.workflow.review = Default::default();
+                        }
                         this.workflow.state = state;
+                        this.workflow.connection_error = None;
+                        if let Some(latest) = updated {
+                            this.receive_newer_job(latest, cx);
+                            return;
+                        }
+                        if !this.workflow.active() && this.restore_reviewed_voices() {
+                            this.load_plan(goal, cx);
+                            return;
+                        }
                         let Some(plan) = plan else {
                             if this.workflow.active() {
                                 this.observe_workflow(Duration::ZERO, cx);
@@ -148,14 +173,11 @@ impl Desktop {
                                 if plan.goal == goal
                                     && plan.draft_revision
                                         == this.workflow.state.draft_revision
-                                    && this
-                                        .job
-                                        .as_ref()
-                                        .is_some_and(|job| job.version == plan.job_version) =>
+                                    && request.generation.expected_version == plan.job_version
+                                    && this.request_is_current(&request) =>
                             {
                                 let job = this.job.as_ref().unwrap();
-                                this.workflow.plan.readout =
-                                    details::Readout::new(&plan, &job.manuscript);
+                                this.workflow.plan.readout = details::Readout::new(&plan, job);
                                 this.workflow.plan.received = Some(Instant::now());
                                 this.workflow.plan.ready = Some((request, std::rc::Rc::new(plan)));
                             }
@@ -428,8 +450,12 @@ impl Desktop {
     }
 
     fn plan_voices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workflow.plan.editing_voices = true;
-        if self.job.as_ref().is_some_and(|j| j.stage == Stage::Ready) && self.adjustments.is_none()
+        self.begin_plan_voice_edit();
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| matches!(j.stage, Stage::Ready | Stage::Accepted))
+            && self.adjustments.is_none()
         {
             self.adjust(window, cx);
         } else {
@@ -437,10 +463,17 @@ impl Desktop {
         }
     }
 
-    fn configure_plan(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, plan)) = &self.workflow.plan.ready {
-            self.workflow.state.draft = plan.config.clone();
+    pub(crate) fn edit_docked_input(&mut self, cx: &mut Context<Self>) {
+        if self.workflow.plan.goal != Some(AutomationGoal::Platform) {
+            self.overlay = None;
+            self.load_plan(AutomationGoal::Platform, cx);
+        } else if self.workflow.plan.ready.is_some() {
+            self.configure_plan(cx);
         }
+    }
+
+    fn configure_plan(&mut self, cx: &mut Context<Self>) {
+        self.workflow.plan.feedback = None;
         self.open_workflow_draft(cx);
     }
 
@@ -474,6 +507,9 @@ impl Desktop {
                     .overflow_y_scroll()
                     .child(self.pending_choices(p, cx)),
             );
+        }
+        if self.workflow.plan.conflict.is_some() {
+            return panel.child(self.plan_conflict(p, cx));
         }
         let Some(plan) = self.workflow.plan.ready.as_ref().map(|(_, p)| p.clone()) else {
             let message = if self.workflow.plan.loading.is_some() {
@@ -600,16 +636,12 @@ impl Desktop {
             stage,
             job.approval,
             self.workflow.plan.policy,
-            self.adjustments.as_ref().is_some_and(|a| {
-                a.settings != job.settings
-                    || a.selection.iter().copied().ne(job
-                        .manuscript
-                        .segments
-                        .iter()
-                        .map(|s| s.included))
-            }),
+            self.reading_changed(),
         );
         let mut content = div().flex().flex_col().pb(px(8.));
+        if let Some(message) = &self.workflow.plan.feedback {
+            content = content.child(caption(message.clone(), p.success).pb(px(8.)));
+        }
         if let Some(error) = self
             .workflow
             .error
@@ -621,6 +653,27 @@ impl Desktop {
             && let Some(reason) = self.input_failure_detail()
         {
             content = content.child(caption(format!("录入详情 · {reason}"), p.error).pb(px(8.)));
+        } else if let Some(run) = self.current_workflow_run().filter(|r| {
+            r.goal == goal
+                && matches!(
+                    r.status,
+                    AutomationStatus::Waiting | AutomationStatus::Stopped
+                )
+                && !matches!(
+                    r.blocker,
+                    Some(
+                        wordtts_protocol::AutomationBlocker::Resource
+                            | wordtts_protocol::AutomationBlocker::AudioReview
+                            | wordtts_protocol::AutomationBlocker::Input
+                            | wordtts_protocol::AutomationBlocker::Voices
+                    )
+                )
+        }) {
+            let message = run
+                .message
+                .clone()
+                .unwrap_or_else(|| "已停止，请核对剩余工作后继续。".into());
+            content = content.child(caption(message, p.warning).pb(px(8.)));
         } else if let Some(error) = self
             .current_workflow_run()
             .filter(|r| r.status == AutomationStatus::Failed)
@@ -635,7 +688,10 @@ impl Desktop {
             content = content.child(caption(format!("上次执行失败 · {error}"), p.error).pb(px(8.)));
         }
         content = content.child(enter(self.plan_audio_details(&plan, stage, p, cx), 0.));
-        if matches!(stage, Stage::Draft | Stage::Failed) || !plan.scheduled.is_empty() {
+        if matches!(stage, Stage::Draft | Stage::Failed)
+            || !plan.scheduled.is_empty()
+            || summary.next == Next::Voices
+        {
             content = content.child(enter(self.plan_voice_details(stage, p, cx), 0.03));
         }
         if goal == AutomationGoal::Platform {
@@ -676,6 +732,22 @@ impl Desktop {
             .border_color(p.border)
             .pt(px(13.))
             .gap(px(9.));
+        if let Some(run) = self.current_workflow_run().filter(|run| {
+            run.goal == plan.goal
+                && run.status == AutomationStatus::Waiting
+                && run.blocker == Some(wordtts_protocol::AutomationBlocker::Resource)
+                && summary.next == Next::Start
+        }) {
+            let message = run.message.as_deref().unwrap_or("请稍后继续生成");
+            footer = footer.child(caption(
+                format!(
+                    "{message} · 已有 {} 段，待处理 {} 段",
+                    plan.retained.len(),
+                    plan.scheduled.len()
+                ),
+                p.warning,
+            ));
+        }
         if summary.can_skip {
             let auto = self.workflow.plan.policy == SubmissionPolicy::SubmitVerifiedPlan;
             let check = div()
@@ -729,7 +801,14 @@ impl Desktop {
                 move |this, window, cx| match next {
                     Next::Voices => this.plan_voices(window, cx),
                     Next::Configure => this.configure_plan(cx),
-                    Next::Back | Next::Done => this.close_overlay_panel(window, cx),
+                    Next::Back => this.close_overlay_panel(window, cx),
+                    Next::Done => {
+                        this.undock_plan();
+                        this.overlay = None;
+                        this.review.entry_open = true;
+                        this.refresh_system_input(cx);
+                    }
+                    Next::Keep => this.discard_reading_adjustments(cx),
                     Next::Start => this.execute_plan(cx),
                     Next::Confirm => this.confirm_workflow_audio(cx),
                     Next::Export => {
@@ -745,7 +824,32 @@ impl Desktop {
             .font_weight(FontWeight::SEMIBOLD)
             .flex_1();
         let mut actions = div().flex().items_center().gap(px(8.));
+        if next == Next::Keep {
+            let recordings = !plan.recordings.is_empty();
+            let goal = plan.goal;
+            actions = actions.child(self.control(
+                "plan-check-replacement",
+                if recordings {
+                    "查看替换范围"
+                } else {
+                    "查看重做范围"
+                },
+                Tone::Secondary,
+                enabled,
+                p,
+                cx,
+                move |this, _, cx| {
+                    this.workflow.plan.intent = if recordings {
+                        GenerationIntent::ReplaceRecordings
+                    } else {
+                        GenerationIntent::RegenerateAll
+                    };
+                    this.load_plan(goal, cx);
+                },
+            ));
+        }
         if matches!(next, Next::Confirm | Next::Export) {
+            let playing = self.player.as_ref().is_some_and(|player| player.playing());
             let listen = self
                 .control(
                     "plan-listen",
@@ -753,8 +857,12 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .child(icon(Icon::Play, p.ink, 13.))
-                        .child("试听"),
+                        .child(icon(
+                            if playing { Icon::Pause } else { Icon::Play },
+                            p.ink,
+                            13.,
+                        ))
+                        .child(if playing { "暂停" } else { "试听" }),
                     Tone::Secondary,
                     enabled,
                     p,
@@ -765,9 +873,8 @@ impl Desktop {
                         }
                         if this.review.model.is_some() {
                             this.open_audio_review(cx);
-                        } else {
-                            this.play(cx);
                         }
+                        this.play(cx);
                     },
                 )
                 .rounded_full()

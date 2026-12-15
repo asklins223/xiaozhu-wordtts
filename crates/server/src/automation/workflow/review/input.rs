@@ -181,6 +181,7 @@ pub(super) fn plan(
     job: &Job,
     previous: Option<SystemInputConfig>,
     proposed: InputSuggestion,
+    preview: Option<SystemInputConfig>,
 ) -> Result<Plan, ServiceError> {
     let InputSuggestion {
         config,
@@ -256,6 +257,23 @@ pub(super) fn plan(
             current
         }
     };
+    let visible = preview.as_ref().unwrap_or(&config);
+    for row in &mut rows {
+        let value = match (visible, row.options.first()) {
+            (SystemInputConfig::Paper(paper), Some(Edit::Paper(field))) => field.display(paper),
+            (SystemInputConfig::Paper(paper), Some(Edit::Template(_))) => {
+                paper.template_name.clone()
+            }
+            (SystemInputConfig::Paper(paper), Some(Edit::PaperType(_))) => {
+                PaperField::Type.display(paper)
+            }
+            (SystemInputConfig::Textbook(book), Some(Edit::Textbook { index, field })) => {
+                field.display(book, *index)
+            }
+            _ => continue,
+        };
+        row.public.current = (!value.is_empty()).then_some(value);
+    }
     Ok(Plan {
         base: Base::Input {
             current,

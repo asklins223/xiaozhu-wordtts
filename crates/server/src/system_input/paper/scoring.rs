@@ -22,6 +22,10 @@ pub(super) fn fill(page: &mut Page<'_>, card: &str, scoring: &ReviewScoring) -> 
             if actual != expected {
                 page.fill_expression(&format!("({inputs})[0]"), expected)
                     .with_context(|| format!("填写「{label}」"))?;
+                ensure!(
+                    read_value(page, &inputs, label)?.as_deref() == Some(expected),
+                    "填写后的「{label}」与文稿不一致"
+                );
             }
         } else {
             ensure!(expected.is_empty(), "试题缺少「{label}」输入框");
@@ -110,15 +114,16 @@ fn field_inputs(card: &str, label: &str) -> String {
         r#"(() => {{
             const card = ({card});
             if (!card) return [];
-            const label = {label:?};
+            const labels = {label:?} === '关键词' ? ['关键词', '关键字'] : ['错误回答', '错误答案'];
+            const matches = text => labels.includes(text.replace(/[\s*＊:：]/g, ''));
             const visible = el => el.getBoundingClientRect().width > 0
                 && el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility === 'visible';
             const controls = Array.from(card.querySelectorAll('input:not([type="file"]), textarea')).filter(visible);
-            const prompted = controls.filter(input => input.placeholder === '请输入' + label);
+            const prompted = controls.filter(input => matches(input.placeholder.replace(/^请输入/, '')));
             if (prompted.length) return prompted;
             const labeled = new Set();
             for (const node of card.querySelectorAll('*')) {{
-                if (node.children.length || node.textContent.trim() !== label || !visible(node)) continue;
+                if (node.children.length || !matches(node.textContent) || !visible(node)) continue;
                 for (let row = node.parentElement; row && row !== card; row = row.parentElement) {{
                     const inputs = controls.filter(input => row.contains(input));
                     if (inputs.length === 1) labeled.add(inputs[0]);

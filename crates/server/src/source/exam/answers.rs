@@ -42,6 +42,11 @@ impl Answers {
     }
 }
 
+pub(super) fn answer_matches_option(option: &str, answer: &str) -> bool {
+    let normalize = |text: &str| text.trim().trim_end_matches(['.', '。']).to_owned();
+    normalize(option) == normalize(answer)
+}
+
 pub(super) fn scoring_annotation(line: &str) -> Option<(&str, &str)> {
     let (label, text) = line.split_once([':', '：'])?;
     let label = label.trim();
@@ -51,18 +56,31 @@ pub(super) fn scoring_annotation(line: &str) -> Option<(&str, &str)> {
         .then_some((label, text.trim()))
 }
 
+fn normalize_expression(text: &str) -> String {
+    text.split("||")
+        .map(|alternative| {
+            alternative
+                .split('*')
+                .map(str::trim)
+                .filter(|term| !term.is_empty())
+                .collect::<Vec<_>>()
+                .join("*")
+        })
+        .filter(|alternative| !alternative.is_empty())
+        .collect::<Vec<_>>()
+        .join("||")
+}
+
 fn record_scoring(scoring: &mut ReviewScoring, label: &str, text: &str, source: SourceSpan) {
     // 每个字段使用文稿中的一整条表达式，编号行和权重标注只用于隔离正文。
     let field = match label {
-        "关键词" => &mut scoring.keyword,
+        "关键词" | "关键字" => &mut scoring.keyword,
         "错误回答" | "错误答案" => &mut scoring.wrong_answer,
         _ => return,
     };
+    let text = normalize_expression(text);
     if !text.is_empty() {
-        field.get_or_insert_with(|| ReviewScoringField {
-            text: text.to_owned(),
-            source,
-        });
+        field.get_or_insert_with(|| ReviewScoringField { text, source });
     }
 }
 

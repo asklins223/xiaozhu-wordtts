@@ -177,6 +177,7 @@ fn visit(
                         &entry.figure_ids,
                         &page_scope(2),
                         &number,
+                        true,
                     )?;
                 }
             }
@@ -655,7 +656,7 @@ pub(in crate::system_input) fn preview_figure_path(
         .find(|figure| figure.id == figure_id)
         .context("题目引用的图片不存在")?;
     match &figure.content {
-        ReviewFigureContent::Diagram { .. } => {
+        ReviewFigureContent::Diagram { .. } | ReviewFigureContent::Table { .. } => {
             super::figure_path(store, job, figure_id, true, None, None)
         }
         ReviewFigureContent::ParagraphRange { .. } => {

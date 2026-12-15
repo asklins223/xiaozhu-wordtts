@@ -72,8 +72,7 @@ pub(super) fn render(
     path: &Path,
     review: &mut ManuscriptReview,
     extracted: &mut Vec<ExtractedImage>,
-    drawing_owners: &HashMap<Vec<usize>, u32>,
-    drawing_textboxes: &[TextBoxLayout],
+    drawings: &super::drawing::Drawings,
 ) -> Result<Option<ReviewPageAsset>> {
     let document = rdocx::Document::open(path)?;
     let (fonts, aliases) = caller_fonts(path)?;
@@ -85,8 +84,18 @@ pub(super) fn render(
         .iter()
         .map(|(from, to)| (from.as_str(), *to))
         .collect::<Vec<_>>();
-    let layout =
+    let mut layout =
         document.layout_with_fonts_aliases_and_bundled_fallback(&font_refs, &alias_refs)?;
+    let mut placed = BTreeSet::new();
+    for diagram in &drawings.anchored {
+        match diagram.place(&mut layout, review) {
+            Ok(image) => {
+                placed.insert(image.id);
+                extracted.push(image);
+            }
+            Err(error) => eprintln!("浮动导图渲染失败：{error:#}"),
+        }
+    }
     let mut page_images = oxml_pdf::render_all_pages(&layout.layout, 144.0);
     ensure!(
         page_images.len() == layout.layout.pages.len(),
@@ -96,9 +105,10 @@ pub(super) fn render(
         review,
         &layout,
         extracted,
-        drawing_owners,
-        drawing_textboxes,
+        &drawings.owners,
+        &drawings.textboxes,
         &page_images,
+        &placed,
     );
     for (id, bytes) in diagram_images {
         // DrawingML extraction retains the complete vector map. A page screenshot crop can
@@ -112,7 +122,7 @@ pub(super) fn render(
             });
         }
     }
-    insert_inline_diagrams(review, &mut pages, &mut page_images, extracted)?;
+    insert_inline_diagrams(review, &mut pages, &mut page_images, extracted, &placed)?;
     ensure!(!pages.is_empty(), "原文渲染没有生成页面");
     review.render = Some(ReviewDocumentRender { pages });
     Ok(Some(ReviewPageAsset { pages: page_images }))
@@ -127,11 +137,15 @@ fn insert_inline_diagrams(
     pages: &mut [ReviewDocumentPage],
     page_images: &mut [Vec<u8>],
     extracted: &[ExtractedImage],
+    placed: &BTreeSet<u32>,
 ) -> Result<()> {
     let mut diagrams = review
         .figures
         .iter()
-        .filter(|figure| matches!(figure.content, ReviewFigureContent::Diagram { .. }))
+        .filter(|figure| {
+            !placed.contains(&figure.id)
+                && matches!(figure.content, ReviewFigureContent::Diagram { .. })
+        })
         .collect::<Vec<_>>();
     diagrams.sort_by_key(|figure| figure.source.first);
 
@@ -460,6 +474,7 @@ fn render_pages(
     drawing_owners: &HashMap<Vec<usize>, u32>,
     drawing_textboxes: &[TextBoxLayout],
     page_images: &[Vec<u8>],
+    placed: &BTreeSet<u32>,
 ) -> (Vec<ReviewDocumentPage>, HashMap<u32, Vec<u8>>) {
     let mut nodes: BTreeMap<SourceNodeId, NodeLayout> = BTreeMap::new();
     let mut drawn_images: HashMap<Vec<u8>, Vec<(usize, Rect)>> = HashMap::new();
@@ -490,7 +505,10 @@ fn render_pages(
     let diagrams: Vec<_> = review
         .figures
         .iter()
-        .filter(|figure| matches!(figure.content, ReviewFigureContent::Diagram { .. }))
+        .filter(|figure| {
+            !placed.contains(&figure.id)
+                && matches!(figure.content, ReviewFigureContent::Diagram { .. })
+        })
         .collect();
     let separated_diagrams = diagrams
         .iter()

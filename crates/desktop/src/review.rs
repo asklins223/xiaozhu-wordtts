@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use gpui::{Context, ListAlignment, ListState, ScrollHandle, point, px};
 use wordtts_protocol::{
-    AudioClip, Job, Manuscript, ManuscriptReview, ReviewDocumentBlock, ReviewDocumentRender,
-    ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewKind, ReviewLayout,
-    ReviewMaterial, ReviewParagraph, ReviewSheet, ReviewTableRow, Segment, SourceSpan,
+    AudioClip, Job, Manuscript, ManuscriptReview, PaperSection, ReviewDocumentBlock,
+    ReviewDocumentRender, ReviewEntry, ReviewFigure, ReviewFigureContent, ReviewGroup, ReviewKind,
+    ReviewLayout, ReviewMaterial, ReviewParagraph, ReviewSheet, ReviewTableRow, Segment,
+    SourceSpan,
 };
 
 use crate::Desktop;
@@ -119,6 +120,20 @@ impl ReviewModel {
         let path = self.entry_paths.get(&id)?;
         let position = *self.entry_positions.get(&id)? as usize;
         self.group(path)?.entries.get(position)
+    }
+
+    pub fn response_stem(&self, entry: &ReviewEntry) -> Option<String> {
+        if entry.options.is_empty() {
+            return None;
+        }
+        let path = self.entry_paths.get(&entry.id)?;
+        let section = (1..=path.len())
+            .rev()
+            .find_map(|depth| self.group(&path[..depth])?.paper_section)?;
+        match section {
+            PaperSection::Response => entry.response_stem(),
+            _ => None,
+        }
     }
 
     pub fn entry_ids(&self) -> &[u32] {
@@ -825,6 +840,49 @@ fn first_entry<'a>(group: &'a ReviewGroup, path: &mut Vec<usize>) -> Option<&'a 
 mod tests {
     use super::*;
     use wordtts_protocol::{ReviewEntry, ReviewGroup, ReviewMaterial, ReviewOption, ReviewSheet};
+
+    #[test]
+    fn only_response_cards_inherit_starred_stems_from_their_section() {
+        let group = |id, section| ReviewGroup {
+            paper_section: Some(section),
+            groups: vec![ReviewGroup {
+                entries: vec![ReviewEntry {
+                    id,
+                    options: vec![
+                        ReviewOption {
+                            label: "A".into(),
+                            text: "Yes, I do.".into(),
+                            correct: true,
+                        },
+                        ReviewOption {
+                            label: "B".into(),
+                            text: "No, I'm not.".into(),
+                            correct: false,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let review = ManuscriptReview::new(
+            ReviewKind::Paper,
+            vec![ReviewGroup {
+                groups: vec![
+                    group(1, PaperSection::Selection),
+                    group(2, PaperSection::Response),
+                ],
+                ..Default::default()
+            }],
+        );
+        let model = ReviewModel::new(&review);
+        assert_eq!(model.response_stem(model.entry(1).unwrap()), None);
+        assert_eq!(
+            model.response_stem(model.entry(2).unwrap()).as_deref(),
+            Some("★Yes, I do. ★No, I'm not.")
+        );
+    }
 
     #[test]
     fn finds_the_first_visible_result_in_the_requested_sheet() {

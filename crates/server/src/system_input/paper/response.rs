@@ -592,7 +592,7 @@ fn fill_question(
     }
     fill_editor_in_scope(page, &card, "题干", &card_stem(entry, second))?;
     fill_answer_fields(page, entry, &card, &number)?;
-    fill_figure_fields(page, store, job, &entry.figure_ids, &scope, &number)?;
+    fill_figure_fields(page, store, job, &entry.figure_ids, &scope, &number, false)?;
     fill_score_fields(page, entry, &card, entry.answer_seconds)
 }
 
@@ -730,24 +730,9 @@ fn card_stem(entry: &ReviewEntry, second: bool) -> String {
     if second {
         return String::new();
     }
-    if !entry.options.is_empty() {
-        // 平台把听后应答的应答选项合并为卡片题干（单项空格分隔），
-        // 正确选项另存参考答案；听力句子只进“听力原文”。
-        let joined = entry
-            .options
-            .iter()
-            // The legacy parser kept the ★ delimiter at the start of every
-            // response choice when it joined the choices into the card stem.
-            // The Rust source parser removes that delimiter while building
-            // ReviewOption, so restore it here for the platform field only.
-            .map(|option| format!("★ {}", option.text.trim()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !joined.is_empty() {
-            return joined;
-        }
-    }
-    platform_text(&entry.prompt).into_owned()
+    entry
+        .response_stem()
+        .unwrap_or_else(|| platform_text(&entry.prompt).into_owned())
 }
 
 fn screen_question(prompt: &str) -> String {
@@ -913,7 +898,7 @@ mod tests {
         };
         assert_eq!(
             card_stem(&entry, false),
-            "★ Yes, I do. ★ No problem. ★ That's right."
+            "★Yes, I do. ★No problem. ★That's right."
         );
         assert_eq!(card_stem(&entry, true), "");
     }

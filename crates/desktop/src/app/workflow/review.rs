@@ -119,7 +119,7 @@ impl Desktop {
                 expected_version: job.version,
                 kind,
             },
-            draft_revision: self.workflow.draft_revision,
+            draft_revision: self.workflow.state.draft_revision,
         })
     }
 
@@ -200,9 +200,9 @@ impl Desktop {
         }
     }
 
-    pub(super) fn restore_reviewed_voices(&mut self) {
+    pub(super) fn restore_reviewed_voices(&mut self) -> bool {
         if self.voice_ui.dirty {
-            return;
+            return false;
         }
         if let (Some(job), Some(draft)) = (&mut self.job, &self.workflow.state.voice_draft)
             && job.version == draft.job_version
@@ -211,7 +211,9 @@ impl Desktop {
         {
             job.settings.clone_from(&draft.settings);
             self.voice_ui.dirty = true;
+            return true;
         }
+        false
     }
 
     fn apply_reviewed_choices(&mut self, cx: &mut Context<Self>) {
@@ -228,6 +230,18 @@ impl Desktop {
         if selected.is_empty() || picker.applying {
             return;
         }
+        let labels = selected
+            .iter()
+            .map(|choice| offer.rows[choice.row].label.as_str())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("、");
+        let feedback = format!(
+            "已应用 {} 项建议 · {}{}",
+            selected.len(),
+            labels,
+            if selected.len() > 3 { "等" } else { "" }
+        );
         let command = AutomationApplyReview {
             id: picker.id,
             request,
@@ -250,11 +264,17 @@ impl Desktop {
                     Ok(state) => {
                         this.workflow.draft_revision = this.workflow.draft_revision.wrapping_add(1);
                         this.workflow.state = state;
-                        if request.kind == AutomationReviewKind::Voices {
-                            this.restore_reviewed_voices();
-                        }
                         if this.overlay == Some(Overlay::AutomationReview) {
-                            this.open_review_editor(request.kind, cx);
+                            this.workflow.plan.feedback = Some(feedback);
+                            this.workflow.plan.scroll = Default::default();
+                            if request.kind == AutomationReviewKind::Voices {
+                                this.restore_reviewed_voices();
+                                this.workflow.plan.editing_voices = true;
+                                this.workflow.review = Default::default();
+                                this.return_from_reading(cx);
+                            } else {
+                                this.return_to_plan(cx);
+                            }
                         }
                     }
                     Err(error) => this.workflow.review.error = Some(error.to_string()),
@@ -545,6 +565,8 @@ impl Desktop {
         let candidate = selected
             .option
             .and_then(|option| row.candidates.get(option));
+        let confirming = offer.kind == AutomationReviewKind::Input
+            && candidate.is_some_and(|c| current.as_ref() == Some(&c.label));
         let voice = candidate
             .and_then(|item| offer.voices.get(item.voice_id.as_deref()?))
             .cloned();
@@ -616,26 +638,30 @@ impl Desktop {
             .h(px(43.))
             .px_0()
             .flex_none();
-        let content =
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .w_full()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().truncate().child(name))
-                        .children(current.map(|value| {
-                            caption(format!("当前 {value}"), palette.muted).truncate()
-                        })),
-                )
-                .child(choice.max_w(px(185.)))
-                .children(available.then(|| icon(Icon::ChevronRight, palette.muted, 13.)));
+        let content = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(name))
+                    .children(current.map(|value| {
+                        let hint = if confirming {
+                            "确认计划中的识别结果".into()
+                        } else {
+                            format!("当前 {value}")
+                        };
+                        caption(hint, palette.muted).truncate()
+                    })),
+            )
+            .child(choice.max_w(px(185.)))
+            .children(available.then(|| icon(Icon::ChevronRight, palette.muted, 13.)));
         div()
             .flex()
             .items_center()

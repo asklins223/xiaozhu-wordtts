@@ -5,6 +5,16 @@ use image::{Rgba, RgbaImage};
 use resvg::usvg::{self, Tree};
 use roxmltree::Node;
 
+mod anchored;
+pub(super) use anchored::AnchoredDiagram;
+
+#[derive(Default)]
+pub(super) struct Drawings {
+    pub owners: std::collections::HashMap<Vec<usize>, u32>,
+    pub textboxes: Vec<TextBoxLayout>,
+    pub anchored: Vec<AnchoredDiagram>,
+}
+
 const WP_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const WPS_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
@@ -237,7 +247,7 @@ pub(super) fn render_paragraph(paragraph: Node<'_, '_>) -> Result<Option<Vec<u8>
     if shapes.is_empty() {
         return Ok(None);
     }
-    render_shapes(&shapes).map(Some)
+    render_shapes(&shapes, None).map(Some)
 }
 
 pub(crate) fn render_cue_image(text: &str) -> Result<Vec<u8>> {
@@ -400,6 +410,7 @@ fn shape(
                 | "ellipse"
                 | "line"
                 | "lineInv"
+                | "rightBracket"
                 | "leftBrace"
                 | "rightBrace"
                 | "bracePair"
@@ -408,8 +419,12 @@ fn shape(
     );
 
     let line = descendants_named(properties, "ln").next();
+    let theme_line = descendants_named(node, "lnRef")
+        .next()
+        .filter(|line| attr(*line, "idx") != Some("0"));
     let stroke = line
-        .map(|line| color(line))
+        .or(theme_line)
+        .map(color)
         .unwrap_or_else(|| "black".to_owned());
     let stroke = if line.is_some_and(has_no_fill) {
         "none".to_owned()
@@ -419,7 +434,11 @@ fn shape(
     let stroke_width = line
         .and_then(|line| attr(line, "w"))
         .and_then(|value| value.parse::<f32>().ok())
-        .unwrap_or(6_350.0)
+        .unwrap_or(if line.is_none() && theme_line.is_some() {
+            12_700.0
+        } else {
+            6_350.0
+        })
         .max(0.5);
     let fill = if matches!(
         geometry.as_str(),
@@ -509,7 +528,7 @@ fn shape(
     })
 }
 
-fn render_shapes(shapes: &[Shape]) -> Result<Vec<u8>> {
+fn render_shapes(shapes: &[Shape], serif: Option<&anchored::Serif>) -> Result<Vec<u8>> {
     let left = shapes
         .iter()
         .map(|shape| shape.x)
@@ -551,15 +570,28 @@ fn render_shapes(shapes: &[Shape]) -> Result<Vec<u8>> {
         top - padding
     );
     for shape in shapes {
-        render_shape_svg(&mut svg, shape)?;
+        render_shape_svg(&mut svg, shape, serif)?;
     }
     svg.push_str("</svg>");
 
-    let mut font = Vec::new();
-    xz2::read::XzDecoder::new(FONT_XZ).read_to_end(&mut font)?;
     let mut options = usvg::Options::default();
-    options.fontdb_mut().load_font_data(font);
-    options.font_family = "Noto Sans CJK SC".to_owned();
+    if let Some(serif) = serif {
+        options.fontdb_mut().load_font_data(serif.bytes.to_vec());
+        options.font_family = "Liberation Serif".to_owned();
+    }
+    if serif.is_none()
+        || shapes
+            .iter()
+            .flat_map(|s| &s.lines)
+            .any(|line| !line.is_ascii())
+    {
+        let mut font = Vec::new();
+        xz2::read::XzDecoder::new(FONT_XZ).read_to_end(&mut font)?;
+        options.fontdb_mut().load_font_data(font);
+        if serif.is_none() {
+            options.font_family = "Noto Sans CJK SC".to_owned();
+        }
+    }
     let tree = Tree::from_str(&svg, &options).context("思维导图 SVG 解析失败")?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(OUTPUT_WIDTH, height)
         .context("思维导图截图缓冲区创建失败")?;
@@ -571,7 +603,11 @@ fn render_shapes(shapes: &[Shape]) -> Result<Vec<u8>> {
     pixmap.encode_png().context("思维导图 PNG 编码失败")
 }
 
-fn render_shape_svg(svg: &mut String, shape: &Shape) -> Result<()> {
+fn render_shape_svg(
+    svg: &mut String,
+    shape: &Shape,
+    serif: Option<&anchored::Serif>,
+) -> Result<()> {
     let x = shape.x;
     let y = shape.y;
     let width = shape.width;
@@ -619,6 +655,15 @@ fn render_shape_svg(svg: &mut String, shape: &Shape) -> Result<()> {
                 shape.stroke, shape.stroke_width
             ));
         }
+        "topBracket" => {
+            let radius = (height * 0.12).min(width / 2.);
+            let right = x + width;
+            let bottom = y + height;
+            svg.push_str(&format!(
+                r#"<path d="M {x} {bottom} Q {x} {y} {} {y} H {} Q {right} {y} {right} {bottom}" fill="none" stroke="{}" stroke-width="{}"/>"#,
+                x + radius, right - radius, shape.stroke, shape.stroke_width
+            ));
+        }
         "leftBrace" | "rightBrace" | "bracePair" => {
             let path = brace_path(shape);
             svg.push_str(&format!(
@@ -629,7 +674,10 @@ fn render_shape_svg(svg: &mut String, shape: &Shape) -> Result<()> {
         other => bail!("思维导图包含暂不支持的形状：{other}"),
     }
     if !shape.lines.is_empty() {
-        render_text_svg(svg, shape)?;
+        match serif {
+            Some(serif) => serif.render_text(svg, shape)?,
+            None => render_text_svg(svg, shape)?,
+        }
     }
     Ok(())
 }
@@ -837,7 +885,7 @@ fn color(node: Node<'_, '_>) -> String {
     if local_name(node) == "noFill" {
         return "none".to_owned();
     }
-    let Some(paint) = (if local_name(node) == "solidFill" {
+    let Some(paint) = (if matches!(local_name(node), "solidFill" | "lnRef") {
         Some(node)
     } else {
         node.children().find(|child| {

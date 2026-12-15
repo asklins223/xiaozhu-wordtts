@@ -3,7 +3,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Major, Paragraph, UNIT, answer_label, is_paper_title, script_label};
+use super::{
+    Major, Paragraph, UNIT, answer_label, is_paper_title, scoring_annotation, script_label,
+};
 
 static ORDINAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:第\s*[一二三四五六七八九十百0-9０-９]+\s*[大部]?题\s*[、.．)）:：]?|[一二三四五六七八九十百0-9０-９]+\s*[、.．)）:：])\s*").unwrap()
@@ -229,7 +231,10 @@ pub(super) fn split_markers(paragraphs: &[Paragraph]) -> Cow<'_, [Paragraph]> {
             .filter_map(|(index, _)| {
                 let remainder = &paragraph.text[index + 1..];
                 let line = remainder.lines().next()?;
-                (answer_label(line).is_some() || script_label(line).is_some()).then_some(index + 1)
+                (answer_label(line).is_some()
+                    || script_label(line).is_some()
+                    || scoring_annotation(line).is_some())
+                .then_some(index + 1)
             })
             .collect::<Vec<_>>()
     };

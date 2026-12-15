@@ -272,7 +272,8 @@ pub(in crate::automation) fn paper(
         && config.validate_region().is_ok()
         && (config.category == PaperCategory::QuestionPractice
             || config.validate_stage_grade().is_ok());
-    let mut refresh_catalog = scope_known && templates.is_none();
+    // 配置页没有模板时只能先同步，地区和分类要在同步后才能编辑。
+    let mut refresh_catalog = templates.is_none();
     let mut template_waiting = templates.is_none().then_some("请先同步乐学试卷模板");
     if scope_known && let Some(templates) = templates {
         if split_practices {

@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashSet;
-use wordtts_protocol::{ClipOrigin, Manuscript};
+use wordtts_protocol::ClipOrigin;
 
 // 仅在一次预检通过版本校验后汇总一次，滚动、切页和过渡帧复用结果。
 #[derive(Default)]
@@ -8,10 +8,12 @@ pub(super) struct Readout {
     roles: Vec<(String, Option<String>)>,
     has_named_speakers: bool,
     fresh: usize,
+    imported: usize,
+    parameters: Vec<String>,
 }
 
 impl Readout {
-    pub(super) fn new(plan: &WorkflowPlan, manuscript: &Manuscript) -> Self {
+    pub(super) fn new(plan: &WorkflowPlan, job: &wordtts_protocol::Job) -> Self {
         let scheduled: HashSet<_> = plan.scheduled.iter().copied().collect();
         let mut seen = HashSet::new();
         let mut out = Self::default();
@@ -21,16 +23,37 @@ impl Readout {
             .flatten()
             .collect::<HashSet<_>>()
             .len();
-        for s in manuscript.segments.iter().filter(|s| s.included) {
+        let imported = job
+            .audio
+            .iter()
+            .filter(|clip| clip.origin == ClipOrigin::Imported)
+            .map(|clip| clip.segment_id)
+            .collect::<HashSet<_>>();
+        for s in job.manuscript.segments.iter().filter(|s| s.included) {
+            out.imported += usize::from(imported.contains(&s.id));
             if !scheduled.contains(&s.id) {
                 continue;
             }
             for line in s.utterances() {
                 out.has_named_speakers |= line.speaker.is_some();
                 let id = plan.settings.voice_for(line);
-                let label = line.speaker.unwrap_or(line.slot.label());
+                // 与朗读设置使用同一音色槽位，未单设英语旁白时由默认女声控制。
+                let slot = job.settings.fallback_slot(line.slot);
+                let label = line.speaker.unwrap_or(slot.label());
                 if seen.insert((label, id)) {
                     out.roles.push((label.to_owned(), id.map(str::to_owned)));
+                    let params = plan.settings.params_for(line);
+                    let base = if line.speaker.is_some() {
+                        Default::default()
+                    } else {
+                        slot.defaults()
+                    };
+                    if params != base {
+                        out.parameters.push(format!(
+                            "{label} · 语速 {} · 语调 {} · 音量 {}",
+                            params.rate, params.pitch, params.volume
+                        ));
+                    }
                 }
             }
         }
@@ -184,6 +207,12 @@ impl Desktop {
             .when(!facts.is_empty(), |body| {
                 body.child(caption(facts.join("  ·  "), p.muted).text_size(px(13.)))
             });
+        if plan.blocked() && !plan.new_batches.is_empty() {
+            body = body.child(caption(
+                format!("预计提交讯飞 {} 份作品，可能计费。", plan.new_batches.len()),
+                p.muted,
+            ));
+        }
         let pending = self.workflow.state.pending_speech.len();
         if pending > 0 {
             body = body.child(caption(
@@ -193,10 +222,7 @@ impl Desktop {
         }
         let job = self.job.as_ref().unwrap();
         let can_change = !job.audio.is_empty() && stage != Stage::Generating && pending == 0;
-        let imported = job
-            .audio
-            .iter()
-            .any(|clip| clip.origin == ClipOrigin::Imported);
+        let imported = self.workflow.plan.readout.imported;
         if audio_only && !can_change {
             let preview = div().flex().flex_col().gap(px(6.)).mt(px(3.)).children(
                 job.manuscript
@@ -259,7 +285,7 @@ impl Desktop {
                     ("replace", GenerationIntent::ReplaceRecordings),
                     ("all", GenerationIntent::RegenerateAll),
                 ] {
-                    if option == GenerationIntent::ReplaceRecordings && !imported {
+                    if option == GenerationIntent::ReplaceRecordings && imported == 0 {
                         continue;
                     }
                     let goal = plan.goal;
@@ -288,13 +314,16 @@ impl Desktop {
                     );
                 }
             }
-            if imported
+            if imported > 0
                 && matches!(
                     intent,
                     GenerationIntent::RegenerateAll | GenerationIntent::ReplaceRecordings
                 )
             {
-                body = body.child(caption("所选段落中的导入录音将被合成音替换。", p.warning));
+                body = body.child(caption(
+                    format!("将用合成音替换 {imported} 段导入录音。"),
+                    p.warning,
+                ));
             }
         }
         body.children(issues(plan, false, p))
@@ -311,7 +340,7 @@ impl Desktop {
             && !self.voice_ui.dirty
             && self.workflow.plan.readout.has_named_speakers;
         let suggestions = suggest.then(|| self.plan_suggestions(false, p, cx));
-        if matches!(stage, Stage::Draft | Stage::Failed | Stage::Ready) {
+        if stage != Stage::Generating {
             header = header.child(self.plan_link("plan-voices", "调整", p, cx, Self::plan_voices));
         }
         let job = self.job.as_ref().unwrap();
@@ -335,6 +364,12 @@ impl Desktop {
                     let color = if name.is_some() { p.ink } else { p.warning };
                     pair(key, name.unwrap_or_else(|| "待确认".into()), p).text_color(color)
                 }),
+        );
+        body = body.children(
+            info.parameters
+                .iter()
+                .take(if open { n } else { 3 })
+                .map(|line| caption(line.clone(), p.muted)),
         );
         if n > 3 {
             body = body.child(
@@ -364,6 +399,19 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut header = section(Icon::Paper, "乐学录入", p);
+        if let Some(config) = &plan.config {
+            let saved = self.workflow.state.draft.as_ref();
+            let origin = if saved == Some(config) && self.workflow.state.input_reviewed {
+                "已确认"
+            } else if saved == Some(config) {
+                "已保存"
+            } else if saved.is_some() {
+                "部分预填，请核对"
+            } else {
+                "文稿预填，请核对"
+            };
+            header = header.child(caption(origin, p.muted));
+        }
         if !matches!(summary.next, Next::Configure | Next::Done) {
             header = header.child(self.plan_link("plan-config", "编辑", p, cx, |this, _, cx| {
                 this.configure_plan(cx)
@@ -455,6 +503,7 @@ impl Desktop {
             }
         }
         if !matches!(stage_of(self), Stage::Generating)
+            && self.adjustments.is_none()
             && !matches!(summary.next, Next::Done)
             && !plan.issues.iter().any(|i| i.kind == IssueKind::Catalog)
         {

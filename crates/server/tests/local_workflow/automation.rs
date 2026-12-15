@@ -90,6 +90,36 @@ fn paper_plan_prioritizes_catalog_sync_and_separates_paid_batches() -> Result<()
 }
 
 #[test]
+fn missing_catalog_precedes_unavailable_fields_for_unscoped_papers_and_textbooks() -> Result<()> {
+    let server = Server::start()?;
+    for (file, label) in [
+        ("听后选择-7上 Starter Unit 1 Hello!.docx", "试卷模板"),
+        ("模仿朗读-7上-U5-U6.docx", "试卷模板"),
+        ("课文跟读-7上U2.docx", "教材目录"),
+    ] {
+        let job = server.import(file)?;
+        let preview = |goal| -> Result<wordtts_protocol::WorkflowPlan> {
+            json(server.post(
+                &format!("/jobs/{}/workflow/plan", job.id),
+                &request(&job, goal),
+            )?)
+        };
+        let platform = preview(AutomationGoal::Platform)?;
+        let mut required = platform
+            .issues
+            .iter()
+            .filter(|i| i.kind != wordtts_protocol::IssueKind::Notice);
+        let first = required.next().context("缺少同步入口")?;
+        ensure!(
+            first.kind == wordtts_protocol::IssueKind::Catalog && first.message.contains(label)
+        );
+        ensure!(required.next().is_none(), "{file} {:?}", platform.issues);
+        ensure!(!preview(AutomationGoal::Audio)?.blocked());
+    }
+    Ok(())
+}
+
+#[test]
 fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
     let server = Server::start()?;
     let job = server.import("人教九上课文跟读U1.docx")?;
@@ -1377,5 +1407,66 @@ fn preflight_preserves_import_and_waits_before_platform_write() -> Result<()> {
     let input: Option<wordtts_protocol::SystemInputState> =
         json(server.get(&format!("{base}/system-input"))?)?;
     assert!(input.is_none());
+    Ok(())
+}
+
+#[test]
+fn input_review_compares_against_the_visible_plan_without_saving_unchecked_fields() -> Result<()> {
+    let server = Server::start()?;
+    let job = server.import("模仿朗读-7上-U5-U6.docx")?;
+    let route = format!("/jobs/{}/workflow", job.id);
+    fs::write(
+        server.directory.path().join("paper-template-catalog.json"),
+        serde_json::to_vec(&serde_json::json!({"synced_at": 1, "templates": [{
+            "id": "fixture", "label": "模仿朗读", "enabled": true, "category": "question_practice",
+            "province": {"id":"440000","label":"广东省"}, "city":{"id":"440600","label":"佛山市"}
+        }]}))?,
+    )?;
+    let plan: wordtts_protocol::WorkflowPlan = json(server.post(
+        &format!("{route}/plan"),
+        &request(&job, AutomationGoal::Platform),
+    )?)?;
+    let required: Vec<_> = plan
+        .issues
+        .iter()
+        .filter(|i| i.kind != wordtts_protocol::IssueKind::Notice)
+        .map(|i| i.message.as_str())
+        .collect();
+    assert_eq!(required, ["请选择省份"]);
+    let Some(SystemInputConfig::Paper(visible)) = plan.config else {
+        anyhow::bail!("missing paper")
+    };
+    let request = AutomationReviewRequest {
+        expected_version: job.version,
+        kind: AutomationReviewKind::Input,
+    };
+    let offer: AutomationReview = json(server.post(&format!("{route}/review"), &request)?)?;
+    let row = offer
+        .rows
+        .iter()
+        .position(|r| r.label == "试卷名称")
+        .context("missing title")?;
+    assert_eq!(offer.rows[row].current.as_ref(), Some(&visible.name));
+    assert!(!visible.grade_id.is_empty());
+    let applied: AutomationState = json(server.post(
+        &format!("{route}/review/apply"),
+        &AutomationApplyReview {
+            id: Uuid::new_v4(),
+            request,
+            revision: offer.revision,
+            selected: vec![AutomationReviewChoice {
+                row,
+                option: 0,
+                explicit: true,
+            }],
+        },
+    )?)?;
+    let Some(SystemInputConfig::Paper(saved)) = applied.draft else {
+        anyhow::bail!("missing draft")
+    };
+    assert_eq!(saved.name, visible.name);
+    assert!(saved.grade_id.is_empty());
+    assert!(!applied.paper_category_confirmed);
+    assert!(applied.run.is_none());
     Ok(())
 }

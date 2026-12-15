@@ -299,6 +299,24 @@ pub struct ReviewEntry {
 }
 
 impl ReviewEntry {
+    /// 听后应答题卡将应答语合并为一行，录音原文与参考答案各自独立。
+    pub fn response_stem(&self) -> Option<String> {
+        let mut stem = String::new();
+        for text in self
+            .options
+            .iter()
+            .map(|option| option.text.trim())
+            .filter(|text| !text.is_empty())
+        {
+            if !stem.is_empty() {
+                stem.push(' ');
+            }
+            stem.push('★');
+            stem.push_str(text);
+        }
+        (!stem.is_empty()).then_some(stem)
+    }
+
     pub fn answer_is_option(&self) -> bool {
         let [answer] = self.answers.as_slice() else {
             return false;
