@@ -1,8 +1,7 @@
 //! 听后应答复用录入：武汉新题型按第一、第二节，单独专项按单一面板。
 //!
-//! 页面把两节渲染为相邻的懒加载题目页：每节的首张题卡导航决定挂载范围，
-//! 每题自己的“听力原文/原文音频/播放次数”位于该题卡片页内，第二节的屏幕
-//! 问题写入“题目指导文字”而不是卡片题干。规则与旧版听后应答处理器一致。
+//! 两节可能合并显示，也可能分别加载。每题在自己的题目页内定位听力材料。
+//! 看图题可能用“题目指导文字”承载问句和音频，第二节的屏幕问题只写文字。
 //! 单独听后应答（无分节）由 `standalone` 子模块处理。
 
 use std::sync::LazyLock;
@@ -153,40 +152,8 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                 None,
             )
             .with_context(|| format!("第 {number} 题"))?;
-            if let Some((editor, _)) = listening_fields(page, entry, &scope, &number)?
-                && let Some(material) = entry
-                    .materials
-                    .iter()
-                    .find(|material| !material.is_prompt_audio())
-            {
-                let segment = job
-                    .manuscript
-                    .segments
-                    .iter()
-                    .find(|segment| segment.id == material.segment_id)
-                    .context("听力材料缺少正文")?;
-                expect_text(
-                    page,
-                    &editor,
-                    platform_text(&segment.text).as_ref(),
-                    "听力原文",
-                )
+            visit_listening(page, None, job, entry, &scope, &number)
                 .with_context(|| format!("第 {number} 题"))?;
-                // 旧版保存后没有内容回读；重新打开时只核对文稿能指定的值。
-                // 音频文件名/预览没有可靠的持久化证据，不做断言。
-                if let Some(plays) = material.plays {
-                    let input = labeled_input_in_scope(
-                        &scope,
-                        &["原文播放次数(次)", "音频播放次数", "播放次数"],
-                    );
-                    ensure!(
-                        page.eval(&format!("!!({input})"))?.as_bool() == Some(true),
-                        "第{number}题缺少播放次数输入框"
-                    );
-                    expect_number(page, &input, f32::from(plays), "播放次数")
-                        .with_context(|| format!("第 {number} 题"))?;
-                }
-            }
             if !entry.figure_ids.is_empty() {
                 let picture = saved_image(&scope);
                 ensure!(
@@ -197,7 +164,7 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                 );
             }
             if *second {
-                let guidance = screen_question_scope(page, &scope)?
+                let guidance = guidance_scope(page, &scope, Guidance::ScreenQuestion)?
                     .with_context(|| format!("第{number}题无法唯一定位屏幕问题（Q:）指导文字"))?;
                 expect_text(
                     page,
@@ -518,7 +485,7 @@ fn preflight(page: &mut Page<'_>, panels: &[Panel<'_>]) -> Result<()> {
             if let Err(error) = listening_fields(page, entry, &scope, &number) {
                 problems.push(error.to_string());
             }
-            if *second && screen_question_scope(page, &scope)?.is_none() {
+            if *second && guidance_scope(page, &scope, Guidance::ScreenQuestion)?.is_none() {
                 problems.push(format!("第{number}题无法唯一定位屏幕问题（Q:）指导文字"));
             }
         }
@@ -582,7 +549,7 @@ fn fill_question(
         page.eval(&format!("!!({scope})"))?.as_bool() == Some(true),
         "第{number}题无法定位题目页"
     );
-    fill_listening(page, store, job, entry, &scope, &number)?;
+    visit_listening(page, Some(store), job, entry, &scope, &number)?;
     for label in ["题干音频", "答案解析音频"] {
         let region = audio_region(&card, label);
         audio_clear_existing(page, &region, &format!("第{number}题“{label}”"))?;
@@ -596,49 +563,52 @@ fn fill_question(
     fill_score_fields(page, entry, &card, entry.answer_seconds)
 }
 
-fn fill_listening(
+struct ListeningFields {
+    segment_id: u32,
+    editor: String,
+    region: String,
+    audio_label: &'static str,
+    plays: Option<(String, u16)>,
+}
+
+fn visit_listening(
     page: &mut Page<'_>,
-    store: &Store,
+    store: Option<&Store>,
     job: &Job,
     entry: &ReviewEntry,
     scope: &str,
     number: &str,
 ) -> Result<()> {
-    let Some((editor, region)) = listening_fields(page, entry, scope, number)? else {
-        return Ok(());
-    };
-    let Some(material) = entry
-        .materials
-        .iter()
-        .find(|material| !material.is_prompt_audio())
-    else {
-        ensure!(!entry.figure_ids.is_empty(), "第{number}题缺少听力原文");
+    let Some(fields) = listening_fields(page, entry, scope, number)? else {
         return Ok(());
     };
     let segment = job
         .manuscript
         .segments
         .iter()
-        .find(|segment| segment.id == material.segment_id)
+        .find(|segment| segment.id == fields.segment_id)
         .context("听力材料缺少正文")?;
-    page.fill_expression(&editor, platform_text(&segment.text).as_ref())?;
-    let audio = store.clip_path(job, material.segment_id);
-    // 旧版只承认本题“原文音频”字段自己的 .examAudioContent：上传后必须
-    // 在该字段的 .showNameContent 看到本次文件名；没有文件名显示时才接受
-    // 字段内可见的 audio[src]。整页同名文本不能证明本题字段已绑定音频。
-    let input = audio_ensure_input(page, &region, &format!("第{number}题“原文音频”"))?;
-    page.set_files_expression(&input, std::slice::from_ref(&audio))?;
-    let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
-    wait_for_expression(page, &audio_rendered(&region, &stem), audio_timeout())
-        .with_context(|| format!("第{number}题原文音频上传后页面没有显示文件"))?;
-    if let Some(plays) = material.plays {
-        let input =
-            labeled_input_in_scope(scope, &["原文播放次数(次)", "音频播放次数", "播放次数"]);
+    let text = platform_text(&segment.text);
+    let label = fields.audio_label;
+    let rendered = audio_rendered(&fields.region, &format!("{:04}", segment.id));
+    if let Some(store) = store {
+        let input = audio_ensure_input(page, &fields.region, &format!("第{number}题“{label}”"))?;
+        page.set_files_expression(&input, &[store.clip_path(job, segment.id)])?;
+        wait_for_expression(page, &rendered, audio_timeout())
+            .with_context(|| format!("第{number}题{label}上传后页面没有显示文件"))?;
+        page.fill_expression(&fields.editor, text.as_ref())?;
+        if let Some((input, plays)) = &fields.plays {
+            page.fill_expression(input, &plays.to_string())?;
+        }
+    } else {
+        expect_text(page, &fields.editor, text.as_ref(), "听力原文")?;
         ensure!(
-            page.eval(&format!("!!({input})"))?.as_bool() == Some(true),
-            "第{number}题缺少播放次数输入框"
+            page.eval(&rendered)?.as_bool() == Some(true),
+            "第{number}题{label}未回读到对应音频"
         );
-        page.fill_expression(&input, &plays.to_string())?;
+        if let Some((input, plays)) = fields.plays {
+            expect_number(page, &input, f32::from(plays), "播放次数")?;
+        }
     }
     Ok(())
 }
@@ -648,26 +618,71 @@ fn listening_fields(
     entry: &ReviewEntry,
     scope: &str,
     number: &str,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<ListeningFields>> {
+    let Some(material) = entry
+        .materials
+        .iter()
+        .find(|material| !material.is_prompt_audio())
+    else {
+        ensure!(!entry.figure_ids.is_empty(), "第{number}题缺少听力原文");
+        return Ok(None);
+    };
     let editor = labeled_editor_in_scope(scope, "听力原文");
     let region = audio_region(scope, "原文音频");
     let fields = page.eval(&format!("[!!({editor}), !!({region})]"))?;
-    // 武汉新题型的看图应答没有听力控件，音频只随文稿导出。
-    if !entry.figure_ids.is_empty()
+    // 武汉看图题把问句放在独立的指导文字中，与前后的中文操作提示共用控件类型。
+    let (editor, region, audio_label, plays) = if !entry.figure_ids.is_empty()
         && fields[0].as_bool() == Some(false)
         && fields[1].as_bool() == Some(false)
     {
-        return Ok(None);
+        let guidance = guidance_scope(page, scope, Guidance::PictureQuestion(&entry.prompt))?
+            .with_context(|| format!("第{number}题无法唯一定位看图问句，请核对题目指导文字"))?;
+        let label = "题目指导文字音频";
+        let region = audio_region(&guidance, label);
+        ensure!(
+            page.eval(&format!("!!({region})"))?.as_bool() == Some(true),
+            "第{number}题缺少看图问句的“{label}”控件"
+        );
+        let input = labeled_input_in_scope(&guidance, &["题目指导文字播放次数(次)"]);
+        // 标签存在但输入框缺失时，不能借用同一题内其他指导语的播放次数。
+        let plays = format!(
+            "(() => {{ const input = ({input}); return ({guidance})?.contains(input) ? input : null; }})()"
+        );
+        (
+            labeled_editor_in_scope(&guidance, "题目指导文字"),
+            region,
+            label,
+            plays,
+        )
+    } else {
+        ensure!(
+            fields[0].as_bool() == Some(true),
+            "第{number}题缺少“听力原文”编辑器"
+        );
+        ensure!(
+            fields[1].as_bool() == Some(true),
+            "第{number}题缺少“原文音频”上传控件"
+        );
+        (
+            editor,
+            region,
+            "原文音频",
+            labeled_input_in_scope(scope, &["原文播放次数(次)", "音频播放次数", "播放次数"]),
+        )
+    };
+    if material.plays.is_some() {
+        ensure!(
+            page.eval(&format!("!!({plays})"))?.as_bool() == Some(true),
+            "第{number}题缺少播放次数输入框"
+        );
     }
-    ensure!(
-        fields[0].as_bool() == Some(true),
-        "第{number}题缺少“听力原文”编辑器"
-    );
-    ensure!(
-        fields[1].as_bool() == Some(true),
-        "第{number}题缺少“原文音频”上传控件"
-    );
-    Ok(Some((editor, region)))
+    Ok(Some(ListeningFields {
+        segment_id: material.segment_id,
+        editor,
+        region,
+        audio_label,
+        plays: material.plays.map(|value| (plays, value)),
+    }))
 }
 
 fn fill_screen_question(
@@ -677,7 +692,7 @@ fn fill_screen_question(
     number: &str,
 ) -> Result<()> {
     ensure!(!entry.prompt.trim().is_empty(), "第{number}题缺少屏幕问题");
-    let guidance = screen_question_scope(page, scope)?
+    let guidance = guidance_scope(page, scope, Guidance::ScreenQuestion)?
         .with_context(|| format!("第{number}题无法唯一定位屏幕问题（Q:）指导文字"))?;
     fill_editor_in_scope(
         page,
@@ -689,26 +704,34 @@ fn fill_screen_question(
     audio_clear_existing(page, &audio, &format!("第{number}题“题目指导文字音频”"))
 }
 
-fn screen_question_scope(page: &mut Page<'_>, scope: &str) -> Result<Option<String>> {
+enum Guidance<'a> {
+    ScreenQuestion,
+    PictureQuestion(&'a str),
+}
+
+fn guidance_scope(
+    page: &mut Page<'_>,
+    scope: &str,
+    guidance: Guidance<'_>,
+) -> Result<Option<String>> {
+    let matches = match guidance {
+        Guidance::ScreenQuestion => r"/^Q\s*[:：]/i.test(text)".to_owned(),
+        Guidance::PictureQuestion(prompt) => format!(
+            r"/^look\s+at\s+(?:the|this)\s+picture\b/i.test(text) || (text && text === {})",
+            serde_json::to_string(prompt.trim())?
+        ),
+    };
+    let editor = labeled_editor_in_scope("el", "题目指导文字");
     let expression = format!(
         r#"(() => {{
             const scope = ({scope});
             if (!scope) return null;
-            const visible = el => {{ const rect = el.getBoundingClientRect(); return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden'; }};
-            const editorFor = container => {{
-                const labels = Array.from(container.querySelectorAll('*')).filter(el => el.children.length === 0 && el.textContent.trim() === '题目指导文字');
-                for (const label of labels) {{
-                    let node = label;
-                    for (let i = 0; i < 7 && node; i++, node = node.parentElement) {{
-                        const editor = node.querySelector?.('.editor-content[contenteditable="true"]');
-                        if (editor && editor.getBoundingClientRect().width > 0) return editor;
-                    }}
-                }}
-                return null;
-            }};
-            const matches = Array.from(scope.querySelectorAll('.textAudioContent')).filter(visible).filter(el => {{
-                const editor = editorFor(el);
-                return !!editor && /^\s*Q\s*[:：]/i.test(editor.innerText || '');
+            const matches = Array.from(scope.querySelectorAll('.textAudioContent')).filter(el => {{
+                if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return false;
+                const editor = ({editor});
+                if (!editor || !el.contains(editor)) return false;
+                const text = editor.innerText.trim();
+                return {matches};
             }});
             return matches.length === 1 ? matches[0] : null;
         }})()"#

@@ -982,13 +982,20 @@ fn response_fixture_page(layout: ResponseFixture) -> String {
         } else {
             String::new()
         };
+        let listening = if continuous && number == 15 {
+            wuhan::picture_guidance()
+        } else {
+            format!(
+                r#"<div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" id="{prefix}-text" contenteditable="true"></div></div></div>
+<div><span>原文音频</span><div class="examAudioContent"><input type="file" id="{prefix}-audio" onchange="document.getElementById('{audio_target}').textContent=this.files[0]?.name||''"><span class="showNameContent" id="{prefix}-name">{shown}</span></div></div>
+<div><span>原文播放次数(次)</span><input id="{prefix}-plays"></div>"#
+            )
+        };
         let prompt = if second { "旧题干" } else { "" };
         format!(
             r#"<div class="rightMiddleContent" id="{prefix}">
 <div>小题 {number}(录音题)</div>{guidance}
-<div><span>听力原文</span><div class="rich-text-editor"><div class="editor-content" id="{prefix}-text" contenteditable="true"></div></div></div>
-<div><span>原文音频</span><div class="examAudioContent"><input type="file" id="{prefix}-audio" onchange="document.getElementById('{audio_target}').textContent=this.files[0]?.name||''"><span class="showNameContent" id="{prefix}-name">{shown}</span></div></div>
-<div><span>原文播放次数(次)</span><input id="{prefix}-plays"></div>
+{listening}
 <div><span>题干</span><div class="rich-text-editor"><div class="editor-content" id="{prefix}-prompt" contenteditable="true">{prompt}</div></div></div>
 <div><span>答案1</span><input id="{prefix}-a1"><button onclick="this.parentElement.remove()">删除</button></div>
 <div><span>答案2</span><input id="{prefix}-a2"><button onclick="this.parentElement.remove()">删除</button></div>

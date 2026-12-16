@@ -30,7 +30,14 @@ fn wuhan_response_scoring_and_table_retelling_map() -> Result<()> {
         Some("★The science club. ★He can play the drum. ★He likes painting.")
     );
     assert_eq!(first.entries[0].prompt, "What club does Bill want to join?");
-    assert_eq!(first.entries[4].figure_ids, [1]);
+    let picture = &first.entries[4];
+    assert_eq!(picture.figure_ids, [1]);
+    assert_eq!(
+        picture.prompt,
+        "Look at the picture. What club is the boy in?"
+    );
+    assert_eq!(picture.materials[0].segment_id, 12);
+    assert_eq!(picture.materials[0].plays, Some(1));
     let expected = [
         (
             "The science club.",
@@ -227,6 +234,38 @@ fn wuhan_response_scoring_and_table_retelling_map() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn picture_guidance() -> String {
+    [
+        ("intro", "听下面一个句子。"),
+        ("picture", "Look at the picture. What is the picture?"),
+        ("outro", "请看图并朗读你认为正确的应答语。"),
+    ]
+    .into_iter()
+    .map(|(id, text)| {
+        format!(
+            r#"<div class="textAudioContent" id="{id}">
+<div><span>题目指导文字音频</span><div class="examAudioContent">
+<span class="showNameContent">{id}.wav</span>
+<button class="deleteBtn" onclick="replaceAudio(this)">删除</button></div></div>
+<div><span>题目指导文字</span><div class="editor-content" contenteditable="true">{text}</div></div>
+<div><span>题目指导文字播放次数(次)</span><input value="2"></div></div>"#
+        )
+    })
+    .chain([String::from(
+        r#"<script>
+function replaceAudio(button) {
+    const name = button.previousElementSibling;
+    name.textContent = '';
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.onchange = () => name.textContent = input.files[0].name;
+    button.replaceWith(input);
+}
+</script>"#,
+    )])
+    .collect()
+}
+
 #[test]
 #[ignore = "requires an installed Chromium browser"]
 fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
@@ -243,8 +282,74 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
     let result = (|| -> Result<()> {
         let mut page = browser.page();
         page.wait_for_text_timeout("第11题(录音题)", Duration::from_secs(10))?;
+        page.eval(
+            r#"(() => {
+            const copy = document.getElementById('picture').cloneNode(true);
+            copy.id = 'duplicate';
+            document.getElementById('s1c5').prepend(copy);
+        })()"#,
+        )?;
+        let error = fill_group(&mut page, &store, &job, group)
+            .expect_err("同一题有两个看图问句时应在上传前停止");
+        assert!(
+            format!("{error:#}").contains("第15题无法唯一定位看图问句"),
+            "{error:#}"
+        );
+        assert_eq!(
+            page.eval("document.getElementById('s1c1-audio').files.length")?,
+            json!(0)
+        );
+        page.eval("document.getElementById('duplicate').remove()")?;
+        page.eval("document.querySelector('#picture input').remove()")?;
+        let error = fill_group(&mut page, &store, &job, group)
+            .expect_err("看图问句缺少播放次数时不能写入相邻的中文提示");
+        assert!(
+            format!("{error:#}").contains("第15题缺少播放次数"),
+            "{error:#}"
+        );
+        page.eval(r#"document.querySelector('#picture > div:last-child').insertAdjacentHTML('beforeend', '<input value="2">')"#)?;
         fill_group(&mut page, &store, &job, group)?;
         verify_saved_groups(&mut page, &job, group)?;
+        let guidance = page.eval(
+            r#"Array.from(document.querySelectorAll('#s1c5 .textAudioContent'), row => [
+            row.querySelector('.editor-content').innerText,
+            row.querySelector('.showNameContent').innerText,
+            row.querySelector('input:not([type="file"])').value
+        ])"#,
+        )?;
+        assert_eq!(
+            guidance,
+            json!([
+                ["听下面一个句子。", "intro.wav", "2"],
+                [
+                    "Look at the picture. What club is the boy in?",
+                    "0012.mp3",
+                    "1"
+                ],
+                ["请看图并朗读你认为正确的应答语。", "outro.wav", "2"]
+            ])
+        );
+        page.fill_expression(
+            "document.querySelector('#picture .editor-content')",
+            "Look at the picture. What is the picture?",
+        )?;
+        let error = verify_saved_groups(&mut page, &job, group)
+            .expect_err("看图题问句恢复为模板内容时应报告不一致");
+        assert!(format!("{error:#}").contains("听力原文"), "{error:#}");
+        page.fill_expression(
+            "document.querySelector('#picture .editor-content')",
+            &group.groups[0].entries[4].prompt,
+        )?;
+        page.eval(
+            "document.querySelector('#picture .showNameContent').textContent = 'picture.wav'",
+        )?;
+        let error = verify_saved_groups(&mut page, &job, group)
+            .expect_err("看图问句仍用模板音频时不能确认成功");
+        assert!(
+            format!("{error:#}").contains("第15题题目指导文字音频"),
+            "{error:#}"
+        );
+        page.eval("document.querySelector('#picture .showNameContent').textContent = '0012.mp3'")?;
         let map =
             &job.manuscript.review.as_ref().unwrap().groups[0].groups[3].entries[0].figure_ids;
         page.eval(r#"document.body.insertAdjacentHTML('beforeend', `<div id="retelling"><div class="contentImgBorder">
