@@ -1034,6 +1034,8 @@ fn retelling(
         if let Some(inline) = script_label(text) {
             recording = true;
             script.push(p, inline);
+        } else if recording && information::is_retelling_post_script_cue(text) {
+            recording = false;
         } else if recording {
             script.push(p, text);
         } else if !p.table

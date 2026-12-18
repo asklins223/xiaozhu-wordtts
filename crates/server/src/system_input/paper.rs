@@ -912,7 +912,11 @@ pub(super) fn section_card_prompt(
     }
 }
 
-fn card_answer_seconds(entry: &ReviewEntry, kind: &str, info_acquisition: bool) -> Option<u16> {
+pub(super) fn card_answer_seconds(
+    entry: &ReviewEntry,
+    kind: &str,
+    info_acquisition: bool,
+) -> Option<u16> {
     if info_acquisition || kind == "填空题" {
         None
     } else if kind == "选择题" {
@@ -934,11 +938,32 @@ fn upload_question_audio_for_section(section_title: &str, info_acquisition: bool
 pub(super) fn platform_text(text: &str) -> Cow<'_, str> {
     static SPEAKER_MARKER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?im)^[\t ]*(?:\([\t ]*[WwMmＷｗＭｍ][\t ]*\)|（[\t ]*[WwMmＷｗＭｍ][\t ]*）)(?:[\t ]*[:：])?[\t ]*",
+            r"(?im)^[^\S\r\n]*(?:\([^\S\r\n]*[WwMmＷｗＭｍ][^\S\r\n]*\)|（[^\S\r\n]*[WwMmＷｗＭｍ][^\S\r\n]*）)(?:[^\S\r\n]*[:：])?[^\S\r\n]*",
         )
         .unwrap()
     });
-    SPEAKER_MARKER.replace_all(text, "")
+    if !SPEAKER_MARKER.is_match(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(matched) = SPEAKER_MARKER.find(line) {
+            let rest = &line[matched.end()..];
+            if !rest.is_empty() {
+                lines.push(rest);
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    while lines.first().is_some_and(|line| line.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    Cow::Owned(lines.join("\n"))
 }
 
 fn choice_answer<'a>(entry: &'a ReviewEntry, number: &str) -> Result<&'a str> {

@@ -350,6 +350,20 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
             "{error:#}"
         );
         page.eval("document.querySelector('#picture .showNameContent').textContent = '0012.mp3'")?;
+        let mut tagged = job.clone();
+        tagged.manuscript.segments[11].text = "(M) What invention does Ben like the most?".into();
+        tagged.manuscript.review.as_mut().unwrap().groups[0].groups[1].groups[0].entries[4]
+            .prompt = "(M) What invention does Ben like the most?".into();
+        let tagged_group = &tagged.manuscript.review.as_ref().unwrap().groups[0].groups[1];
+        page.fill_expression(
+            "document.querySelector('#picture .editor-content')",
+            "What invention does Ben like the most?",
+        )?;
+        verify_saved_groups(&mut page, &tagged, tagged_group)?;
+        page.fill_expression(
+            "document.querySelector('#picture .editor-content')",
+            &group.groups[0].entries[4].prompt,
+        )?;
         let map =
             &job.manuscript.review.as_ref().unwrap().groups[0].groups[3].entries[0].figure_ids;
         page.eval(r#"document.body.insertAdjacentHTML('beforeend', `<div id="retelling"><div class="contentImgBorder">

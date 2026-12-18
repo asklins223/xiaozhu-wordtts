@@ -102,6 +102,7 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
     let mut total_chars = 0;
     let mut tables: BTreeMap<u32, (Node<'_, '_>, SourceSpan)> = BTreeMap::new();
     let mut diagram = Vec::new();
+    let mut pending: Option<PendingParagraph<'_, '_>> = None;
     let body = document
         .root_element()
         .children()
@@ -148,7 +149,8 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
             numbering_number(&numbering, &mut counters, num_id, level)
         });
         let source_path = paragraph_source_path(node, body);
-        let (text, marked_red) = paragraph_text(node);
+        let (raw_text, raw_marked) = paragraph_text_raw(node);
+        let (text, marked_red) = trim_paragraph(&raw_text, &raw_marked);
         let chars = text.chars().count();
         total_chars += chars;
         ensure!(
@@ -165,7 +167,8 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
             })
             .collect();
         let row = drawing_row(node);
-        if row.is_some() {
+        let has_row = row.is_some();
+        if has_row {
             if let Some(path) = source_path.as_ref() {
                 result.drawings.owners.insert(path.clone(), number);
             }
@@ -177,7 +180,7 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
             finish_diagram(&mut result, &mut diagram);
         }
         // 两排文本框之间的空段也可能单独放置了括号或连接线。
-        if row.is_some() || !diagram.is_empty() {
+        if has_row || !diagram.is_empty() {
             diagram.push(DiagramParagraph {
                 node,
                 number,
@@ -221,8 +224,35 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
                 content,
             });
         }
+        let break_suppressed = paragraph_break_suppressed(node);
+        let can_merge = !has_images && !has_row;
+        if can_merge
+            && pending
+                .as_ref()
+                .is_some_and(|prev| prev.parent == node.parent())
+        {
+            let prev = pending.as_mut().unwrap();
+            let offset = prev.raw_text.len();
+            prev.raw_text.push_str(&raw_text);
+            prev.raw_marked.extend(
+                raw_marked
+                    .into_iter()
+                    .map(|range| (range.start + offset)..(range.end + offset)),
+            );
+            prev.paragraph.heading_format = prev.paragraph.heading
+                || (prev.paragraph.heading_format
+                    && prev.raw_text.trim().chars().count() <= 95
+                    && (text.is_empty() || runs_emphasized(node)));
+            if !break_suppressed {
+                result.paragraphs.push(pending.take().unwrap().finish());
+            }
+            continue;
+        }
+        if let Some(prev) = pending.take() {
+            result.paragraphs.push(prev.finish());
+        }
         if !text.is_empty() || has_images {
-            result.paragraphs.push(Paragraph {
+            let paragraph = Paragraph {
                 number,
                 text,
                 heading,
@@ -233,8 +263,21 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
                 numbering_number,
                 marked_red,
                 source_path,
-            });
+            };
+            if break_suppressed && can_merge {
+                pending = Some(PendingParagraph {
+                    parent: node.parent(),
+                    paragraph,
+                    raw_text,
+                    raw_marked,
+                });
+            } else {
+                result.paragraphs.push(paragraph);
+            }
         }
+    }
+    if let Some(prev) = pending.take() {
+        result.paragraphs.push(prev.finish());
     }
     finish_diagram(&mut result, &mut diagram);
     for (table, source) in tables.into_values() {
@@ -246,13 +289,7 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
                     .children()
                     .filter(|node| word(*node, "tc"))
                     .map(|cell| {
-                        let text = cell
-                            .children()
-                            .filter(|node| word(*node, "p"))
-                            .map(|paragraph| paragraph_text(paragraph).0)
-                            .filter(|text| !text.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let text = join_paragraphs(cell.children().filter(|node| word(*node, "p")));
                         let merged = child(cell, "tcPr")
                             .and_then(|properties| child(properties, "gridSpan"))
                             .and_then(|span| attr(span, "val"))
@@ -288,6 +325,7 @@ pub(super) fn read(path: &Path) -> Result<Docx> {
 fn runs_emphasized(paragraph: Node<'_, '_>) -> bool {
     let runs = paragraph.children().filter(|run| {
         word(*run, "r")
+            && !child(*run, "rPr").is_some_and(|props| prop_enabled(props, "vanish"))
             && run.children().any(|text| {
                 word(text, "t") && text.text().is_some_and(|text| !text.trim().is_empty())
             })
@@ -436,14 +474,72 @@ fn parse_xml(xml: &str) -> Result<Document<'_>, roxmltree::Error> {
     )
 }
 
-fn paragraph_text(paragraph: Node<'_, '_>) -> (String, Vec<Range<usize>>) {
+struct PendingParagraph<'a, 'input> {
+    parent: Option<Node<'a, 'input>>,
+    paragraph: Paragraph,
+    raw_text: String,
+    raw_marked: Vec<Range<usize>>,
+}
+
+impl PendingParagraph<'_, '_> {
+    fn finish(mut self) -> Paragraph {
+        let (text, marked_red) = trim_paragraph(&self.raw_text, &self.raw_marked);
+        self.paragraph.text = text;
+        self.paragraph.marked_red = marked_red;
+        self.paragraph
+    }
+}
+
+fn prop_enabled(props: Node<'_, '_>, name: &str) -> bool {
+    child(props, name).is_some_and(|node| !matches!(attr(node, "val"), Some("0" | "false" | "off")))
+}
+
+/// 修订模式下删除段落标记（`pPr/rPr/del`）或样式分隔符（`specVanish`/`vanish`）
+/// 在 Word/WPS 中不产生可见换行，需要与下一同级段落合并。
+fn paragraph_break_suppressed(paragraph: Node<'_, '_>) -> bool {
+    child(paragraph, "pPr")
+        .and_then(|props| child(props, "rPr"))
+        .is_some_and(|rpr| {
+            child(rpr, "del").is_some()
+                || child(rpr, "moveFrom").is_some()
+                || prop_enabled(rpr, "specVanish")
+                || prop_enabled(rpr, "vanish")
+        })
+}
+
+fn join_paragraphs<'a, 'input: 'a>(paragraphs: impl Iterator<Item = Node<'a, 'input>>) -> String {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for paragraph in paragraphs {
+        let (raw, _) = paragraph_text_raw(paragraph);
+        current.push_str(&raw);
+        if !paragraph_break_suppressed(paragraph) {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+            current.clear();
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        lines.push(trimmed.to_owned());
+    }
+    lines.join("\n")
+}
+
+fn paragraph_text_raw(paragraph: Node<'_, '_>) -> (String, Vec<Range<usize>>) {
     let mut text = String::new();
     let mut marked = Vec::new();
     for run in paragraph
         .descendants()
         .filter(|node| word(*node, "r") && belongs_to(*node, paragraph))
     {
-        let red = child(run, "rPr")
+        let props = child(run, "rPr");
+        if props.is_some_and(|props| prop_enabled(props, "vanish")) {
+            continue;
+        }
+        let red = props
             .and_then(|props| child(props, "color"))
             .and_then(|color| attr(color, "val"))
             .is_some_and(is_red);
@@ -466,13 +562,17 @@ fn paragraph_text(paragraph: Node<'_, '_>) -> (String, Vec<Range<usize>>) {
             marked.push(start..text.len());
         }
     }
+    (text, marked)
+}
+
+fn trim_paragraph(text: &str, marked: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     let leading = text.len() - text.trim_start().len();
     let end = text.trim_end().len();
-    marked.retain(|range| range.end > leading && range.start < end);
-    for range in &mut marked {
-        range.start = range.start.saturating_sub(leading);
-        range.end = range.end.min(end) - leading;
-    }
+    let marked = marked
+        .iter()
+        .filter(|range| range.end > leading && range.start < end)
+        .map(|range| range.start.saturating_sub(leading)..(range.end.min(end) - leading))
+        .collect();
     (text.trim().to_owned(), marked)
 }
 
@@ -502,13 +602,7 @@ fn drawing_row(paragraph: Node<'_, '_>) -> Option<Vec<String>> {
         for textbox in container.descendants().filter(|node| {
             named(*node, "txbxContent") && !node.ancestors().any(|node| named(node, "Fallback"))
         }) {
-            let text = textbox
-                .descendants()
-                .filter(|node| word(*node, "p"))
-                .map(|node| paragraph_text(node).0)
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = join_paragraphs(textbox.descendants().filter(|node| word(*node, "p")));
             if !text.is_empty() {
                 boxes.push((position, text));
             }
@@ -679,4 +773,56 @@ fn attr<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
     node.attributes()
         .find(|attribute| attribute.name() == name)
         .map(|attribute| attribute.value())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn write_docx(document_xml: &str) -> Result<tempfile::NamedTempFile> {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut zip = zip::ZipWriter::new(file.reopen()?);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", options)?;
+        zip.write_all(document_xml.as_bytes())?;
+        zip.finish()?;
+        Ok(file)
+    }
+
+    #[test]
+    fn merges_paragraphs_with_deleted_or_vanished_breaks_and_skips_hidden_runs() -> Result<()> {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>听力原文：</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr><w:rPr><w:del w:id="1" w:author="editor" w:date="2026-12-18T00:00:00Z"/></w:rPr></w:pPr>
+      <w:r><w:t>(M)</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:vanish/></w:rPr><w:t>(W)</w:t></w:r>
+      <w:r><w:t>Hello, my name is Leo.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:rPr><w:specVanish/></w:rPr></w:pPr>
+      <w:r><w:t>Part A </w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>Part B</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let file = write_docx(xml)?;
+        let docx = read(file.path())?;
+        let texts: Vec<_> = docx.paragraphs.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["听力原文：", "(M)Hello, my name is Leo.", "Part A Part B"]
+        );
+        assert!(docx.paragraphs[2].red_in(7, 13));
+        assert!(!docx.paragraphs[2].red_in(0, 7));
+        Ok(())
+    }
 }

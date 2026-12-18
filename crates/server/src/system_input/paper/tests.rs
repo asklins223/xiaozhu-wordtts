@@ -337,6 +337,22 @@ fn platform_text_removes_speaker_tags_at_each_line_start() {
         platform_text("(M) First line.\n(W): Second line.\n  （M） Third line."),
         "First line.\nSecond line.\nThird line."
     );
+    assert_eq!(
+        platform_text("(M)\nHello, my name is Leo."),
+        "Hello, my name is Leo."
+    );
+    assert_eq!(
+        platform_text("(M): \r\nHello, my name is Leo."),
+        "Hello, my name is Leo."
+    );
+    assert_eq!(
+        platform_text("(M)\n\nHello, my name is Leo."),
+        "Hello, my name is Leo."
+    );
+    assert_eq!(
+        platform_text("First.\n(W)\nSecond.\n（M）"),
+        "First.\nSecond."
+    );
     assert_eq!(platform_text("W: I'm Lucy."), "W: I'm Lucy.");
     assert_eq!(platform_text("I'm (M)Lucy."), "I'm (M)Lucy.");
 }

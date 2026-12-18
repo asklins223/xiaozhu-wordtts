@@ -26,9 +26,10 @@ const POINTS_SENTENCE_ENDINGS: [char; 9] = ['。', '.', '！', '!', '？', '?', 
 use super::headings::section;
 use super::{
     ANSWER_TIME, EXPECTED_COUNT, PREPARATION, Paragraph, Script, Segments, answer_label,
-    apply_marked_answer, body_only, figures_in, is_english, item_score_in_text, letter_options,
-    number_and_text, numbered_answers, paragraph_span, plays_in, reference_answers, retelling,
-    score_in_text, scoring_annotation, scoring_fields, script_label, seconds_in, without_tech,
+    apply_marked_answer, body_only, figures_in, is_chinese, is_english, item_score_in_text,
+    letter_options, number_and_text, numbered_answers, paragraph_span, plays_in, reference_answers,
+    retelling, score_in_text, scoring_annotation, scoring_fields, script_label, seconds_in,
+    without_tech,
 };
 
 fn contains_points_prompt(text: &str) -> bool {
@@ -586,18 +587,54 @@ struct RetellingPromptRanges {
     points: Vec<String>,
 }
 
+fn is_prepare_retelling_cue(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with("下面") && text.contains("准备") && text.contains("秒")
+}
+
+fn starter_prompt_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let (prefix, tail) = text.rsplit_once(['：', ':'])?;
+    if !is_english(tail) {
+        return None;
+    }
+    let start = prefix
+        .rfind(['。', '？', '！', '?', '!'])
+        .map_or(0, |index| {
+            index + prefix[index..].chars().next().unwrap().len_utf8()
+        });
+    Some(text[start..].trim())
+}
+
+pub(super) fn is_retelling_starter_line(text: &str) -> bool {
+    starter_prompt_text(text).is_some_and(|prompt| {
+        prompt.split_once(['：', ':']).is_some_and(|(prefix, _)| {
+            is_chinese(prefix) && (prefix.contains("开始") || prefix.contains("开头"))
+        })
+    })
+}
+
+pub(super) fn is_retelling_post_script_cue(text: &str) -> bool {
+    is_prepare_retelling_cue(text) || is_retelling_starter_line(text)
+}
+
 /// 江门样式用一段文字要点作导图：首图包含阅读提示和要点，后两图只含要点。
 fn retelling_prompt_ranges(paragraphs: &[Paragraph]) -> Option<RetellingPromptRanges> {
     let reading = paragraphs
         .iter()
         .position(|paragraph| contains_points_prompt(&paragraph.text))?;
-    let playback = paragraphs
+    let end = paragraphs
         .iter()
         .skip(reading + 1)
-        .position(|paragraph| PLAYBACK_PROMPT.is_match(paragraph.text.trim()))
+        .position(|paragraph| {
+            let text = paragraph.text.trim();
+            PLAYBACK_PROMPT.is_match(text)
+                || is_retelling_post_script_cue(text)
+                || script_label(text).is_some()
+        })
         .map(|offset| reading + 1 + offset)?;
     let points = paragraphs
-        .get(reading + 1..playback)?
+        .get(reading + 1..end)?
         .iter()
         .filter(|paragraph| !paragraph.text.trim().is_empty())
         .collect::<Vec<_>>();
@@ -637,7 +674,17 @@ fn add_retelling_stems(
     else {
         return Ok(());
     };
+    let answer_start = paragraphs
+        .iter()
+        .position(|p| answer_label(&p.text).is_some())
+        .unwrap_or(paragraphs.len());
     let preamble: Vec<_> = paragraphs[..recording]
+        .iter()
+        .filter(|p| !p.table && !p.text.trim().is_empty())
+        .collect();
+    let postscript: Vec<_> = paragraphs
+        .get(recording + 1..answer_start)
+        .unwrap_or_default()
         .iter()
         .filter(|p| !p.table && !p.text.trim().is_empty())
         .collect();
@@ -645,19 +692,21 @@ fn add_retelling_stems(
         return Ok(());
     };
 
-    let prompt = preamble.iter().rev().find_map(|p| {
-        let text = p.text.trim();
-        let (prefix, tail) = text.rsplit_once(['：', ':'])?;
-        if !is_english(tail) {
-            return None;
-        }
-        let start = prefix
-            .rfind(['。', '？', '！', '?', '!'])
-            .map_or(0, |index| {
-                index + prefix[index..].chars().next().unwrap().len_utf8()
-            });
-        Some((*p, text[start..].trim()))
-    });
+    fn explicit_starter<'a>(list: &[&'a Paragraph]) -> Option<(&'a Paragraph, &'a str)> {
+        list.iter().rev().find_map(|p| {
+            is_retelling_starter_line(&p.text)
+                .then(|| starter_prompt_text(&p.text).map(|text| (*p, text)))
+                .flatten()
+        })
+    }
+    let prompt = explicit_starter(&preamble)
+        .or_else(|| explicit_starter(&postscript))
+        .or_else(|| {
+            preamble
+                .iter()
+                .rev()
+                .find_map(|p| starter_prompt_text(&p.text).map(|text| (*p, text)))
+        });
     let first_text = first.text.trim();
     let instruction = prompt
         .filter(|(p, _)| p.number == first.number)
@@ -688,11 +737,11 @@ fn add_retelling_stems(
     let cues = rest
         .iter()
         .copied()
-        // The legacy parser treats a final paragraph containing both cues and
-        // the English retelling starter as the starter itself. Keep that rule;
-        // standalone cues in preceding paragraphs remain separate materials.
+        .chain(postscript.iter().copied())
+        // The legacy parser treats a paragraph containing both cues and the
+        // English retelling starter as the starter itself. Standalone cues
+        // before or after the starter/script remain separate materials.
         .filter(|p| prompt.is_none_or(|(after, _)| p.number != after.number))
-        .take_while(|p| prompt.is_none_or(|(after, _)| p.number <= after.number))
         .flat_map(|p| {
             let text = p.text.trim();
             text.split_inclusive(['。', '！', '？'])
@@ -712,7 +761,7 @@ fn add_retelling_stems(
             }
         } else if with_points && contains_points_prompt(text) {
             RetellingCue::ReadPoints
-        } else if text.starts_with("下面") && text.contains("准备") && text.contains("秒") {
+        } else if is_prepare_retelling_cue(text) {
             RetellingCue::PrepareRetelling
         } else if !with_points && before_playback && text.starts_with("现在") && text.contains("秒")
         {
@@ -1047,6 +1096,126 @@ mod prompt_tests {
             })
         });
         assert!(second_prep, "第二题准备提示应留在第二题音频素材中");
+        Ok(())
+    }
+
+    #[test]
+    fn jiangmen_retelling_supports_prepare_and_starter_before_playback_prompt() -> Result<()> {
+        let paragraphs = vec![
+            paragraph(1, "第一节 信息转述（共1题，满分6分）"),
+            paragraph(
+                2,
+                "你将听到 Li Hua 对保护老虎的介绍，录音播放两遍。请根据所听到的内容和提示，在 60 秒钟内复述 Li Hua 对保护老虎的介绍，包含全部要点。",
+            ),
+            paragraph(3, "现在，你有 15 秒钟的时间阅读要点提示。"),
+            paragraph(4, "Li Hua is ..."),
+            paragraph(5, "Around 1900, there were ..."),
+            paragraph(6, "Tigers are important ..."),
+            paragraph(7, "下面你有 50 秒钟的时间准备。"),
+            paragraph(8, "你的介绍可以这样开始：Li Hua is ..."),
+            paragraph(9, "下面请听录音两遍。"),
+            paragraph(10, "听力原文："),
+            paragraph(11, "(M) Hello, I'm Li Hua."),
+            paragraph(12, "参考答案"),
+            paragraph(13, "1. Li Hua is a student from Jiangmen."),
+        ];
+        let mut group = ReviewGroup::named("信息转述及询问", None);
+        let mut extra_figures = Vec::new();
+        let mut segments = Segments::default();
+
+        info_retelling_ask(
+            &paragraphs,
+            &mut group,
+            &[],
+            &mut extra_figures,
+            &mut segments,
+        )?;
+
+        let entry = &group.groups[0].entries[0];
+        assert_eq!(entry.figure_ids, [1, 2]);
+        assert_eq!(extra_figures[0].source, SourceSpan { first: 3, last: 6 });
+        assert_eq!(extra_figures[1].source, SourceSpan { first: 4, last: 6 });
+        let text_for = |stem: &str| {
+            segments
+                .items
+                .iter()
+                .find(|segment| segment.filename_stem.as_deref() == Some(stem))
+                .map(|segment| segment.text.as_str())
+        };
+        assert_eq!(
+            text_for("信息转述阅图提示-1"),
+            Some("现在，你有 15 秒钟的时间阅读要点提示。")
+        );
+        assert_eq!(
+            text_for("信息转述准备指导文字-1"),
+            Some("下面你有 50 秒钟的时间准备。")
+        );
+        assert_eq!(
+            text_for("信息转述播放指导文字-1"),
+            Some("下面请听录音两遍。")
+        );
+        assert_eq!(
+            text_for("信息转述题干-1"),
+            Some("你的介绍可以这样开始：Li Hua is ...")
+        );
+        assert_eq!(text_for("信息转述-1"), Some("(M) Hello, I'm Li Hua."));
+        Ok(())
+    }
+
+    #[test]
+    fn retelling_supports_prepare_and_starter_after_listening_script() -> Result<()> {
+        let paragraphs = vec![
+            paragraph(1, "第一节 信息转述（共1题，满分6分）"),
+            paragraph(2, "现在，你有 15 秒钟的时间阅读要点提示。"),
+            paragraph(3, "Leo gets up at 7:30 a.m. ..."),
+            paragraph(4, "Leo thinks ..."),
+            paragraph(5, "下面请听录音两遍。"),
+            paragraph(6, "听力原文："),
+            paragraph(7, "(M) Hello, my name is Leo."),
+            paragraph(8, "下面你有 50 秒钟的时间准备。"),
+            paragraph(
+                9,
+                "你的介绍可以这样开始：Leo is a student from Jiangmen who talks about pocket money.",
+            ),
+            paragraph(10, "参考答案"),
+            paragraph(11, "1. Leo is a student from Jiangmen."),
+        ];
+        let mut group = ReviewGroup::named("信息转述及询问", None);
+        let mut extra_figures = Vec::new();
+        let mut segments = Segments::default();
+
+        info_retelling_ask(
+            &paragraphs,
+            &mut group,
+            &[],
+            &mut extra_figures,
+            &mut segments,
+        )?;
+
+        let entry = &group.groups[0].entries[0];
+        assert_eq!(entry.figure_ids, [1, 2]);
+        let text_for = |stem: &str| {
+            segments
+                .items
+                .iter()
+                .find(|segment| segment.filename_stem.as_deref() == Some(stem))
+                .map(|segment| segment.text.as_str())
+        };
+        assert_eq!(text_for("信息转述-1"), Some("(M) Hello, my name is Leo."));
+        assert_eq!(
+            text_for("信息转述准备指导文字-1"),
+            Some("下面你有 50 秒钟的时间准备。")
+        );
+        assert_eq!(
+            text_for("信息转述题干-1"),
+            Some(
+                "你的介绍可以这样开始：Leo is a student from Jiangmen who talks about pocket money."
+            )
+        );
+        assert_eq!(
+            entry.prompt,
+            "你的介绍可以这样开始：Leo is a student from Jiangmen who talks about pocket money."
+        );
         Ok(())
     }
 }

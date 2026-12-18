@@ -208,7 +208,7 @@ pub(super) fn verify_card_in_scope(
             "分数",
         )?;
     }
-    if !info_acquisition && let Some(seconds) = entry.answer_seconds {
+    if let Some(seconds) = super::card_answer_seconds(entry, kind, info_acquisition) {
         let input =
             labeled_input_in_scope(card, &["答题时长(秒)", "答题时长（秒）", "回答时间(秒)"]);
         expect_number(page, &input, f32::from(seconds), "答题时长")?;

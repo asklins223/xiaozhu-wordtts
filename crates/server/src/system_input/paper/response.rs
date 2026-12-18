@@ -112,7 +112,7 @@ pub(super) fn fill(
     let (first, second) = split_sections(group)?;
     let outline = read_outline(page)?;
     let panels = panels(&outline, first, second)?;
-    preflight(page, &panels)?;
+    preflight(page, job, &panels)?;
     for panel in &panels {
         open(page, panel)?;
         for (index, (entry, second)) in panel.entries.iter().enumerate() {
@@ -466,7 +466,7 @@ fn ensure_section_cards(cards: &[OutlineCard], expected: usize) -> Result<()> {
     Ok(())
 }
 
-fn preflight(page: &mut Page<'_>, panels: &[Panel<'_>]) -> Result<()> {
+fn preflight(page: &mut Page<'_>, job: &Job, panels: &[Panel<'_>]) -> Result<()> {
     let mut problems = Vec::new();
     for panel in panels {
         open(page, panel)?;
@@ -482,7 +482,7 @@ fn preflight(page: &mut Page<'_>, panels: &[Panel<'_>]) -> Result<()> {
                 problems.push(format!("第{number}题无法定位题目页"));
                 continue;
             }
-            if let Err(error) = listening_fields(page, entry, &scope, &number) {
+            if let Err(error) = listening_fields(page, job, entry, &scope, &number) {
                 problems.push(error.to_string());
             }
             if *second && guidance_scope(page, &scope, Guidance::ScreenQuestion)?.is_none() {
@@ -579,7 +579,7 @@ fn visit_listening(
     scope: &str,
     number: &str,
 ) -> Result<()> {
-    let Some(fields) = listening_fields(page, entry, scope, number)? else {
+    let Some(fields) = listening_fields(page, job, entry, scope, number)? else {
         return Ok(());
     };
     let segment = job
@@ -615,6 +615,7 @@ fn visit_listening(
 
 fn listening_fields(
     page: &mut Page<'_>,
+    job: &Job,
     entry: &ReviewEntry,
     scope: &str,
     number: &str,
@@ -627,6 +628,13 @@ fn listening_fields(
         ensure!(!entry.figure_ids.is_empty(), "第{number}题缺少听力原文");
         return Ok(None);
     };
+    let segment = job
+        .manuscript
+        .segments
+        .iter()
+        .find(|segment| segment.id == material.segment_id)
+        .context("听力材料缺少正文")?;
+    let expected_text = platform_text(&segment.text);
     let editor = labeled_editor_in_scope(scope, "听力原文");
     let region = audio_region(scope, "原文音频");
     let fields = page.eval(&format!("[!!({editor}), !!({region})]"))?;
@@ -635,8 +643,12 @@ fn listening_fields(
         && fields[0].as_bool() == Some(false)
         && fields[1].as_bool() == Some(false)
     {
-        let guidance = guidance_scope(page, scope, Guidance::PictureQuestion(&entry.prompt))?
-            .with_context(|| format!("第{number}题无法唯一定位看图问句，请核对题目指导文字"))?;
+        let guidance = guidance_scope(
+            page,
+            scope,
+            Guidance::PictureQuestion(expected_text.as_ref()),
+        )?
+        .with_context(|| format!("第{number}题无法唯一定位看图问句，请核对题目指导文字"))?;
         let label = "题目指导文字音频";
         let region = audio_region(&guidance, label);
         ensure!(
@@ -717,7 +729,7 @@ fn guidance_scope(
     let matches = match guidance {
         Guidance::ScreenQuestion => r"/^Q\s*[:：]/i.test(text)".to_owned(),
         Guidance::PictureQuestion(prompt) => format!(
-            r"/^look\s+at\s+(?:the|this)\s+picture\b/i.test(text) || (text && text === {})",
+            r"/^look\s+at\s+(?:the|this)\s+picture\b/i.test(text) || (norm(text) && norm(text) === norm({})) || (/[A-Za-z]/.test(text) && !/[\u4e00-\u9fff]/.test(text))",
             serde_json::to_string(prompt.trim())?
         ),
     };
@@ -726,6 +738,7 @@ fn guidance_scope(
         r#"(() => {{
             const scope = ({scope});
             if (!scope) return null;
+            const norm = value => String(value || '').trim().replace(/\s+/g, ' ');
             const matches = Array.from(scope.querySelectorAll('.textAudioContent')).filter(el => {{
                 if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return false;
                 const editor = ({editor});
