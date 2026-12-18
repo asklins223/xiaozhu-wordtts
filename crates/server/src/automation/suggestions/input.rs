@@ -6,9 +6,10 @@ use anyhow::Result;
 use chrono::Datelike;
 use regex::Regex;
 use wordtts_protocol::{
-    EntryKind, Job, PaperCategory, PaperChoice, PaperConfig, PaperOptions, PaperTemplateCatalog,
-    SystemInputConfig, TextbookCatalog, TextbookCatalogPath, TextbookClassification,
-    TextbookConfig, TextbookUnitScope, textbook_lesson_key, textbook_unit_key,
+    EntryKind, Job, PaperCategory, PaperChoice, PaperConfig, PaperEntryMode, PaperOptions,
+    PaperTemplateCatalog, SystemInputConfig, TextbookCatalog, TextbookCatalogPath,
+    TextbookClassification, TextbookConfig, TextbookUnitScope, textbook_lesson_key,
+    textbook_unit_key,
 };
 
 use super::{Answer, Assessment, Candidate, Catalog, Decider, Decision, Input, Task, key};
@@ -75,6 +76,16 @@ pub(in crate::automation) fn paper(
         job.manuscript.title.as_str(),
     ];
     let evidence = paper_heading(job);
+    let can_split = !job.manuscript.paper_practice_sections().is_empty();
+    let mut manual_category = manual_category;
+    if !can_split && !config.entry_mode.is_whole() {
+        config.entry_mode = PaperEntryMode::Whole;
+        config.clear_template();
+        config.paper_type_id = None;
+        config.paper_type_label = None;
+        config.category = PaperCategory::QuestionPractice;
+        manual_category = false;
+    }
     let split_practices = !config.entry_mode.is_whole();
     let mut category_confirmed = manual_category || split_practices;
     if !category_confirmed {
@@ -143,7 +154,11 @@ pub(in crate::automation) fn paper(
             decisions.push(fact_decision(
                 "paper.duration",
                 &minutes.to_string(),
-                "文稿中的整卷答题时长",
+                if config.category == PaperCategory::QuestionPractice {
+                    "文稿中的答题时长"
+                } else {
+                    "文稿中的整卷答题时长"
+                },
             ));
         } else {
             config.answer_time_minutes = 30;

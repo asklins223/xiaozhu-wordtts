@@ -377,7 +377,11 @@ impl PaperConfig {
 
     pub fn validate_duration(&self) -> Result<(), &'static str> {
         if self.answer_time_minutes == 0 {
-            return Err("请确认整卷答题时长");
+            return Err(if self.category == PaperCategory::QuestionPractice {
+                "请确认答题时长"
+            } else {
+                "请确认整卷答题时长"
+            });
         }
         (1..=60)
             .contains(&self.answer_time_minutes)

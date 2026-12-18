@@ -35,13 +35,14 @@ impl PaperField {
         Self::Type,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self, category: PaperCategory) -> &'static str {
         match self {
             Self::Name => "试卷名称",
             Self::Category => "试卷分类",
             Self::Region => "省市及录入地区",
             Self::Grade => "学段及年级",
             Self::Year => "年份",
+            Self::Duration if category == PaperCategory::QuestionPractice => "答题时长",
             Self::Duration => "整卷答题时长",
             Self::Type => "试卷类型",
         }
@@ -204,7 +205,7 @@ pub(super) fn plan(
                 {
                     return None;
                 }
-                let label = field.label().into();
+                let label = field.label(paper.category).into();
                 let before = field.display(&current);
                 let after = field.display(paper);
                 let edit = Edit::Paper(field);

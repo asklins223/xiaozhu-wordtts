@@ -457,3 +457,48 @@ fn mismatched_whole_template_cannot_start_an_old_plan() -> Result<()> {
     assert_eq!(revised.plan.unit_payloads[&unit.id], expected);
     Ok(())
 }
+
+#[test]
+fn real_practice_documents_never_enter_whole_or_split_suite_mode() -> Result<()> {
+    for file in [
+        "江门九上U5（套卷）信息转述题改写.docx",
+        "信息转述及询问信息 7上- U1.docx",
+        "7上-U2-信息获取.docx",
+        "Unit5 Play by the rules信息获取专项.docx",
+        "模仿朗读-7上-U5-U6.docx",
+        "九上Unit1模仿朗读(1).docx",
+        "S1-听后应答.docx",
+        "听后选择-7上 Starter Unit 1 Hello!.docx",
+        "七上Starter Unit 1 Hello听后记录并转述信息专项-答案扩展(1).docx",
+    ] {
+        let job = parsed_job(file)?;
+        assert!(
+            job.manuscript.paper_practice_sections().is_empty(),
+            "{file} 应识别为题型专项，不应出现套卷分开录入"
+        );
+        assert_eq!(
+            job.manuscript.default_paper_category(),
+            Some(PaperCategory::QuestionPractice),
+            "{file}"
+        );
+        let split_error = plan::build(&job, request(&job, split(exam(&job)))).unwrap_err();
+        assert!(
+            split_error.to_string().contains("没有可拆分的套卷大题"),
+            "{file}: {split_error}"
+        );
+        let mut practice_config = exam(&job);
+        practice_config.category = PaperCategory::QuestionPractice;
+        practice_config.paper_type_id = None;
+        practice_config.paper_type_label = None;
+        practice_config.template_id = "practice-template".into();
+        practice_config.template_name = "专项模板".into();
+        let built = plan::build(&job, request(&job, practice_config))?;
+        assert!(!built.units.is_empty(), "{file}");
+        for unit in &built.units {
+            let target = built.paper_target(unit).context("缺少专项目标配置")?;
+            assert_eq!(target.category, PaperCategory::QuestionPractice, "{file}");
+            assert!(target.entry_mode.is_whole(), "{file}");
+        }
+    }
+    Ok(())
+}

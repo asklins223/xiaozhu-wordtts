@@ -9,6 +9,8 @@ use crate::{Desktop, Overlay, system_input::SetupIssue};
 impl SystemInput {
     pub(crate) fn paper_revision_scope_locked(&self) -> bool {
         self.paper_edit_version.is_some()
+            && !self.paper.entry_mode.is_whole()
+            && !self.paper_setup.practice_sections.is_empty()
             && self.state.as_ref().is_some_and(|state| {
                 state
                     .units
@@ -185,6 +187,15 @@ impl Desktop {
             return;
         };
         self.system_input.paper.clone_from(config);
+        if self.system_input.paper_setup.practice_sections.is_empty()
+            && !self.system_input.paper.entry_mode.is_whole()
+        {
+            self.system_input.paper.entry_mode = PaperEntryMode::Whole;
+            self.system_input.paper.clear_template();
+            self.system_input.paper.paper_type_id = None;
+            self.system_input.paper.paper_type_label = None;
+            self.system_input.paper.category = PaperCategory::QuestionPractice;
+        }
         self.system_input.paper_edit_version = Some(state.version);
         self.system_input.paper_setup.inactive_split = None;
         self.system_input.close_editor();

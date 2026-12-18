@@ -725,6 +725,98 @@ fn respects_grade_scopes_on_practice_templates() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn single_section_practice_titled_as_suite_stays_practice_and_clears_stale_split_draft()
+-> Result<()> {
+    let practice_template = PaperTemplate {
+        choice: paper_choice("jm-retell", "信息转述及询问"),
+        category: PaperCategory::QuestionPractice,
+        enabled: true,
+        province: Some(paper_choice("440000", "广东省")),
+        city: Some(paper_choice("440700", "江门市")),
+        stage: None,
+        grade: None,
+        question_types: Vec::new(),
+    };
+    let exam_template = PaperTemplate {
+        choice: paper_choice("jm-exam", "江门外研八年级听说套卷"),
+        category: PaperCategory::ListeningExam,
+        enabled: true,
+        province: Some(paper_choice("440000", "广东省")),
+        city: Some(paper_choice("440700", "江门市")),
+        stage: Some(paper_choice("2", "初中")),
+        grade: Some(paper_choice("8", "八年级")),
+        question_types: ["模仿朗读", "信息获取", "信息转述及询问"]
+            .into_iter()
+            .map(|label| paper_choice(label, label))
+            .collect(),
+    };
+    let catalog = PaperTemplateCatalog {
+        synced_at: 1,
+        templates: vec![practice_template.clone(), exam_template],
+    };
+    let mut source = job(
+        "江门外研八上 U6 听说套卷 2",
+        ReviewKind::Paper,
+        vec![ReviewGroup {
+            groups: vec![ReviewGroup {
+                paper_section: Some(PaperSection::InfoRetellingAsk),
+                groups: vec![
+                    ReviewGroup {
+                        entries: vec![ReviewEntry::default()],
+                        ..ReviewGroup::named("信息转述", None)
+                    },
+                    ReviewGroup {
+                        entries: vec![ReviewEntry::default(), ReviewEntry::default()],
+                        ..ReviewGroup::named("询问信息", None)
+                    },
+                ],
+                ..ReviewGroup::named("信息转述及询问", None)
+            }],
+            ..ReviewGroup::named("江门外研八上 U6 听说套卷 2", None)
+        }],
+    );
+    source.manuscript.filename = "江门外研八上U6听说套卷2-信息转述及询问.docx".into();
+    assert!(source.manuscript.paper_practice_sections().is_empty());
+
+    let options = paper_options::options()?;
+    let fresh = paper(&source, None, false, options, Some(&catalog), None)?;
+    assert!(fresh.waiting.is_none(), "{:?}", fresh.waiting);
+    let SystemInputConfig::Paper(config) = fresh.config else {
+        panic!("expected paper");
+    };
+    assert_eq!(config.category, PaperCategory::QuestionPractice);
+    assert!(config.entry_mode.is_whole());
+    assert_eq!(config.city_label, "江门市");
+    assert_eq!(config.grade_label, "八年级");
+    assert!(config.paper_type_id.is_none());
+    assert_eq!(config.template_id, practice_template.choice.id);
+
+    // A stale draft saved under the old split-mode bug must recover to a normal practice config.
+    let mut stale = config.clone();
+    stale.clear_template();
+    stale.entry_mode = PaperEntryMode::BySection {
+        templates: [("0/0".into(), practice_template.choice.clone())].into(),
+        names: Default::default(),
+    };
+    let recovered = paper(
+        &source,
+        Some(SystemInputConfig::Paper(stale)),
+        true,
+        options,
+        Some(&catalog),
+        None,
+    )?;
+    assert!(recovered.waiting.is_none(), "{:?}", recovered.waiting);
+    let SystemInputConfig::Paper(recovered_config) = recovered.config else {
+        panic!("expected paper");
+    };
+    assert_eq!(recovered_config.category, PaperCategory::QuestionPractice);
+    assert!(recovered_config.entry_mode.is_whole());
+    assert_eq!(recovered_config.template_id, practice_template.choice.id);
+    Ok(())
+}
+
 fn textbook_path(unit_id: &str, unit_label: &str) -> TextbookCatalogPath {
     let choice = |id: &str, label: &str| {
         Some(TextbookCatalogChoice {

@@ -8,9 +8,9 @@ use gpui::{
     ScrollStrategy, Subscription, UniformListScrollHandle, Window, point, px,
 };
 use wordtts_protocol::{
-    EntryKind, EntryLookup, EntryLookupRequest, Job, PaperCategory, PaperConfig, ReconcileRequest,
-    Stage, SystemInputConfig, SystemInputRequest, SystemInputState, TextbookCatalog,
-    TextbookInputDraft,
+    EntryKind, EntryLookup, EntryLookupRequest, Job, PaperCategory, PaperConfig, PaperEntryMode,
+    ReconcileRequest, Stage, SystemInputConfig, SystemInputRequest, SystemInputState,
+    TextbookCatalog, TextbookInputDraft,
 };
 
 use crate::{Desktop, Overlay};
@@ -463,6 +463,9 @@ impl Desktop {
             .paper_input_issue()
             .map(|issue| issue.message.clone());
         self.system_input.paper_setup.practice_sections = job.manuscript.paper_practice_sections();
+        if let Some(category) = job.manuscript.default_paper_category() {
+            self.system_input.paper.category = category;
+        }
     }
 
     pub(crate) fn open_input_configuration(&mut self, cx: &mut Context<Self>) {
@@ -502,7 +505,15 @@ impl Desktop {
                     self.workflow.state.input_reviewed && config.answer_time_minutes != 0;
                 let has_reviewed_year = self.workflow.state.input_reviewed && has_year;
                 self.system_input.paper.clone_from(config);
-                if !self.system_input.paper_setup.practice_sections.is_empty()
+                if self.system_input.paper_setup.practice_sections.is_empty()
+                    && !self.system_input.paper.entry_mode.is_whole()
+                {
+                    self.system_input.paper.entry_mode = PaperEntryMode::Whole;
+                    self.system_input.paper.clear_template();
+                    self.system_input.paper.paper_type_id = None;
+                    self.system_input.paper.paper_type_label = None;
+                    self.system_input.paper.category = PaperCategory::QuestionPractice;
+                } else if !self.system_input.paper_setup.practice_sections.is_empty()
                     && config.entry_mode.is_whole()
                 {
                     self.system_input
@@ -805,6 +816,7 @@ impl Desktop {
                                 this.system_input.apply_grade_hint();
                             }
                             this.load_paper_setup(cx);
+                            this.review_open_paper_templates(cx);
                         }
                         if this.overlay == Some(Overlay::SystemInput)
                             && this.system_input.state.is_none()

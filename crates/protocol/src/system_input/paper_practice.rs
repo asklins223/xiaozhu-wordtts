@@ -3,9 +3,27 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Manuscript, ReviewKind};
+use crate::{Manuscript, PaperSection, ReviewGroup, ReviewKind};
 
 use super::{PaperCategory, PaperChoice, PaperConfig};
+
+#[derive(Eq, Hash, PartialEq)]
+enum SectionKey<'a> {
+    Known(PaperSection),
+    Title(&'a str),
+}
+
+fn suite_section_types(suite: &ReviewGroup) -> HashSet<SectionKey<'_>> {
+    suite
+        .groups
+        .iter()
+        .filter(|group| group.counts(ReviewKind::Paper).entries > 0)
+        .map(|group| match group.paper_section {
+            Some(section) if section != PaperSection::Other => SectionKey::Known(section),
+            _ => SectionKey::Title(group.title.trim()),
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -33,6 +51,30 @@ pub struct PaperPracticeSection {
 }
 
 impl Manuscript {
+    pub fn default_paper_category(&self) -> Option<PaperCategory> {
+        let review = self
+            .review
+            .as_ref()
+            .filter(|review| review.kind == ReviewKind::Paper)?;
+        let mut has_questions = false;
+        let mut mixed_suite = false;
+        for suite in &review.groups {
+            let types = suite_section_types(suite);
+            if !types.is_empty() {
+                has_questions = true;
+                if types.len() > 1 {
+                    mixed_suite = true;
+                    break;
+                }
+            }
+        }
+        has_questions.then_some(if mixed_suite {
+            PaperCategory::ListeningExam
+        } else {
+            PaperCategory::QuestionPractice
+        })
+    }
+
     pub fn paper_practice_sections(&self) -> Vec<PaperPracticeSection> {
         let Some(review) = self
             .review
@@ -41,25 +83,17 @@ impl Manuscript {
         else {
             return Vec::new();
         };
-        let named_suite = [&self.title, &self.filename]
-            .into_iter()
-            .chain(review.groups.iter().map(|suite| &suite.title))
-            .any(|title| {
-                !title.contains("专项")
-                    && ["套卷", "听说考试", "听说试卷", "听说测试"]
-                        .iter()
-                        .any(|marker| title.contains(marker))
-            });
-        if !named_suite && review.groups.iter().all(|suite| suite.groups.len() < 2) {
+        if review.groups.is_empty() {
             return Vec::new();
         }
-        // The paper parser places major headings under each suite and keeps
-        // subsections within their major heading.
-        if review
-            .groups
-            .iter()
-            .any(|suite| !suite.entries.is_empty() || suite.groups.is_empty())
-        {
+        // Only composite multi-type exam suites can be split into per-section
+        // practices. A single-section or single-type practice document never
+        // has a whole-vs-split choice, even if its title mentions "套卷" or "听说测试".
+        if review.groups.iter().any(|suite| {
+            !suite.entries.is_empty()
+                || suite.groups.len() < 2
+                || suite_section_types(suite).len() < 2
+        }) {
             return Vec::new();
         }
         let mut sections = Vec::new();
@@ -162,5 +196,101 @@ impl PaperConfig {
             return Err("分开录入需要为每道大题选择专项模板");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ManuscriptReview, ReviewEntry, SourceFormat};
+
+    fn major(title: &str, section: PaperSection) -> ReviewGroup {
+        ReviewGroup {
+            title: title.into(),
+            paper_section: Some(section),
+            entries: vec![ReviewEntry::default()],
+            ..ReviewGroup::default()
+        }
+    }
+
+    fn paper(title: &str, filename: &str, suites: Vec<ReviewGroup>) -> Manuscript {
+        Manuscript {
+            filename: filename.into(),
+            title: title.into(),
+            format: SourceFormat::Docx,
+            review: Some(ManuscriptReview::new(ReviewKind::Paper, suites)),
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn single_section_practice_never_splits_even_when_title_mentions_suite() {
+        for (title, filename) in [
+            (
+                "江门外研八上 U6 听说套卷 2",
+                "江门外研八上U6听说套卷2-信息转述及询问.docx",
+            ),
+            (
+                "江门九上U5（套卷）信息转述题改写",
+                "江门九上U5（套卷）信息转述题改写.docx",
+            ),
+            ("七上 U1 听说测试题", "七上U1听说测试题-信息转述及询问.docx"),
+        ] {
+            let suite = ReviewGroup {
+                title: title.into(),
+                groups: vec![major("信息转述及询问", PaperSection::InfoRetellingAsk)],
+                ..ReviewGroup::default()
+            };
+            let manuscript = paper(title, filename, vec![suite]);
+            assert!(
+                manuscript.paper_practice_sections().is_empty(),
+                "single-section practice must not expose whole/split modes: {title}"
+            );
+            assert_eq!(
+                manuscript.default_paper_category(),
+                Some(PaperCategory::QuestionPractice),
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_same_type_sections_stay_practice_while_mixed_suites_split() {
+        let same_type = paper(
+            "U6 听说套卷",
+            "U6听说套卷-信息获取.docx",
+            vec![ReviewGroup {
+                title: "U6 听说套卷".into(),
+                groups: vec![
+                    major("信息获取", PaperSection::InfoAcquisition),
+                    major("信息获取", PaperSection::InfoAcquisition),
+                ],
+                ..ReviewGroup::default()
+            }],
+        );
+        assert!(same_type.paper_practice_sections().is_empty());
+        assert_eq!(
+            same_type.default_paper_category(),
+            Some(PaperCategory::QuestionPractice)
+        );
+
+        let mixed = paper(
+            "佛山外研八上U6（综合）",
+            "佛山外研八上U6（综合）.docx",
+            vec![ReviewGroup {
+                title: "佛山外研八上U6（综合）".into(),
+                groups: vec![
+                    major("模仿朗读", PaperSection::Imitation),
+                    major("信息获取", PaperSection::InfoAcquisition),
+                    major("信息转述及询问", PaperSection::InfoRetellingAsk),
+                ],
+                ..ReviewGroup::default()
+            }],
+        );
+        assert_eq!(mixed.paper_practice_sections().len(), 3);
+        assert_eq!(
+            mixed.default_paper_category(),
+            Some(PaperCategory::ListeningExam)
+        );
     }
 }
