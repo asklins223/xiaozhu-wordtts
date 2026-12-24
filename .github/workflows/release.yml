@@ -91,7 +91,7 @@ jobs:
           - platform: macos
             channel: osx
             artifact: macos-arm64
-            os: macos-15
+            os: macos-26
             script: bash scripts/bundle-macos.sh
             rustflags: ''
           - platform: windows
