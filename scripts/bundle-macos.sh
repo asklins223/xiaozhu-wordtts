@@ -10,8 +10,21 @@ fi
 if [[ "${WORDTTS_SKIP_BUNDLE_CHECKS:-0}" != "1" ]]; then
     cargo test --locked -p wordtts-protocol --test architecture
 fi
-cargo build --locked --workspace --release
-build_dir="$(cd -- "${CARGO_TARGET_DIR:-target}/release" && pwd)"
+host_arch="$(uname -m)"
+target="${WORDTTS_MACOS_TARGET:-}"
+if [[ -z "$target" && "$host_arch" != "arm64" ]]; then
+    target="aarch64-apple-darwin"
+fi
+target_root="${CARGO_TARGET_DIR:-target}"
+mkdir -p "$target_root/release"
+if [[ -n "$target" ]]; then
+    cargo build --locked -p wordtts-desktop -p wordtts-server --release --target "$target"
+    bin_dir="$(cd -- "$target_root/$target/release" && pwd)"
+else
+    cargo build --locked -p wordtts-desktop -p wordtts-server --release
+    bin_dir="$(cd -- "$target_root/release" && pwd)"
+fi
+build_dir="$(cd -- "$target_root/release" && pwd)"
 app_dir="$build_dir/Xiaozhu WordTTS.app"
 releases_dir="$build_dir/Releases"
 stage_dir="$(mktemp -d "$build_dir/.wordtts-bundle.XXXXXX")"
@@ -30,7 +43,7 @@ finish() {
 }
 trap finish EXIT
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
-cp "$build_dir/wordtts-desktop" "$build_dir/wordtts-server" "$staged_app/Contents/MacOS/"
+cp "$bin_dir/wordtts-desktop" "$bin_dir/wordtts-server" "$staged_app/Contents/MacOS/"
 cp crates/desktop/assets/Info.plist "$staged_app/Contents/"
 cp LICENSE "$staged_app/Contents/Resources/LICENSE.txt"
 cp crates/server/assets/fonts/NotoSansCJK-OFL.txt "$staged_app/Contents/Resources/"
@@ -63,16 +76,27 @@ mv -- "$staged_app" "$pack_dir/"
 if [[ -d "$releases_dir" ]]; then
     ditto "$releases_dir" "$staged_releases"
 fi
+vpk_runtime="osx-arm64"
+expected_arch="arm64"
+if [[ "$target" == "x86_64-apple-darwin" ]]; then
+    vpk_runtime="osx-x64"
+    expected_arch="x86_64"
+fi
 vpk --yes pack -u XiaozhuWordTTS -v "$version" --packTitle "小猪 WordTTS" --packAuthors xiaozhu \
-    -p "$pack_dir/Xiaozhu WordTTS.app" -e wordtts-desktop -o "$staged_releases" -c osx --noInst
+    -p "$pack_dir/Xiaozhu WordTTS.app" -e wordtts-desktop -o "$staged_releases" -c osx -r "$vpk_runtime" --noInst
 
 # Keep the application name used by earlier pkg releases so Finder can replace it.
 image_dir="$stage_dir/image"
 mkdir "$image_dir"
 ditto -x -k "$staged_releases/XiaozhuWordTTS-osx-Portable.zip" "$image_dir"
 image_app="$image_dir/小猪 WordTTS.app"
-test -x "$image_app/Contents/MacOS/wordtts-desktop"
-test -x "$image_app/Contents/MacOS/wordtts-server"
+for binary in \
+    "$image_app/Contents/MacOS/wordtts-desktop" \
+    "$image_app/Contents/MacOS/wordtts-server" \
+    "$image_app/Contents/MacOS/UpdateMac"; do
+    test -x "$binary"
+    lipo -archs "$binary" | grep -qw "$expected_arch"
+done
 # Velopack adds UpdateMac and the version manifest after the initial signature.
 codesign --force --sign - "$image_app/Contents/MacOS/UpdateMac"
 codesign --force --sign - "$image_app"
