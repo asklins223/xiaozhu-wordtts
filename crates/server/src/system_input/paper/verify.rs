@@ -3,17 +3,18 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    Job, ReviewEntry, ReviewGroup, answer_rows_expression, answer_selected_expression, audio,
-    card_expression, choice_answer, labeled_editor, labeled_editor_in_scope,
-    labeled_input_in_scope, option_editor_expression, platform_text, response, retelling,
-    saved_image, scoring, section_card_prompt, visit_sections,
+    ChoiceLayout, Job, ReviewEntry, ReviewGroup, answer_rows_expression,
+    answer_selected_expression, audio, card_expression, choice_answer, labeled_editor,
+    labeled_editor_in_scope, labeled_input_in_scope, option_editor_expression, platform_text,
+    response, retelling, saved_image, scoring, section_card_prompt, visit_sections,
 };
 use crate::browser::Page;
 
-pub(in crate::system_input) fn verify_saved_groups(
+pub(super) fn verify_saved_groups(
     page: &mut Page<'_>,
     job: &Job,
     group: &ReviewGroup,
+    layout: ChoiceLayout,
 ) -> Result<()> {
     visit_sections(
         page,
@@ -39,14 +40,26 @@ pub(in crate::system_input) fn verify_saved_groups(
                 let card = card_expression(kind, index);
                 let answers =
                     super::answers::card_answers(&section.title, entry, &job.manuscript.segments);
-                verify_card(
+                let prompt = section_card_prompt(&section.title, entry, layout);
+                let separate = layout.separate_options(&section.title, entry);
+                if separate {
+                    let editor = labeled_editor_in_scope(&card, "题干");
+                    let actual = page.eval(&format!("({editor})?.innerText ?? null"))?;
+                    ensure!(
+                        actual
+                            .as_str()
+                            .is_some_and(|text| same_lines(text, &prompt)),
+                        "第 {number} 题保存后的题干或选项与文稿不一致，请核对题干和选项是否分行"
+                    );
+                }
+                verify_card_in_scope(
                     page,
                     entry,
-                    index,
+                    &card,
                     kind,
                     info_acquisition,
                     &number,
-                    &section_card_prompt(&section.title, entry, info_acquisition),
+                    (!separate).then_some(prompt.as_str()),
                     Some(&answers),
                 )
                 .with_context(|| format!("第 {number} 题"))?;
@@ -249,6 +262,15 @@ pub(super) fn expect_number(
     Ok(())
 }
 
+fn same_lines(actual: &str, expected: &str) -> bool {
+    let mut lines = actual.trim().lines();
+    expected.trim().lines().all(|line| {
+        lines
+            .next()
+            .is_some_and(|saved| saved.split_whitespace().eq(line.split_whitespace()))
+    }) && lines.next().is_none()
+}
+
 fn same_rows(actual: &[String], expected: &[String]) -> bool {
     actual
         .iter()
@@ -260,6 +282,15 @@ fn same_rows(actual: &[String], expected: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_readback_requires_the_break_before_options() {
+        let expected = "Which one?\n(A / B)";
+        assert!(same_lines("Which  one?\r\n (A / B) ", expected));
+        assert!(!same_lines("Which one? (A / B)", expected));
+        assert!(!same_lines("Which one?\n\n(A / B)", expected));
+        assert!(!same_lines("Which one?\n(B / A)", expected));
+    }
 
     #[test]
     fn readback_checks_each_saved_row_in_order() {

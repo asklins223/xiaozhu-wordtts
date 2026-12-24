@@ -82,7 +82,7 @@ fn imitation_reading_fills_the_passage_into_reference_answers() -> Result<()> {
     let result = (|| -> Result<()> {
         let mut page = browser.page();
         page.wait_for_text_timeout("第1题(录音题)", Duration::from_secs(10))?;
-        fill_group(&mut page, &store, &job, &suite)?;
+        fill_group(&mut page, &store, &job, &suite, ChoiceLayout::Inline)?;
         let actual = page.eval(
             r#"(() => {
                 const value = selector => document.querySelector(selector)?.value ?? null;
@@ -106,9 +106,9 @@ fn imitation_reading_fills_the_passage_into_reference_answers() -> Result<()> {
         );
         assert_eq!(actual["score"].as_str(), Some("6"));
         assert_eq!(actual["time"].as_str(), Some("70"));
-        verify_saved_groups(&mut page, &job, &suite)?;
+        verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)?;
         page.fill_expression("document.querySelector('#answers input')", "旧答案")?;
-        let error = verify_saved_groups(&mut page, &job, &suite)
+        let error = verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)
             .expect_err("回读应发现参考答案与文稿不一致");
         assert!(format!("{error:#}").contains("答案"), "{error:#}");
         Ok(())

@@ -4,6 +4,16 @@ use super::*;
 #[ignore = "requires an installed Chromium browser"]
 fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_to_the_section()
 -> Result<()> {
+    check_information_card("人教", "What did you hear? (A duck. / A bird. / A cat.)")
+}
+
+#[test]
+#[ignore = "requires an installed Chromium browser"]
+fn waiyan_information_card_keeps_options_on_the_second_line() -> Result<()> {
+    check_information_card("外研", "What did you hear?\n(A duck. / A bird. / A cat.)")
+}
+
+fn check_information_card(edition: &str, expected_prompt: &str) -> Result<()> {
     let body = r#"<!doctype html><meta charset="utf-8">
                 <style>
                     .editor-content {min-height: 25px; border: 1px solid silver; white-space: pre-wrap}
@@ -64,11 +74,13 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
             ReviewEntry {
                 number: Some(1),
                 prompt: "What did you hear?".into(),
-                options: vec![ReviewOption {
-                    label: "A".into(),
-                    text: "A duck.".into(),
-                    correct: true,
-                }],
+                options: [("A", "A duck."), ("B", "A bird."), ("C", "A cat.")]
+                    .map(|(label, text)| ReviewOption {
+                        label: label.into(),
+                        text: text.into(),
+                        correct: label == "A",
+                    })
+                    .into(),
                 answers: vec!["A duck.".into()],
                 scoring: test_scoring(
                     "report*messages||reporting*messages",
@@ -100,6 +112,9 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
         ..Default::default()
     };
     let job = test_paper_job(&store, Uuid::new_v4(), group.clone())?;
+    let mut config = test_paper_config();
+    config.template_name = format!("佛山{edition}八年级试卷模板（新）");
+    let layout = ChoiceLayout::for_paper(&job, &config, &group.title);
     let result = (|| -> Result<()> {
         let mut browser = Browser::open_headless(
             &directory.path().join("browser"),
@@ -107,7 +122,7 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
         )?;
         let mut page = browser.page();
         page.wait_for_text_timeout("第一节 听选信息（共3分）", Duration::from_secs(10))?;
-        fill_group(&mut page, &store, &job, &group)?;
+        fill_group(&mut page, &store, &job, &group, layout)?;
         let actual = page.eval(
             r#"[
                 document.querySelector('#recording').innerText,
@@ -135,7 +150,7 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
             actual,
             json!([
                 "Recording 1.",
-                "What did you hear? (A duck.)",
+                expected_prompt,
                 "0001.mp3",
                 "0002.mp3",
                 "0001.mp3",
@@ -155,13 +170,21 @@ fn information_acquisition_uploads_question_audio_to_the_card_and_source_audio_t
                 2
             ])
         );
-        verify_saved_groups(&mut page, &job, &group)?;
+        verify_saved_groups(&mut page, &job, &group, layout)?;
+        if edition == "外研" {
+            let editor = "document.querySelector('#question')";
+            page.fill_expression(editor, &expected_prompt.replace('\n', " "))?;
+            let error = verify_saved_groups(&mut page, &job, &group, layout)
+                .expect_err("题干和选项保存后变回同一行时不能确认录入");
+            assert!(format!("{error:#}").contains("分行"), "{error:#}");
+            page.fill_expression(editor, expected_prompt)?;
+        }
         page.fill_expression("document.querySelector('#wrong')", "teacher|parents")?;
-        let error = verify_saved_groups(&mut page, &job, &group).unwrap_err();
+        let error = verify_saved_groups(&mut page, &job, &group, layout).unwrap_err();
         assert!(format!("{error:#}").contains("「错误回答」与文稿不一致"));
         page.fill_expression("document.querySelector('#wrong')", "teacher||parents")?;
         page.eval("document.querySelector('#shared-name').textContent = ''")?;
-        let error = verify_saved_groups(&mut page, &job, &group).unwrap_err();
+        let error = verify_saved_groups(&mut page, &job, &group, layout).unwrap_err();
         assert!(
             format!("{error:#}").contains("缺少已保存的音频"),
             "保存后的页面缺少音频时必须判定失败：{error:#}"
@@ -238,7 +261,7 @@ fn missing_stem_audio_field_does_not_borrow_a_sibling_card_region() -> Result<()
         )?;
         let mut page = browser.page();
         page.wait_for_text_timeout("第一节听选信息", Duration::from_secs(10))?;
-        let error = fill_group(&mut page, &store, &job, &group)
+        let error = fill_group(&mut page, &store, &job, &group, ChoiceLayout::Inline)
             .expect_err("题卡内缺少题干音频字段时不能借用兄弟题卡的控件");
         let message = format!("{error:#}");
         assert!(message.contains("第2题"), "{message}");

@@ -2,10 +2,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use wordtts_protocol::{EntryKind, EntryLookup, EntryUnit, Job, PaperCategory, TextbookUnitConfig};
+use wordtts_protocol::{EntryKind, EntryLookup, PaperCategory, TextbookUnitConfig};
 
 use super::feedback;
-use super::paper::{CONTENT_STEP, NEXT_TO_CONTENT, field_component, verify_saved_groups};
+use super::paper::{CONTENT_STEP, NEXT_TO_CONTENT, field_component};
 use crate::browser::{Browser, Page, RateLimited, text_control};
 use crate::store::Store;
 
@@ -300,20 +300,6 @@ pub(super) fn open_textbook(
     .context("无法确认打开的是本次录入的原课文")
 }
 
-pub(super) fn paper(
-    page: &mut Page<'_>,
-    url: &str,
-    job: &Job,
-    unit: &EntryUnit,
-    name: &str,
-    saved_id: &str,
-    timeout: Duration,
-) -> Result<()> {
-    open_paper(page, url, name, saved_id, None, timeout)?;
-    let group = super::plan::group_for_unit(job, unit)?;
-    verify_saved_groups(page, job, &group).context("保存后的试卷内容回读不一致")
-}
-
 pub(super) fn open_paper(
     page: &mut Page<'_>,
     url: &str,
@@ -470,8 +456,8 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use wordtts_protocol::{
-        InputRunStatus, InputUnitStatus, PaperConfig, SystemInputConfig, SystemInputPlan,
-        SystemInputState,
+        EntryUnit, InputRunStatus, InputUnitStatus, PaperConfig, SystemInputConfig,
+        SystemInputPlan, SystemInputState,
     };
 
     #[test]

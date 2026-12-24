@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use uuid::Uuid;
 use wordtts_protocol::{
-    EntryReceipt, EntryUnit, Job, PaperSection, ReviewEntry, ReviewFigureContent, ReviewGroup,
+    EntryReceipt, Job, PaperConfig, PaperSection, ReviewEntry, ReviewFigureContent, ReviewGroup,
     SystemInputConfig,
 };
 
@@ -29,7 +29,7 @@ mod verify;
 pub(super) use audio::ensure_input as ensure_audio_input;
 pub(super) use retelling::preview_figure_path;
 use trace::run as trace_step;
-pub(super) use verify::verify_saved_groups;
+use verify::verify_saved_groups;
 
 pub(super) const PAPER_LIST: &str = "https://admin.lexuejun.cn/#/resource/exam";
 pub(super) const NEXT_TO_CONTENT: &str = "下一步：录入试题内容";
@@ -72,6 +72,8 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                 .plan
                 .paper_target(&unit)
                 .context("找不到录入试卷的配置")?;
+            let group = super::plan::group_for_unit(job, &unit)?;
+            let layout = ChoiceLayout::for_paper(job, &unit_config, &unit.title);
             let existing = state.units[index].observed_record_id.clone();
             let candidate = state.units[index].external_draft;
             super::mark_in_flight(store, job.id, &unit.id)?;
@@ -98,9 +100,8 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                     if candidate {
                         ensure!(empty, "平台试卷已有内容，请核对现有题目和音频后确认");
                     } else {
-                        let group = super::plan::group_for_unit(job, &unit)?;
                         match trace_step(trace, "检查原平台试卷内容", || {
-                            verify_saved_groups(&mut page, job, &group)
+                            verify_saved_groups(&mut page, job, &group, layout)
                         }) {
                             Ok(()) => return Ok(existing),
                             Err(error) => {
@@ -166,7 +167,7 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                     page.wait_for_text_timeout("保存试卷", timeout)
                 })?;
                 trace_step(trace, "填写试卷各题型内容", || {
-                    fill_groups(&mut page, store, job, &unit)
+                    fill_group(&mut page, store, job, &group, layout)
                 })?;
                 pacing::pace(&page, Beat::Step)?;
                 page.clear_events();
@@ -178,15 +179,16 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
                         .context("平台未确认保存试题内容")
                 })?;
                 trace_step(trace, "回读已保存的试卷内容", || {
-                    super::readback::paper(
+                    super::readback::open_paper(
                         &mut page,
                         url,
-                        job,
-                        &unit,
                         &unit_config.name,
                         &external_id,
+                        None,
                         timeout,
-                    )
+                    )?;
+                    verify_saved_groups(&mut page, job, &group, layout)
+                        .context("保存后的试卷内容回读不一致")
                 })?;
                 Ok(external_id)
             })();
@@ -219,21 +221,12 @@ fn run_at(store: &Store, job: &Job, url: &str) -> Result<()> {
     result
 }
 
-fn fill_groups(
-    page: &mut crate::browser::Page<'_>,
-    store: &Store,
-    job: &Job,
-    unit: &EntryUnit,
-) -> Result<()> {
-    let group = super::plan::group_for_unit(job, unit)?;
-    fill_group(page, store, job, &group)
-}
-
 fn fill_group(
     page: &mut crate::browser::Page<'_>,
     store: &Store,
     job: &Job,
     group: &ReviewGroup,
+    layout: ChoiceLayout,
 ) -> Result<()> {
     visit_sections(
         page,
@@ -243,7 +236,7 @@ fn fill_group(
             if retelling::applies(section) {
                 retelling::fill(page, store, job, group, section)?;
             } else {
-                fill_section(page, store, job, section, kind, info_acquisition)?;
+                fill_section(page, store, job, section, kind, info_acquisition, layout)?;
             }
             pacing::pace(page, Beat::Group)
         },
@@ -356,6 +349,7 @@ fn fill_section(
     section: &ReviewGroup,
     kind: &str,
     info_acquisition: bool,
+    layout: ChoiceLayout,
 ) -> Result<()> {
     let mut material_cursor = 0usize;
     let mut seen_materials = std::collections::HashSet::new();
@@ -403,7 +397,7 @@ fn fill_section(
         }
         let card = card_expression(kind, index);
         let number = entry.number.unwrap_or(index as u16 + 1).to_string();
-        let prompt = section_card_prompt(&section.title, entry, info_acquisition);
+        let prompt = section_card_prompt(&section.title, entry, layout);
         let answers = answers::card_answers(&section.title, entry, &job.manuscript.segments);
         let upload_question_audio =
             upload_question_audio_for_section(&section.title, info_acquisition);
@@ -878,38 +872,62 @@ fn fill_score_fields(
     Ok(())
 }
 
-fn card_prompt(entry: &ReviewEntry, info_acquisition: bool) -> String {
-    let mut prompt = platform_text(&entry.prompt).into_owned();
-    if info_acquisition && !entry.options.is_empty() {
-        let options = entry
-            .options
-            .iter()
-            .map(|option| option.text.trim())
-            .collect::<Vec<_>>()
-            .join(" / ");
-        let suffix = format!("({options})");
-        if !prompt.ends_with(&suffix) {
-            if !prompt.is_empty() {
-                prompt.push(' ');
-            }
-            prompt.push_str(&suffix);
-        }
-    }
-    prompt
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChoiceLayout {
+    Inline,
+    NextLine,
 }
 
-pub(super) fn section_card_prompt(
-    section_title: &str,
-    entry: &ReviewEntry,
-    info_acquisition: bool,
-) -> String {
-    // 旧版模仿朗读与听后记录填空卡都把提示保留在题型导航或材料区，
-    // 录音题卡上的题干留空。
-    if matches!(section_title, "模仿朗读" | "第一节 · 听后记录") {
-        String::new()
-    } else {
-        card_prompt(entry, info_acquisition)
+impl ChoiceLayout {
+    fn for_paper(job: &Job, target: &PaperConfig, unit_title: &str) -> Self {
+        let labels = [
+            job.manuscript.title.as_str(),
+            unit_title,
+            &target.name,
+            &target.template_name,
+        ];
+        match crate::automation::paper_edition(job, &labels) {
+            Ok(Some("外研")) => Self::NextLine,
+            _ => Self::Inline,
+        }
     }
+
+    fn separate_options(self, section: &str, entry: &ReviewEntry) -> bool {
+        self == Self::NextLine && section == "听选信息" && !entry.options.is_empty()
+    }
+}
+
+fn section_card_prompt(section_title: &str, entry: &ReviewEntry, layout: ChoiceLayout) -> String {
+    // 模仿朗读与听后记录填空卡的提示保留在题型导航或材料区。
+    if matches!(section_title, "模仿朗读" | "第一节 · 听后记录") {
+        return String::new();
+    }
+    let prompt = platform_text(&entry.prompt);
+    if !matches!(section_title, "听选信息" | "回答问题") || entry.options.is_empty() {
+        return prompt.into_owned();
+    }
+    let options = entry
+        .options
+        .iter()
+        .map(|option| option.text.trim())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let suffix = format!("({options})");
+    if layout.separate_options(section_title, entry) {
+        let stem = prompt.trim_end();
+        let stem = stem.strip_suffix(&suffix).unwrap_or(stem).trim_end();
+        if stem.is_empty() {
+            return suffix;
+        }
+        return format!("{stem}\n{suffix}");
+    }
+    if prompt.ends_with(&suffix) {
+        return prompt.into_owned();
+    }
+    if prompt.is_empty() {
+        return suffix;
+    }
+    format!("{prompt} {suffix}")
 }
 
 pub(super) fn card_answer_seconds(

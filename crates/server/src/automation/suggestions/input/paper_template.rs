@@ -6,7 +6,7 @@ use wordtts_protocol::{
 };
 
 use super::{Answer, Assessment, Candidate, Catalog, Decider, Decision, Input, Task};
-use crate::automation::{paper_fields, question_groups};
+use crate::automation::{paper_edition, paper_fields, question_groups};
 use crate::source::{paper_template_section, retelling_has_reading_stage};
 use crate::system_input::paper_options::{
     TemplateFit, paper_sections, review_practice_templates, template_fit,
@@ -290,21 +290,9 @@ fn named_edition<'a>(
     job: &Job,
     choices: &[&'a PaperChoice],
 ) -> Result<Option<&'a PaperChoice>, &'static str> {
-    const EDITIONS: [&str; 5] = ["人教", "外研", "沪教", "译林", "仁爱"];
-    let mut editions = EDITIONS.into_iter().filter(|edition| {
-        job.manuscript.filename.contains(edition)
-            || paper_fields(job, &["教材版本", "教材版别"]).any(|value| value.contains(edition))
-    });
-    let Some(edition) = editions.next() else {
+    let Some(edition) = paper_edition(job, &[])? else {
         return Ok(None);
     };
-    if editions.next().is_some()
-        || EDITIONS
-            .iter()
-            .any(|other| *other != edition && job.manuscript.title.contains(other))
-    {
-        return Err("文稿中的教材版本有冲突，请核对试卷模板");
-    }
     let mut matches = choices
         .iter()
         .copied()

@@ -289,7 +289,7 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
             document.getElementById('s1c5').prepend(copy);
         })()"#,
         )?;
-        let error = fill_group(&mut page, &store, &job, group)
+        let error = fill_group(&mut page, &store, &job, group, ChoiceLayout::Inline)
             .expect_err("同一题有两个看图问句时应在上传前停止");
         assert!(
             format!("{error:#}").contains("第15题无法唯一定位看图问句"),
@@ -301,15 +301,15 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
         );
         page.eval("document.getElementById('duplicate').remove()")?;
         page.eval("document.querySelector('#picture input').remove()")?;
-        let error = fill_group(&mut page, &store, &job, group)
+        let error = fill_group(&mut page, &store, &job, group, ChoiceLayout::Inline)
             .expect_err("看图问句缺少播放次数时不能写入相邻的中文提示");
         assert!(
             format!("{error:#}").contains("第15题缺少播放次数"),
             "{error:#}"
         );
         page.eval(r#"document.querySelector('#picture > div:last-child').insertAdjacentHTML('beforeend', '<input value="2">')"#)?;
-        fill_group(&mut page, &store, &job, group)?;
-        verify_saved_groups(&mut page, &job, group)?;
+        fill_group(&mut page, &store, &job, group, ChoiceLayout::Inline)?;
+        verify_saved_groups(&mut page, &job, group, ChoiceLayout::Inline)?;
         let guidance = page.eval(
             r#"Array.from(document.querySelectorAll('#s1c5 .textAudioContent'), row => [
             row.querySelector('.editor-content').innerText,
@@ -333,7 +333,7 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
             "document.querySelector('#picture .editor-content')",
             "Look at the picture. What is the picture?",
         )?;
-        let error = verify_saved_groups(&mut page, &job, group)
+        let error = verify_saved_groups(&mut page, &job, group, ChoiceLayout::Inline)
             .expect_err("看图题问句恢复为模板内容时应报告不一致");
         assert!(format!("{error:#}").contains("听力原文"), "{error:#}");
         page.fill_expression(
@@ -343,7 +343,7 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
         page.eval(
             "document.querySelector('#picture .showNameContent').textContent = 'picture.wav'",
         )?;
-        let error = verify_saved_groups(&mut page, &job, group)
+        let error = verify_saved_groups(&mut page, &job, group, ChoiceLayout::Inline)
             .expect_err("看图问句仍用模板音频时不能确认成功");
         assert!(
             format!("{error:#}").contains("第15题题目指导文字音频"),
@@ -359,7 +359,7 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
             "document.querySelector('#picture .editor-content')",
             "What invention does Ben like the most?",
         )?;
-        verify_saved_groups(&mut page, &tagged, tagged_group)?;
+        verify_saved_groups(&mut page, &tagged, tagged_group, ChoiceLayout::Inline)?;
         page.fill_expression(
             "document.querySelector('#picture .editor-content')",
             &group.groups[0].entries[4].prompt,
@@ -398,11 +398,13 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
             "第15题配图未上传"
         );
         page.fill_expression("document.getElementById('s2c2-keyword')", "par")?;
-        let error = verify_saved_groups(&mut page, &job, group).expect_err("应发现关键词被截断");
+        let error = verify_saved_groups(&mut page, &job, group, ChoiceLayout::Inline)
+            .expect_err("应发现关键词被截断");
         assert!(format!("{error:#}").contains("关键词"), "{error:#}");
         page.fill_expression("document.getElementById('s2c2-keyword')", "park")?;
         page.fill_expression("document.getElementById('s1c1-wrong')", "")?;
-        let error = verify_saved_groups(&mut page, &job, group).expect_err("应发现错误回答被清空");
+        let error = verify_saved_groups(&mut page, &job, group, ChoiceLayout::Inline)
+            .expect_err("应发现错误回答被清空");
         assert!(format!("{error:#}").contains("错误回答"), "{error:#}");
         Ok(())
     })();

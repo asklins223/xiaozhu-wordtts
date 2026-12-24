@@ -19,6 +19,7 @@ mod audio;
 mod controls;
 mod images;
 mod imitation;
+mod prompts;
 mod retelling;
 mod wuhan;
 
@@ -212,7 +213,7 @@ fn material_audio_wait_ignores_the_same_file_name_elsewhere() -> Result<()> {
         )?;
         let mut page = browser.page();
         page.wait_for_text_timeout("第一节听选信息", Duration::from_secs(10))?;
-        let error = fill_group(&mut page, &store, &job, &group)
+        let error = fill_group(&mut page, &store, &job, &group, ChoiceLayout::Inline)
             .expect_err("整页别处的同名文本不能证明材料音频字段已绑定");
         let message = format!("{error:#}");
         assert!(message.contains("原文音频"), "{message}");
@@ -237,35 +238,6 @@ fn material_audio_wait_ignores_the_same_file_name_elsewhere() -> Result<()> {
 }
 
 #[test]
-fn information_choice_prompt_uses_inline_slash_separated_options() {
-    let entry = ReviewEntry {
-        prompt: "Which part of the bird was hurt?".into(),
-        options: vec![
-            ReviewOption {
-                label: "A".into(),
-                text: "A wing.".into(),
-                correct: true,
-            },
-            ReviewOption {
-                label: "B".into(),
-                text: "A leg.".into(),
-                correct: false,
-            },
-        ],
-        ..Default::default()
-    };
-
-    assert_eq!(
-        card_prompt(&entry, true),
-        "Which part of the bird was hurt? (A wing. / A leg.)"
-    );
-    assert_eq!(
-        card_prompt(&entry, false),
-        "Which part of the bird was hurt?"
-    );
-}
-
-#[test]
 fn recording_section_prompts_match_legacy_blank_stems() {
     let entry = ReviewEntry {
         prompt: "模仿朗读".into(),
@@ -273,7 +245,7 @@ fn recording_section_prompts_match_legacy_blank_stems() {
     };
 
     assert_eq!(
-        section_card_prompt("模仿朗读", &entry, false),
+        section_card_prompt("模仿朗读", &entry, ChoiceLayout::Inline),
         "",
         "模仿朗读卡片题干应留空"
     );
@@ -286,12 +258,12 @@ fn recording_section_prompts_match_legacy_blank_stems() {
         "听后记录填空卡题干音频应留空"
     );
     assert_eq!(
-        section_card_prompt("回答问题", &entry, false),
+        section_card_prompt("回答问题", &entry, ChoiceLayout::NextLine),
         "模仿朗读",
         "其他题型仍按原题干录入"
     );
     assert_eq!(
-        section_card_prompt("第一节 · 听后记录", &entry, false),
+        section_card_prompt("第一节 · 听后记录", &entry, ChoiceLayout::Inline),
         "",
         "听后记录填空卡题干应留空"
     );
@@ -397,7 +369,7 @@ fn stem_audio_wait_ignores_the_same_file_name_elsewhere() -> Result<()> {
         )?;
         let mut page = browser.page();
         page.wait_for_text_timeout("第一节听选信息", Duration::from_secs(10))?;
-        let error = fill_group(&mut page, &store, &job, &group)
+        let error = fill_group(&mut page, &store, &job, &group, ChoiceLayout::Inline)
             .expect_err("整页别处的同名文本不能证明题干音频字段已绑定");
         let message = format!("{error:#}");
         assert!(message.contains("题干音频"), "{message}");
@@ -1105,7 +1077,7 @@ fn fills_response_sections_in_their_question_page_scope_and_reads_back() -> Resu
     let result = (|| -> Result<()> {
         let mut page = browser.page();
         page.wait_for_text_timeout("第1题(录音题)", Duration::from_secs(10))?;
-        fill_group(&mut page, &store, &job, &suite)?;
+        fill_group(&mut page, &store, &job, &suite, ChoiceLayout::Inline)?;
         let actual = page.eval(
             r#"(() => {
                 const text = id => document.getElementById(id)?.innerText ?? null;
@@ -1161,20 +1133,20 @@ fn fills_response_sections_in_their_question_page_scope_and_reads_back() -> Resu
         assert_eq!(text("secondPlays").as_deref(), Some("1"));
         assert_eq!(text("secondAnswer1").as_deref(), Some("Answer 1."));
         assert_eq!(text("secondAnswer2").as_deref(), Some("Answer 1 again."));
-        verify_saved_groups(&mut page, &job, &suite)?;
+        verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)?;
         page.fill_expression("document.getElementById('s2c1-plays')", "2")?;
-        let error = verify_saved_groups(&mut page, &job, &suite)
+        let error = verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)
             .expect_err("回读应发现本题播放次数与文稿不一致");
         assert!(format!("{error:#}").contains("播放次数"), "{error:#}");
         page.fill_expression("document.getElementById('s2c1-plays')", "1")?;
         page.fill_expression("document.getElementById('s2c1-prompt')", "旧题干")?;
-        let error = verify_saved_groups(&mut page, &job, &suite)
+        let error = verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)
             .expect_err("回读应发现第二节卡片题干被写回");
         assert!(format!("{error:#}").contains("题干"), "{error:#}");
         page.fill_expression("document.getElementById('s2c1-prompt')", "")?;
         page.fill_expression("document.getElementById('s2c1-guide')", "Q: 被改动")?;
-        let error =
-            verify_saved_groups(&mut page, &job, &suite).expect_err("回读应发现屏幕问题被改动");
+        let error = verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)
+            .expect_err("回读应发现屏幕问题被改动");
         assert!(format!("{error:#}").contains("屏幕问题"), "{error:#}");
         Ok(())
     })();
@@ -1206,7 +1178,7 @@ fn audio_wait_ignores_the_same_file_name_on_another_question() -> Result<()> {
     let result = (|| -> Result<()> {
         let mut page = browser.page();
         page.wait_for_text_timeout("第1题(录音题)", Duration::from_secs(10))?;
-        let error = fill_group(&mut page, &store, &job, &suite)
+        let error = fill_group(&mut page, &store, &job, &suite, ChoiceLayout::Inline)
             .expect_err("整页别题的同名文件不能证明本题音频字段已绑定");
         let message = format!("{error:#}");
         assert!(
@@ -1404,7 +1376,7 @@ fn standalone_response_fills_real_manuscript_and_reports_readback_errors() -> Re
     let result = (|| -> Result<()> {
         let mut page = browser.page();
         page.wait_for_text_timeout("第1题(录音题)", Duration::from_secs(10))?;
-        fill_group(&mut page, &store, &job, &suite)?;
+        fill_group(&mut page, &store, &job, &suite, ChoiceLayout::Inline)?;
         let actual = page.eval(
             r#"(() => {
                 const text = id => document.getElementById(id)?.innerText ?? null;
@@ -1453,9 +1425,9 @@ fn standalone_response_fills_real_manuscript_and_reports_readback_errors() -> Re
             assert_eq!(actual[index]["score"].as_str(), Some("1"));
             assert_eq!(actual[index]["time"].as_str(), Some("5"));
         }
-        verify_saved_groups(&mut page, &job, &suite)?;
+        verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)?;
         page.fill_expression("document.getElementById('q2-a1')", "wrong answer")?;
-        let error = verify_saved_groups(&mut page, &job, &suite)
+        let error = verify_saved_groups(&mut page, &job, &suite, ChoiceLayout::Inline)
             .expect_err("保存后回读应报告参考答案不一致");
         assert!(format!("{error:#}").contains("答案"), "{error:#}");
         Ok(())

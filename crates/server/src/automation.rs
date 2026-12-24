@@ -222,6 +222,29 @@ fn paper_fields<'a>(job: &'a Job, names: &'static [&str]) -> impl Iterator<Item 
     paper_preamble(job).filter_map(move |line| paper_field_value(line, names))
 }
 
+pub(crate) fn paper_edition(
+    job: &Job,
+    labels: &[&str],
+) -> Result<Option<&'static str>, &'static str> {
+    const EDITIONS: [&str; 5] = ["人教", "外研", "沪教", "译林", "仁爱"];
+    let mut editions = EDITIONS.into_iter().filter(|edition| {
+        job.manuscript.filename.contains(edition)
+            || labels.iter().any(|label| label.contains(edition))
+            || paper_fields(job, &["教材版本", "教材版别"]).any(|value| value.contains(edition))
+    });
+    let Some(edition) = editions.next() else {
+        return Ok(None);
+    };
+    if editions.next().is_some()
+        || EDITIONS
+            .iter()
+            .any(|other| *other != edition && job.manuscript.title.contains(other))
+    {
+        return Err("文稿中的教材版本有冲突，请核对试卷模板");
+    }
+    Ok(Some(edition))
+}
+
 fn paper_field_value<'a>(line: &'a str, names: &[&str]) -> Option<&'a str> {
     let (label, value) = line.split_once(['：', ':'])?;
     let value = value.trim();
