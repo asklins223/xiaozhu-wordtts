@@ -454,7 +454,7 @@ impl Desktop {
                     }
                 }
                 SystemInputConfig::Textbook(c) => {
-                    let class = &c.classification;
+                    let class = crate::system_input::textbook_summary_book(c);
                     body = body.child(div().text_size(px(14.)).child(format!(
                         "{} {} {} {}",
                         class.version, class.grade, class.volume, class.unit

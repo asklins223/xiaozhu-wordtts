@@ -20,6 +20,75 @@ fn a_small_catalog_can_cover_a_whole_textbook_dialogue() -> Result<()> {
 }
 
 #[test]
+fn unassigned_host_inherits_the_current_default_without_opening_voice_settings() -> Result<()> {
+    let server = Server::start()?;
+    let doc = paragraph_docx(&[
+        "课文跟读",
+        "语篇跟读",
+        "Auto-loving girl",
+        "Host: Welcome to Youth Now!",
+        "Linda: Thank you for inviting me here.",
+        "Host: Tell us about yourself.",
+    ])?;
+    let job = server.import_bytes(DOCX, &doc)?;
+    let preview = |settings: VoiceSettings| -> Result<WorkflowPlan> {
+        let mut run = automation::request(&job, AutomationGoal::Audio);
+        run.generation.settings = settings;
+        json(server.post(&format!("/jobs/{}/workflow/plan", job.id), &run)?)
+    };
+    let lines: Vec<_> = job
+        .manuscript
+        .segments
+        .iter()
+        .flat_map(|s| s.utterances())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[1].speaker, Some("Host"));
+    assert_eq!(lines[2].speaker, Some("Linda"));
+    let mut settings = job.settings.clone();
+    let plan = preview(settings.clone())?;
+    assert!(!plan.blocked(), "{:?}", plan.issues);
+    assert_eq!(plan.scheduled, [1, 2, 3, 4]);
+    assert!(plan.new_batches.iter().flatten().eq(plan.scheduled.iter()));
+    assert!(!plan.settings.role_voices.contains_key("host"));
+    assert!(
+        lines
+            .iter()
+            .all(|line| plan.settings.voice_for(*line) == Some(XUNFEI_AMANDA))
+    );
+
+    settings
+        .role_voices
+        .insert("linda".into(), XUNFEI_GEORGE.into());
+    settings.role_params.insert(
+        "linda".into(),
+        VoiceParams {
+            rate: 40,
+            ..Default::default()
+        },
+    );
+    let plan = preview(settings.clone())?;
+    assert!(!plan.blocked(), "{:?}", plan.issues);
+    assert_eq!(plan.settings.voice_for(lines[1]), Some(XUNFEI_AMANDA));
+    assert_eq!(plan.settings.voice_for(lines[2]), Some(XUNFEI_GEORGE));
+    assert_eq!(plan.settings.params_for(lines[2]).rate, 40);
+    assert_eq!(plan.settings.voice_for(lines[3]), Some(XUNFEI_AMANDA));
+
+    settings.english_female = Some(XUNFEI_GEORGE.into());
+    let plan = preview(settings.clone())?;
+    assert!(!plan.blocked(), "{:?}", plan.issues);
+    assert_eq!(plan.settings.voice_for(lines[1]), Some(XUNFEI_GEORGE));
+    settings.english_female = Some("xunfei:common:99999".into());
+    let plan = preview(settings)?;
+    assert!(
+        plan.issues
+            .iter()
+            .any(|i| i.kind == wordtts_protocol::IssueKind::Voice)
+    );
+    Ok(())
+}
+
+#[test]
 fn shared_voice_for_title_and_both_speakers_survives_review_save_and_preflight() -> Result<()> {
     let server = Server::start()?;
     let doc = paragraph_docx(&[

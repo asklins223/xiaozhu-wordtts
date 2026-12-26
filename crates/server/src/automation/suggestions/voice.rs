@@ -56,6 +56,12 @@ enum VoiceEvidence {
     Model(Assessment),
 }
 
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    Plan,
+    Suggestions(Option<&'a dyn Decider>),
+}
+
 struct RoleOffer<'a> {
     key: &'a str,
     label: &'a str,
@@ -92,7 +98,7 @@ impl Role<'_> {
         paragraphs: &[&str],
         textbook_role: Option<VoiceRole>,
         can_assign_voice: bool,
-        decider: Option<&dyn Decider>,
+        purpose: Purpose<'_>,
     ) -> (Option<VoiceRole>, VoiceEvidence) {
         match self.evidence.resolution() {
             evidence::Resolution::Known(gender) => {
@@ -107,6 +113,10 @@ impl Role<'_> {
         if let Some(gender) = textbook_role {
             return (Some(gender), VoiceEvidence::TextbookReference);
         }
+        // 姓名推断和模型结果仅用于候选列表，不能替用户覆盖默认音色。
+        let Purpose::Suggestions(decider) = purpose else {
+            return (None, VoiceEvidence::Manuscript);
+        };
         if let Some(gender) = name_gender(self.label) {
             return (Some(gender), VoiceEvidence::Name);
         }
@@ -233,6 +243,25 @@ pub(in crate::automation) fn suggest(
     voices: &[Voice],
     decider: Option<&dyn Decider>,
 ) -> Result<Vec<Decision>, ServiceError> {
+    assign(manuscript, request, voices, Purpose::Suggestions(decider))
+}
+
+pub(in crate::automation) fn prepare_for_plan(
+    manuscript: &mut Manuscript,
+    request: &mut GenerateRequest,
+    voices: &[Voice],
+) -> Result<(), ServiceError> {
+    crate::source::speakers::populate(manuscript);
+    assign(manuscript, request, voices, Purpose::Plan)?;
+    Ok(())
+}
+
+fn assign(
+    manuscript: &Manuscript,
+    request: &mut GenerateRequest,
+    voices: &[Voice],
+    purpose: Purpose<'_>,
+) -> Result<Vec<Decision>, ServiceError> {
     let active = manuscript
         .segments
         .iter()
@@ -241,7 +270,11 @@ pub(in crate::automation) fn suggest(
         .map(|(segment, _)| (segment.id, segment))
         .collect::<BTreeMap<_, _>>();
     let mut roles = BTreeMap::<String, Role<'_>>::new();
-    for utterance in active.values().flat_map(|segment| segment.utterances()) {
+    // 有角色名的台词均来自 script。预检区分台词上的角色标注和继承的章节默认值。
+    for (utterance, script) in active
+        .values()
+        .flat_map(|segment| segment.utterances().zip(&segment.script))
+    {
         if let Some(label) = utterance.speaker {
             let role = roles.entry(speaker_key(label)).or_insert_with(|| Role {
                 label,
@@ -258,6 +291,7 @@ pub(in crate::automation) fn suggest(
                 role.lines.push(line.chars().take(160).collect());
             }
             let parsed = match utterance.slot {
+                _ if matches!(purpose, Purpose::Plan) && script.role.is_none() => None,
                 VoiceSlot::EnglishMale => Some(VoiceRole::Male),
                 VoiceSlot::EnglishFemale => Some(VoiceRole::Female),
                 _ => None,
@@ -332,8 +366,12 @@ pub(in crate::automation) fn suggest(
             &paragraphs,
             textbook_roles.get(key).copied(),
             english && !english_voices.is_empty(),
-            decider,
+            purpose,
         );
+        // 未指定的角色继续跟随朗读设置，交给合成预检解析并验证实际音色。
+        if matches!(purpose, Purpose::Plan) && gender.is_none() {
+            continue;
+        }
         let compatible: Vec<_> = english_voices
             .iter()
             .copied()
@@ -581,6 +619,40 @@ mod tests {
             voice(XUNFEI_GEORGE, "en-US", Language::English, VoiceRole::Male),
         ];
         (manuscript, request, voices)
+    }
+
+    #[test]
+    fn planning_keeps_the_chapter_default_even_when_the_title_uses_it() {
+        let (mut manuscript, mut request, voices) = fixture();
+        manuscript.segments = vec![
+            segment(1, None, None),
+            segment(2, Some("Host"), None),
+            segment(3, Some("Linda"), None),
+            segment(4, Some("Mr Yan"), Some(VoiceRole::Male)),
+        ];
+        for segment in &mut manuscript.segments {
+            segment.voice_role = Some(VoiceRole::Female);
+        }
+        manuscript.review.as_mut().unwrap().groups = vec![group("语篇跟读", &[1, 2, 3, 4])];
+        request.segments.truncate(4);
+        let mut suggestions = request.clone();
+        suggest(&manuscript, &mut suggestions, &voices, None).unwrap();
+        assert_ne!(suggestions.settings.role_voices["host"], XUNFEI_AMANDA);
+
+        prepare_for_plan(&mut manuscript, &mut request, &voices).unwrap();
+        for line in manuscript
+            .segments
+            .iter()
+            .take(3)
+            .flat_map(Segment::utterances)
+        {
+            assert_eq!(request.settings.voice_for(line), Some(XUNFEI_AMANDA));
+        }
+        assert_eq!(request.settings.role_voices.len(), 1);
+        assert_eq!(request.settings.role_voices["mr yan"], XUNFEI_GEORGE);
+        request.settings.english_female = Some(FEMALE_SECOND.into());
+        let host = manuscript.segments[1].utterances().next().unwrap();
+        assert_eq!(request.settings.voice_for(host), Some(FEMALE_SECOND));
     }
 
     #[test]

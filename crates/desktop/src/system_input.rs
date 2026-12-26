@@ -25,7 +25,7 @@ pub(crate) use catalog::Catalog;
 pub(crate) use clipboard::{EntryClipboardConfig, InputCopy};
 use paper::{DEFAULT_ANSWER_TIME_MINUTES, current_paper_year};
 pub(crate) use paper::{PaperSetup, RegionStep};
-pub(crate) use textbook::{BatchField, ClassificationField};
+pub(crate) use textbook::{BatchField, ClassificationField, textbook_summary_book};
 pub(crate) use title_suggestion::TitleLookupStatus;
 
 #[derive(Clone)]
@@ -232,7 +232,11 @@ impl SystemInput {
             .common_book_missing()
             .into_iter()
             .map(|field| SetupIssue {
-                message: format!("请选择共同教材的{}", field.label()),
+                message: if draft.units.len() == 1 {
+                    format!("请选择{}", field.label())
+                } else {
+                    format!("请选择共同教材的{}", field.label())
+                },
                 field: Some(SystemInputField::TextbookClass(None, field)),
             })
             .collect();
@@ -548,10 +552,12 @@ impl Desktop {
                         .eq(config.units.iter().map(|unit| &unit.unit_id))
                 {
                     draft.config.clone_from(config);
-                    self.system_input.sync_book_overrides();
                 }
             }
             None => {}
+        }
+        if self.system_input.kind == EntryKind::Textbook {
+            self.system_input.sync_book_overrides();
         }
     }
 
@@ -744,7 +750,6 @@ impl Desktop {
                                 .unwrap_or_default();
                             this.system_input.textbook = draft;
                             this.apply_workflow_draft();
-                            this.system_input.sync_book_overrides();
                             this.system_input
                                 .setup_scroll
                                 .set_offset(point(px(0.), px(0.)));

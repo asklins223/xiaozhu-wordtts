@@ -9,7 +9,7 @@ use wordtts_protocol::{
     TextbookUnitScope,
 };
 
-use super::{ClassificationField, SystemInput};
+use super::SystemInput;
 use crate::Desktop;
 use crate::app::config_clipboard::{ConfigCopy, TaskClipboard};
 
@@ -225,22 +225,8 @@ impl SystemInput {
                 },
             ) => {
                 let draft = self.textbook.as_mut().context("课文配置仍在读取")?;
-                let config = match_textbook_records(draft, config, source_records)?;
-                self.book_overrides = config
-                    .units
-                    .iter()
-                    .map(|unit| {
-                        ClassificationField::ALL
-                            .into_iter()
-                            .filter(|field| {
-                                unit.classification.as_ref().is_some_and(|book| {
-                                    field.value(book) != field.value(&config.classification)
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect();
-                draft.config = config;
+                draft.config = match_textbook_records(draft, config, source_records)?;
+                self.sync_book_overrides();
             }
             _ => bail!("配置类型与当前文稿不匹配"),
         }
@@ -352,6 +338,7 @@ fn match_textbook_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_input::ClassificationField;
     use wordtts_protocol::{
         PaperCategory, PaperChoice, PaperCity, PaperOptions, PaperProvince, PaperStage,
         TextbookClassification, TextbookForm, TextbookUnitConfig,

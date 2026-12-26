@@ -2,10 +2,20 @@ use std::collections::HashSet;
 
 use anyhow::{Context as _, Result};
 use gpui::{Context, Window, point, px};
-use wordtts_protocol::{TextbookClassification, TextbookUnitScope};
+use wordtts_protocol::{TextbookClassification, TextbookConfig, TextbookUnitScope};
 
 use super::{SystemInput, SystemInputField};
 use crate::Desktop;
+
+pub(crate) fn textbook_summary_book(config: &TextbookConfig) -> &TextbookClassification {
+    match config.units.as_slice() {
+        [record] => record
+            .classification
+            .as_ref()
+            .unwrap_or(&config.classification),
+        _ => &config.classification,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BatchField {
@@ -200,12 +210,30 @@ impl SystemInput {
         .join(" · ")
     }
 
-    pub(crate) fn sync_book_overrides(&mut self) {
-        let count = self
-            .textbook
-            .as_ref()
-            .map_or(0, |draft| draft.config.units.len());
-        self.book_overrides.resize(count, HashSet::new());
+    pub(super) fn sync_book_overrides(&mut self) {
+        let Some(draft) = &self.textbook else {
+            self.book_overrides.clear();
+            return;
+        };
+        // 目录自动补全不能覆盖草稿、导入配置或批量修改中已选的独立位置。
+        let shared = &draft.config.classification;
+        self.book_overrides = draft
+            .config
+            .units
+            .iter()
+            .map(|record| {
+                let Some(book) = &record.classification else {
+                    return HashSet::new();
+                };
+                ClassificationField::ALL
+                    .into_iter()
+                    .filter(|field| {
+                        let value = field.value(book);
+                        !value.trim().is_empty() && value != field.value(shared)
+                    })
+                    .collect()
+            })
+            .collect();
     }
 
     pub(crate) fn textbook_uses_record_units(&self) -> bool {
@@ -263,7 +291,14 @@ impl SystemInput {
     }
 
     pub(crate) fn common_book_missing(&self) -> Vec<ClassificationField> {
-        if self.common_book().is_none() {
+        // 与录入计划一致，只有未设置独立教材的记录才读取共同教材。
+        if self.textbook.as_ref().is_none_or(|draft| {
+            draft
+                .config
+                .units
+                .iter()
+                .all(|record| record.classification.is_some())
+        }) {
             return Vec::new();
         }
         let per_record = self.textbook_uses_record_units();
@@ -424,11 +459,12 @@ impl SystemInput {
     }
 
     fn toggle_record_book(&mut self, index: usize) -> bool {
-        self.sync_book_overrides();
         let use_record_units = self.textbook_uses_record_units();
         let Some(draft) = &mut self.textbook else {
             return false;
         };
+        self.book_overrides
+            .resize_with(draft.config.units.len(), HashSet::new);
         let Some(target) = draft.config.units.get_mut(index) else {
             return false;
         };
@@ -808,6 +844,7 @@ impl SystemInput {
                 }
             }
         }
+        self.sync_book_overrides();
         self.reconcile_lessons(None);
         Ok(())
     }
@@ -855,6 +892,118 @@ mod tests {
             },
         });
         input
+    }
+
+    fn single_role_play() -> SystemInput {
+        use wordtts_protocol::{TextbookCatalog, TextbookCatalogChoice, TextbookCatalogPath};
+        let mut input = SystemInput::default();
+        let book = TextbookClassification {
+            version: "外研版".into(),
+            stage: "初中".into(),
+            grade: "九年级".into(),
+            volume: "下册".into(),
+            unit: "Unit 1".into(),
+        };
+        input.textbook = Some(TextbookInputDraft {
+            units: vec![unit(
+                "0/0/0",
+                "课文 / 语篇跟读 / 语篇 1",
+                &(1..=14).collect::<Vec<_>>(),
+            )],
+            unit_scope: TextbookUnitScope::Shared,
+            config: TextbookConfig {
+                classification: TextbookClassification {
+                    version: String::new(),
+                    ..book.clone()
+                },
+                units: vec![TextbookUnitConfig {
+                    unit_id: "0/0/0".into(),
+                    name_zh: "Developing ideas".into(),
+                    name_en: "Auto-loving girl".into(),
+                    lesson: "Developing ideas".into(),
+                    form: TextbookForm::RolePlay,
+                    classification: Some(book),
+                }],
+            },
+        });
+        let choice = |label: &str| {
+            Some(TextbookCatalogChoice {
+                id: label.into(),
+                label: label.into(),
+            })
+        };
+        input.catalog.data = Some(TextbookCatalog {
+            synced_at: 1,
+            paths: ["人教版", "外研版"]
+                .map(|version| TextbookCatalogPath {
+                    version: choice(version),
+                    stage: choice("初中"),
+                    grade: choice("九年级"),
+                    volume: choice("下册"),
+                    unit: choice("Unit 1"),
+                    lesson: choice("Developing ideas"),
+                })
+                .into(),
+        });
+        input.sync_book_overrides();
+        input
+    }
+
+    #[test]
+    fn single_record_validates_its_own_catalog_path() {
+        let mut input = single_role_play();
+        assert!(input.setup_issues().is_empty());
+        let config = &input.textbook.as_ref().unwrap().config;
+        assert_eq!(textbook_summary_book(config).version, "外研版");
+        assert!(config.classification.version.is_empty());
+        let version = SystemInputField::TextbookClass(Some(0), ClassificationField::Version);
+        for value in ["", "目录中不存在的版本"] {
+            input.save_field(version, value.into()).unwrap();
+            assert_eq!(input.setup_issue().unwrap().field, Some(version));
+        }
+        input.save_field(version, "外研版".into()).unwrap();
+        assert!(input.setup_issues().is_empty());
+    }
+
+    #[test]
+    fn catalog_refresh_preserves_saved_record_placement() {
+        let mut input = single_role_play();
+        input.autofill_classification(None);
+        input.autofill_classification(Some(0));
+        let version = SystemInputField::TextbookClass(Some(0), ClassificationField::Version);
+        assert_eq!(input.textbook_field_value(version), "外研版");
+        assert_eq!(
+            input.textbook_field_value(SystemInputField::TextbookLesson(0)),
+            "Developing ideas"
+        );
+        assert!(input.setup_issues().is_empty());
+    }
+
+    #[test]
+    fn shared_book_is_required_only_for_records_that_inherit_it() {
+        let mut input = single_role_play();
+        let shared_version = SystemInputField::TextbookClass(None, ClassificationField::Version);
+        assert!(input.toggle_record_book(0));
+        let issue = input.setup_issue().unwrap();
+        assert_eq!(issue.field, Some(shared_version));
+        assert_eq!(issue.message, "请选择教材版本");
+        input.save_field(shared_version, "外研版".into()).unwrap();
+        assert!(input.setup_issues().is_empty());
+
+        let draft = input.textbook.as_mut().unwrap();
+        draft.units.push(unit("b", "第二篇", &[15]));
+        draft.config.units.push(TextbookUnitConfig {
+            unit_id: "b".into(),
+            classification: Some(draft.config.classification.clone()),
+            ..draft.config.units[0].clone()
+        });
+        draft.config.classification.version.clear();
+        assert_eq!(input.setup_issue().unwrap().field, Some(shared_version));
+        assert!(input.toggle_record_book(0));
+        let own_version = SystemInputField::TextbookClass(Some(0), ClassificationField::Version);
+        assert_eq!(input.setup_issue().unwrap().field, Some(own_version));
+        input.save_field(own_version, "外研版".into()).unwrap();
+        assert!(input.setup_issues().is_empty());
     }
 
     #[test]
@@ -973,6 +1122,7 @@ mod tests {
         input.batch.fill_empty = false;
 
         input.apply_batch_edit().unwrap();
+        input.autofill_classification(None);
 
         let config = &input.textbook.as_ref().unwrap().config;
         assert_eq!(config.classification.version, "人教版");

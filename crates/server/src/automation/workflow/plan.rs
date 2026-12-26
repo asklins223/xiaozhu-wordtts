@@ -148,17 +148,13 @@ pub(super) fn recheck_voice(
             .as_ref()
             .map_or_else(|| job.settings.clone(), |draft| draft.settings.clone()),
     );
-    let mut manuscript = job.manuscript.clone();
-    crate::source::speakers::populate(&mut manuscript);
-    let decisions = suggestions::voice::suggest(
-        &manuscript,
-        &mut request,
-        &state.voices.read().unwrap(),
-        None,
-    )?;
+    let mut source = job.clone();
+    state.store.restore_review_paragraphs(&mut source)?;
+    let voices = state.voices.read().unwrap().clone();
+    suggestions::voice::prepare_for_plan(&mut source.manuscript, &mut request, &voices)?;
     let run = journal.state.run.as_mut().unwrap();
-    if let Some(d) = decisions.iter().find(|d| d.requires_voice_confirmation()) {
-        run.message = Some(format!("请为「{}」确认音色", d.evidence));
+    if let Err(error) = jobs::preview(&state.store, source, request, &voices) {
+        run.message = Some(error.message);
     } else {
         run.blocker = None;
         run.message = Some("音色已更新，请核对执行计划".into());
@@ -246,21 +242,7 @@ pub(super) fn build(
         && outstanding.is_empty()
         && !original_retry
     {
-        crate::source::speakers::populate(&mut source.manuscript);
-        for d in suggestions::voice::suggest(&source.manuscript, &mut generation, &voices, None)? {
-            if d.requires_voice_confirmation() {
-                let hint = if d.candidates.is_empty() {
-                    "没有匹配的推荐音色，请在朗读设置中选择或刷新目录"
-                } else {
-                    "请在朗读设置中选择"
-                };
-                issues.push(issue(
-                    IssueKind::Voice,
-                    d.field,
-                    format!("为「{}」确认音色 · {hint}", d.evidence),
-                ));
-            }
-        }
+        suggestions::voice::prepare_for_plan(&mut source.manuscript, &mut generation, &voices)?;
     }
     let mut new_batches = Vec::new();
     let mut retained = Vec::new();

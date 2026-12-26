@@ -120,7 +120,7 @@ fn missing_catalog_precedes_unavailable_fields_for_unscoped_papers_and_textbooks
 }
 
 #[test]
-fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
+fn unavailable_voice_blocks_until_restoring_the_default() -> Result<()> {
     let server = Server::start()?;
     let dialogue = textbook_docx_with_paragraphs(&[
         "段落跟读",
@@ -129,7 +129,26 @@ fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
     ])?;
     let job = server.import_bytes(DOCX, &dialogue)?;
     let base = format!("/jobs/{}/workflow", job.id);
-    let run = request(&job, AutomationGoal::Platform);
+    let invalid = "xunfei:common:99999";
+    let settings = VoiceSettings {
+        role_voices: [
+            ("host".into(), invalid.into()),
+            ("guest".into(), invalid.into()),
+        ]
+        .into(),
+        ..job.settings
+    };
+    let job: Job = json(
+        server
+            .agent
+            .put(server.url(&format!("/jobs/{}/voice-settings", job.id)))
+            .header("Authorization", server.auth())
+            .send_json(&wordtts_protocol::VoiceSettingsRequest {
+                expected_version: job.version,
+                settings,
+            })?,
+    )?;
+    let run = request(&job, AutomationGoal::Audio);
     let _: AutomationState = json(server.post(&format!("{base}/run"), &run)?)?;
     let waiting = until(|| {
         let state: AutomationState = json(server.get(&base)?)?;
@@ -141,14 +160,14 @@ fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
     })?;
     let run = waiting.run.context("workflow was not saved")?;
     assert_eq!(run.blocker, Some(AutomationBlocker::Voices));
-    assert!(run.message.unwrap().contains("确认音色"));
+    assert!(run.message.unwrap().contains("Host"));
 
     for (role, blocker) in [("host", Some(AutomationBlocker::Voices)), ("guest", None)] {
         let choice = AutomationVoiceChoiceRequest {
             id: Uuid::new_v4(),
             field: format!("role.{role}"),
-            before: None,
-            after: Some(XUNFEI_AMANDA.into()),
+            before: Some(invalid.into()),
+            after: None,
         };
         let _: () = json(server.post(&format!("{base}/voice-choice"), &choice)?)?;
         let state: AutomationState = json(server.get(&base)?)?;

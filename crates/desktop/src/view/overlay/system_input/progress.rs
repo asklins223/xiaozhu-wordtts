@@ -614,7 +614,7 @@ fn receipt_config_fields(config: &SystemInputConfig, palette: Palette) -> Div {
             ]
         }
         SystemInputConfig::Textbook(book) => {
-            let common = &book.classification;
+            let common = crate::system_input::textbook_summary_book(book);
             let customized = book
                 .units
                 .iter()
@@ -625,10 +625,17 @@ fn receipt_config_fields(config: &SystemInputConfig, palette: Palette) -> Div {
                 ("学段", common.stage.clone()),
                 ("年级", common.grade.clone()),
                 ("册别", common.volume.clone()),
-                ("共同单元", common.unit.clone()),
+                (
+                    if book.units.len() == 1 {
+                        "教材单元"
+                    } else {
+                        "共同单元"
+                    },
+                    common.unit.clone(),
+                ),
                 (
                     "独立教材位置",
-                    if customized == 0 {
+                    if book.units.len() == 1 || customized == 0 {
                         String::new()
                     } else {
                         format!("{customized} 条记录")
