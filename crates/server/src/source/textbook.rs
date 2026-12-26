@@ -164,6 +164,7 @@ pub(super) fn parse(
             "readingplus" => "RP",
             _ => chapter_name,
         };
+        let legacy_female = prefix == "U" && plural_understanding_heading(chapter_name);
         let mut reading_sections: Vec<_> = content
             .iter()
             .enumerate()
@@ -213,6 +214,7 @@ pub(super) fn parse(
                             &mut base,
                             &mut next_id,
                             segments,
+                            legacy_female,
                         )?);
                     }
                     article_name = name;
@@ -230,6 +232,7 @@ pub(super) fn parse(
                         &mut base,
                         &mut next_id,
                         segments,
+                        legacy_female,
                     )?);
                 }
                 group.groups.retain(|article| !article.entries.is_empty());
@@ -245,6 +248,7 @@ pub(super) fn parse(
                     &mut base,
                     &mut next_id,
                     segments,
+                    legacy_female,
                 )?;
             }
             if !group.entries.is_empty() || !group.groups.is_empty() {
@@ -302,6 +306,7 @@ fn reading_scope(
     base: &mut usize,
     id: &mut u32,
     segments: &mut Segments,
+    legacy_female: bool,
 ) -> Result<ReviewGroup> {
     let mut group = ReviewGroup::named(name, span(paragraphs));
     group.entries = entries(
@@ -314,6 +319,7 @@ fn reading_scope(
         base,
         id,
         segments,
+        legacy_female,
     )?;
     Ok(group)
 }
@@ -360,6 +366,17 @@ fn legacy_voice_role(prefix: &str, kind: Reading, article: usize) -> Option<Voic
         ("U" | "R", Reading::Discourse) => Some(VoiceRole::Female),
         _ => None,
     }
+}
+
+// 外研版教材使用复数 "Understanding ideas"。旧版只识别单数
+// "Understanding Idea" 并套用 U 的男声规则，复数标题则退回默认女声。
+// 新版仍把它当作 U 章节保留命名和分组，但音色沿用旧版的默认女声。
+fn plural_understanding_heading(chapter_name: &str) -> bool {
+    chapter_name
+        .split_whitespace()
+        .collect::<String>()
+        .trim_end_matches(['：', ':'])
+        .eq_ignore_ascii_case("understandingideas")
 }
 
 fn is_unit_heading(paragraph: &Paragraph) -> bool {
@@ -423,6 +440,7 @@ fn entries(
     base: &mut usize,
     id: &mut u32,
     segments: &mut Segments,
+    legacy_female: bool,
 ) -> Result<Vec<ReviewEntry>> {
     let mut content = Vec::<ReadingParagraph>::new();
     let mut heading = None;
@@ -573,7 +591,8 @@ fn entries(
             if let Some(mut material) =
                 segments.legacy_material(&text, item.source, category, stem.as_deref(), None)?
             {
-                if let Some(voice_role) = legacy_voice_role(prefix, kind, article)
+                if !legacy_female
+                    && let Some(voice_role) = legacy_voice_role(prefix, kind, article)
                     && let Some(segment) = segments
                         .items
                         .iter_mut()
@@ -976,6 +995,39 @@ mod tests {
                 row("Section B", "语篇跟读", 13, &["SB语篇1", "SB语篇2"]),
                 row("Reading Plus", "语篇跟读", 26, &["RP语篇1", "RP语篇2"]),
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plural_understanding_ideas_keeps_u_stems_but_uses_default_female_voice() -> Result<()> {
+        let parse_case = |chapter: &str| -> Result<Segments> {
+            let paragraphs = vec![
+                paragraph(1, "课文跟读", false),
+                paragraph(2, chapter, true),
+                paragraph(3, "句子跟读", true),
+                paragraph(4, "1.Hello there.", false),
+            ];
+            let mut segments = Segments {
+                items: Vec::new(),
+                chars: 0,
+                ..Segments::default()
+            };
+            parse(&paragraphs, "课文跟读", &mut segments)?;
+            Ok(segments)
+        };
+        let plural = parse_case("Understanding ideas")?;
+        assert_eq!(plural.items[0].filename_stem.as_deref(), Some("U-句子1"));
+        assert_eq!(plural.items[0].voice_role, None);
+        assert_eq!(
+            plural.items[0].utterances().next().unwrap().slot,
+            wordtts_protocol::VoiceSlot::English
+        );
+        let singular = parse_case("Understanding Idea")?;
+        assert_eq!(singular.items[0].voice_role, Some(VoiceRole::Male));
+        assert_eq!(
+            singular.items[0].utterances().next().unwrap().slot,
+            wordtts_protocol::VoiceSlot::EnglishMale
         );
         Ok(())
     }
