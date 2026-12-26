@@ -250,7 +250,7 @@ pub(super) fn build(
         for d in suggestions::voice::suggest(&source.manuscript, &mut generation, &voices, None)? {
             if d.requires_voice_confirmation() {
                 let hint = if d.candidates.is_empty() {
-                    "无可用音色，请刷新目录或调整同组角色"
+                    "没有匹配的推荐音色，请在朗读设置中选择或刷新目录"
                 } else {
                     "请在朗读设置中选择"
                 };

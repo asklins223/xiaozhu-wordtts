@@ -122,7 +122,12 @@ fn missing_catalog_precedes_unavailable_fields_for_unscoped_papers_and_textbooks
 #[test]
 fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
     let server = Server::start()?;
-    let job = server.import("人教九上课文跟读U1.docx")?;
+    let dialogue = textbook_docx_with_paragraphs(&[
+        "段落跟读",
+        "Host: Welcome to the show.",
+        "Guest: Thank you for having me.",
+    ])?;
+    let job = server.import_bytes(DOCX, &dialogue)?;
     let base = format!("/jobs/{}/workflow", job.id);
     let run = request(&job, AutomationGoal::Platform);
     let _: AutomationState = json(server.post(&format!("{base}/run"), &run)?)?;
@@ -138,23 +143,17 @@ fn voice_confirmation_pauses_the_run_with_a_typed_blocker() -> Result<()> {
     assert_eq!(run.blocker, Some(AutomationBlocker::Voices));
     assert!(run.message.unwrap().contains("确认音色"));
 
-    let choice = AutomationVoiceChoiceRequest {
-        id: Uuid::new_v4(),
-        field: "role.mr yan".into(),
-        before: None,
-        after: Some(XUNFEI_AMANDA.into()),
-    };
-    assert_eq!(
-        server
-            .post(&format!("{base}/voice-choice"), &choice)?
-            .status(),
-        StatusCode::OK
-    );
-    let cleared: AutomationState = json(server.get(&base)?)?;
-    assert_eq!(
-        cleared.run.unwrap().blocker,
-        Some(AutomationBlocker::Voices)
-    );
+    for (role, blocker) in [("host", Some(AutomationBlocker::Voices)), ("guest", None)] {
+        let choice = AutomationVoiceChoiceRequest {
+            id: Uuid::new_v4(),
+            field: format!("role.{role}"),
+            before: None,
+            after: Some(XUNFEI_AMANDA.into()),
+        };
+        let _: () = json(server.post(&format!("{base}/voice-choice"), &choice)?)?;
+        let state: AutomationState = json(server.get(&base)?)?;
+        assert_eq!(state.run.unwrap().blocker, blocker);
+    }
     Ok(())
 }
 

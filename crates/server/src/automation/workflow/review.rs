@@ -257,7 +257,7 @@ async fn apply(
         let change = match &plan.base {
             Base::Voices(current) => {
                 let voices = state.voices.read().unwrap().clone();
-                let proposed = approved_voices(&job, current, &selected, &voices)?;
+                let proposed = approved_voices(current, &selected, &voices)?;
                 Applied::Voices(proposed)
             }
             Base::Input { current, proposed } => {
@@ -471,12 +471,6 @@ fn voice_plan(
         .filter_map(|decision| {
             let role = decision.field.strip_prefix("role.")?;
 
-            let existing = current.role_voices.get(role).and_then(|id| {
-                voices
-                    .iter()
-                    .find(|voice| voice.id == *id)
-                    .map(|voice| voice.name.clone())
-            });
             let candidates = decision
                 .candidates
                 .iter()
@@ -504,7 +498,7 @@ fn voice_plan(
                     } else {
                         decision.evidence.clone()
                     },
-                    current: existing,
+                    current: None,
                     candidates,
                     recommended,
                 },
@@ -536,13 +530,11 @@ fn voice_plan(
 }
 
 fn approved_voices(
-    job: &Job,
     current: &VoiceSettings,
     selected: &[&Edit],
     voices: &[Voice],
 ) -> Result<VoiceSettings, ServiceError> {
     let mut settings = current.clone();
-    let mut fields = BTreeSet::new();
     for edit in selected {
         let Edit::Voice { role, id } = edit else {
             return Err(ServiceError::invalid("所选候选不是角色音色"));
@@ -554,24 +546,6 @@ fn approved_voices(
             return Err(ServiceError::conflict("音色目录已更新，请重新挑选"));
         }
         settings.role_voices.insert(role.clone(), id.clone());
-        fields.insert(format!("role.{role}"));
-    }
-    let mut manuscript = job.manuscript.clone();
-    crate::source::speakers::populate(&mut manuscript);
-    let decisions = suggestions::voice::suggest(
-        &manuscript,
-        &mut voice_request(job, settings.clone()),
-        voices,
-        None,
-    )?;
-    if let Some(conflict) = decisions
-        .iter()
-        .find(|decision| fields.contains(&decision.field))
-    {
-        return Err(ServiceError::conflict(format!(
-            "「{}」的音色与同组角色或固定音色重复，请换一项",
-            conflict.evidence,
-        )));
     }
     Ok(settings)
 }

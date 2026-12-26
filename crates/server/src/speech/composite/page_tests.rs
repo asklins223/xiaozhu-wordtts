@@ -417,13 +417,23 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
             volume: 65,
         },
     };
-    let final_row = Row {
+    let host = Row {
+        label: "Host".into(),
         text: "Good night!".into(),
+        ..amanda.clone()
+    };
+    let linda = Row {
+        label: "Linda".into(),
+        text: "See you tomorrow!".into(),
+        params: VoiceParams {
+            rate: 40,
+            ..amanda.params
+        },
         ..amanda.clone()
     };
     let works = plan(vec![
         Item::new(1, vec![amanda])?,
-        Item::new(2, vec![george, final_row])?,
+        Item::new(2, vec![george, host, linda])?,
     ])?;
     let work = works.first().context("缺少作品")?.clone();
     let root = directory.path().join("state");
@@ -459,7 +469,7 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
                 anyhow::anyhow!("{error:#}; fixture state: {state}; requests: {requests:?}")
             })?;
             let report = page.eval("window.__report")?;
-            assert_eq!(report["rows"], 3);
+            assert_eq!(report["rows"], 4);
             assert_eq!(report["draftDismissed"], true);
             assert_eq!(report["queueUsed"], 1);
             assert_eq!(report["confirmCount"], 1);
@@ -475,6 +485,9 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
             assert_eq!(marks[1]["volume"], "65");
             assert_eq!(marks[1]["text"], "It’s 6:30 pm.");
             assert_eq!(marks[2]["id"], "sp-amanda");
+            assert_eq!(marks[2]["rate"], "50");
+            assert_eq!(marks[3]["id"], "sp-amanda");
+            assert_eq!(marks[3]["rate"], "40");
             let pauses = report
                 .get("pauses")
                 .and_then(serde_json::Value::as_array)
@@ -598,6 +611,12 @@ fn composite_editor_applies_voices_pauses_and_captures_works_id() -> Result<()> 
         );
     }
     assert_eq!(result.audio[0].voices.len(), 1);
-    assert_eq!(result.audio[1].voices.len(), 2);
+    let voices = &result.audio[1].voices;
+    assert_eq!(voices.len(), 3);
+    assert_eq!(voices[1].label, "Host");
+    assert_eq!(voices[2].label, "Linda");
+    assert_eq!(voices[1].voice_id, voices[2].voice_id);
+    assert_eq!(voices[1].params.unwrap().rate, 50);
+    assert_eq!(voices[2].params.unwrap().rate, 40);
     Ok(())
 }

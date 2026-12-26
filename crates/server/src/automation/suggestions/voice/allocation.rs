@@ -24,7 +24,7 @@ impl<'a> Allocation<'a> {
         }
     }
 
-    pub(super) fn available(&self, role: &str, voice: &str) -> bool {
+    fn available(&self, role: &str, voice: &str) -> bool {
         !self
             .peers(role)
             .any(|other| self.voice(other) == Some(voice))
