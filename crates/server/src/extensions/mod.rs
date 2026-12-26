@@ -97,8 +97,10 @@ fn voice_cache_status(store: &Store) -> ExtensionItem {
     let samples = root.join("desktop-cache/voice-samples");
     let avatars = root.join("desktop-cache/voice-avatars");
     let voices = crate::speech::voices(root).len();
-    let size = directory_size(&assets) + directory_size(&samples) + directory_size(&avatars);
-    let count = count_files(&assets) + count_files(&samples) + count_files(&avatars);
+    let (count, size) = [&assets, &samples, &avatars]
+        .into_iter()
+        .map(|path| directory_stats(path))
+        .fold((0usize, 0u64), |(c, s), (dc, ds)| (c + dc, s + ds));
     ExtensionItem {
         installed: catalog.is_file() || count > 0,
         detail: if voices == 0 {
@@ -132,40 +134,36 @@ pub fn clear_voice_cache(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn count_files(path: &std::path::Path) -> usize {
+fn directory_stats(path: &std::path::Path) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
+        return (0, 0);
     };
     entries
         .flatten()
         .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => 1 + count_files(&entry.path()),
-            Ok(kind) if kind.is_file() => 1,
-            _ => 0,
+            Ok(kind) if kind.is_dir() => directory_stats(&entry.path()),
+            Ok(kind) if kind.is_file() => (1, entry.metadata().map(|meta| meta.len()).unwrap_or(0)),
+            _ => (0, 0),
         })
-        .sum()
-}
-
-fn directory_size(path: &std::path::Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => directory_size(&entry.path()),
-            Ok(kind) if kind.is_file() => entry.metadata().map(|meta| meta.len()).unwrap_or(0),
-            _ => 0,
-        })
-        .sum()
+        .fold((0, 0), |(c, s), (dc, ds)| (c + dc, s + ds))
 }
 
 pub fn install_asr(store: &Store) -> Result<()> {
+    if model::installed(&store.root) {
+        if let Ok(mut state) = asr_state().lock()
+            && !state.busy
+        {
+            state.error = None;
+            state.processed = ASR_TOTAL;
+            state.total = ASR_TOTAL;
+        }
+        return Ok(());
+    }
     {
         let mut state = asr_state()
             .lock()
             .map_err(|_| anyhow::anyhow!("扩展状态锁失效"))?;
-        if state.busy || model::installed(&store.root) {
+        if state.busy {
             return Ok(());
         }
         state.busy = true;
@@ -175,13 +173,16 @@ pub fn install_asr(store: &Store) -> Result<()> {
     }
     let root = store.root.clone();
     thread::spawn(move || {
-        let result = model::ensure_model(&root, |done, total| {
-            if let Ok(mut state) = asr_state().lock() {
-                state.processed = done;
-                state.total = total;
-            }
-            Ok(())
-        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model::ensure_model(&root, |done, total| {
+                if let Ok(mut state) = asr_state().lock() {
+                    state.processed = done;
+                    state.total = total;
+                }
+                Ok(())
+            })
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("下载语音识别模型意外中断")));
         if let Ok(mut state) = asr_state().lock() {
             state.busy = false;
             match result {
@@ -197,4 +198,19 @@ pub fn install_asr(store: &Store) -> Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_stats_counts_only_files_and_sums_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.path().join("root.bin"), b"1234").unwrap();
+        std::fs::write(nested.join("leaf.bin"), b"56789").unwrap();
+        assert_eq!(directory_stats(dir.path()), (2, 9));
+    }
 }

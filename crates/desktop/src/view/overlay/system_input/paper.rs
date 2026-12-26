@@ -9,8 +9,8 @@ use crate::Desktop;
 use crate::components::material::{Surface, surface};
 use crate::components::motion::revealing;
 use crate::components::segmented::Segmented;
-use crate::components::{Icon, Palette, Tone, caption, icon, title};
-use crate::system_input::{PaperPicker, RegionStep, SystemInputField};
+use crate::components::{Icon, Palette, Tone, caption, icon};
+use crate::system_input::{RegionStep, SystemInputField};
 
 impl Desktop {
     pub(super) fn paper_setup_panel(
@@ -250,7 +250,7 @@ impl Desktop {
             },
             self.view_motion.paper_category.clone(),
             palette,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
         );
         let control = rail.track().w_full().children(
             [
@@ -282,7 +282,7 @@ impl Desktop {
             },
             self.view_motion.paper_category.clone(),
             palette,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
         );
         let options = [
             ("paper-category-practice", PaperCategory::QuestionPractice),
@@ -843,269 +843,6 @@ impl Desktop {
             |this, _, cx| this.sync_paper_templates(cx),
         )
         .h(px(30.))
-    }
-
-    pub(super) fn paper_picker_panel(
-        &mut self,
-        picker: PaperPicker,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let label = match picker {
-            PaperPicker::Region(_) => match self.system_input.region_step {
-                RegionStep::Province => "选择省份",
-                RegionStep::City => "选择城市",
-                RegionStep::District => "选择区县",
-            },
-            PaperPicker::Template => "选择平台模板",
-        };
-        let back = self
-            .control(
-                "paper-picker-back",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(icon(Icon::ChevronLeft, palette.muted, 13.))
-                    .child("返回配置"),
-                Tone::Quiet,
-                true,
-                palette,
-                cx,
-                |this, _, cx| this.close_paper_picker(cx),
-            )
-            .h(px(30.))
-            .px(px(7.));
-        let view = match picker {
-            PaperPicker::Template => self.paper_template_panel(palette, cx),
-            PaperPicker::Region(_) => self.region_choice_panel(palette, cx),
-        };
-        div()
-            .h_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !event.is_held {
-                    if this.system_input.expanded_catalog.take().is_some() {
-                        cx.notify();
-                    } else {
-                        this.close_paper_picker(cx);
-                    }
-                    cx.stop_propagation();
-                }
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(back)
-                    .child(title(label, 15.)),
-            )
-            .child(view)
-    }
-
-    fn paper_template_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
-        let query = self.system_input.field_text(cx);
-        let choices = self
-            .system_input
-            .filtered_paper_choices(SystemInputField::PaperTemplate, query);
-        let syncing = self.system_input.paper_setup.templates.busy();
-        let empty_hint = if !choices.is_empty() {
-            None
-        } else if !query.trim().is_empty() {
-            Some("没有匹配的模板")
-        } else if !self.system_input.paper_setup.templates.has_data() {
-            Some("同步目录后会列出当前地区可用的模板")
-        } else {
-            Some("当前录入条件没有匹配的模板")
-        };
-        let context = self.system_input.region_summary();
-        let search = self.input_editor("搜索模板", palette, cx).flex_none();
-        let entity = cx.entity();
-        let list = uniform_list("paper-template-list", choices.len(), move |range, _, cx| {
-            entity.update(cx, |this, cx| {
-                range
-                    .map(|index| {
-                        this.paper_choice_row(
-                            SystemInputField::PaperTemplate,
-                            &choices[index],
-                            palette,
-                            cx,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-        })
-        .track_scroll(&self.system_input.field_scroll)
-        .w_full()
-        .flex_1()
-        .min_h_0();
-        let sync = self
-            .control(
-                "paper-template-sync-field",
-                if syncing {
-                    "正在同步…"
-                } else if self.system_input.paper_setup.templates.has_data() {
-                    "重新同步模板"
-                } else {
-                    "同步模板目录"
-                },
-                Tone::Secondary,
-                !syncing && self.busy.is_none(),
-                palette,
-                cx,
-                |this, _, cx| this.sync_paper_templates(cx),
-            )
-            .flex_none()
-            .h(px(32.));
-        let failure =
-            self.system_input
-                .paper_setup
-                .templates
-                .detail()
-                .and_then(|(message, failed)| {
-                    failed.then(|| caption(message.to_owned(), palette.error))
-                });
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(caption(context, palette.muted).truncate())
-            .child(search)
-            .children(empty_hint.map(|hint| caption(hint, palette.muted).flex_1().p(px(12.))))
-            .children(empty_hint.is_none().then_some(list))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().min_w_0().flex_1().children(failure).children(
-                        syncing.then(|| caption("需要登录时，请在浏览器中完成", palette.muted)),
-                    ))
-                    .child(sync),
-            )
-    }
-
-    fn region_choice_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
-        let step = self.system_input.region_step;
-        let caption_row = match step {
-            RegionStep::Province => div(),
-            RegionStep::City => {
-                let province = self
-                    .system_input
-                    .pending_province()
-                    .unwrap_or_default()
-                    .to_owned();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        self.control(
-                            "region-province",
-                            province,
-                            Tone::Secondary,
-                            true,
-                            palette,
-                            cx,
-                            |this, _, cx| this.set_region_step(RegionStep::Province, cx),
-                        )
-                        .h(px(25.))
-                        .px(px(7.)),
-                    )
-                    .child(icon(Icon::ChevronRight, palette.muted, 11.))
-            }
-            RegionStep::District => {
-                div().child(caption(self.system_input.region_summary(), palette.muted))
-            }
-        };
-        let query = self.system_input.field_text(cx).to_owned();
-        let choices = self.system_input.filtered_region_choices(&query);
-        let placeholder = match step {
-            RegionStep::Province => "搜索省份",
-            RegionStep::City => "搜索城市",
-            RegionStep::District => "搜索区县",
-        };
-        let search = self.input_editor(placeholder, palette, cx).flex_none();
-        let empty_hint = choices.is_empty().then(|| {
-            if !query.trim().is_empty() {
-                "没有匹配的选项".to_owned()
-            } else {
-                match step {
-                    RegionStep::Province => "地区数据暂不可用".to_owned(),
-                    RegionStep::City => "这个省份没有城市选项".to_owned(),
-                    RegionStep::District => "这个城市没有区县选项".to_owned(),
-                }
-            }
-        });
-        let entity = cx.entity();
-        let list = uniform_list("region-choice-list", choices.len(), move |range, _, cx| {
-            entity.update(cx, |this, cx| {
-                range
-                    .map(|index| {
-                        this.paper_choice_row(
-                            SystemInputField::Region,
-                            &choices[index],
-                            palette,
-                            cx,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-        })
-        .track_scroll(&self.system_input.field_scroll)
-        .w_full()
-        .flex_1()
-        .min_h_0();
-        let has_choices = empty_hint.is_none();
-        let selected = self.system_input.pending_district_count();
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(
-                (step != RegionStep::Province)
-                    .then(|| caption_row.h(px(25.)).flex_none().flex().items_center()),
-            )
-            .child(search)
-            .children(empty_hint.map(|hint| caption(hint, palette.muted).flex_1().p(px(12.))))
-            .children(has_choices.then_some(list))
-            .children((step == RegionStep::District).then(|| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        caption(
-                            if selected == 0 {
-                                "未选择区县".to_owned()
-                            } else {
-                                format!("已选 {selected} 个区县")
-                            },
-                            palette.muted,
-                        )
-                        .flex_1(),
-                    )
-                    .child(self.control(
-                        "region-done",
-                        "完成",
-                        Tone::Primary,
-                        true,
-                        palette,
-                        cx,
-                        |this, _, cx| this.finish_region_picker(cx),
-                    ))
-            }))
     }
 
     fn paper_choice_row(

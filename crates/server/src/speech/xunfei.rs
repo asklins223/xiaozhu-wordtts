@@ -190,9 +190,9 @@ fn with_page_url<T>(
     page.set_control_feedback(false);
     let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
     if page.browser_closed()
-        || result
-            .as_ref()
-            .is_err_and(|error| error.is::<LoginExpired>())
+        || result.as_ref().is_err_and(|error| {
+            error.is::<LoginExpired>() || crate::browser::is_disconnect_error(error)
+        })
     {
         guard.take();
     }
@@ -522,7 +522,10 @@ fn wait_for_audio_url(
         ) {
             Ok(data) => Some(data),
             Err(error) => {
-                if error.is::<LoginExpired>() || page.browser_closed() {
+                if error.is::<LoginExpired>()
+                    || page.browser_closed()
+                    || crate::browser::is_disconnect_error(&error)
+                {
                     return Err(error);
                 }
                 None
@@ -555,7 +558,11 @@ fn wait_for_audio_url(
             last_direct_probe = Some(Instant::now());
             match signed_url(page, request_context, sign_url, works_id) {
                 Ok(Some(url)) => return Ok(url),
-                Err(error) if error.is::<LoginExpired>() || page.browser_closed() => {
+                Err(error)
+                    if error.is::<LoginExpired>()
+                        || page.browser_closed()
+                        || crate::browser::is_disconnect_error(&error) =>
+                {
                     return Err(error);
                 }
                 _ => {}
@@ -920,45 +927,9 @@ return closed;
 }"#;
 
 // 对齐旧版 xunfei/page_actions.py:1821-1905：AI 标识开关按行内文本定位并回读状态。
-const PROBE_STATE: &str = r#"() => {
-const normalize = value => String(value || '').replace(/\s+/g, '');
-const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-const modals = Array.from(document.querySelectorAll('.ant-modal,.ant-modal-content,[role="dialog"],.el-dialog,.el-message-box')).filter(visible);
-const alerts = Array.from(document.querySelectorAll('.ant-message-notice,.ant-notification-notice,[role="alert"],.el-message')).filter(visible);
-const text = modals.concat(alerts).map(el => normalize(el.innerText)).join('\n');
-const buttons = modals.flatMap(el => Array.from(el.querySelectorAll('button,[role="button"]')).filter(visible).map(button => normalize(button.textContent)));
-const mp3Labels = modals.flatMap(el => Array.from(el.querySelectorAll('label')).filter(label => visible(label) && label.textContent.trim().toUpperCase() === 'MP3'));
-const hasMp3 = mp3Labels.length > 0;
-const mp3 = hasMp3 && mp3Labels.some(label => label.querySelector('input[type="radio"]:checked'));
-const switchSelector = '[role="switch"], .ant-switch, button[aria-pressed]';
-const findSwitch = modal => {
-const aiLabel = Array.from(modal.querySelectorAll('span,div,label')).find(el => el.children.length === 0 && normalize(el.textContent) === 'AI标识');
-let parent = aiLabel;
-for (let level = 0; parent && parent !== modal && level < 6; level += 1) {
-const switches = Array.from(parent.querySelectorAll(switchSelector)).filter(visible);
-if (switches.length === 1) return switches[0];
-if (switches.length > 1) return null;
-parent = parent.parentElement;
-}
-return null;
-};
-let aiSwitch = 'not_found';
-for (const modal of modals) {
-const modalText = normalize(modal.innerText || modal.textContent || '');
-if (modalText.includes('不再提示')) continue;
-if (!modalText.includes('作品设置') && !modalText.includes('确认合成') && !modalText.includes('作品名称')) continue;
-const sw = findSwitch(modal);
-if (!sw) continue;
-const isOn = sw.getAttribute('aria-checked') === 'true' || sw.getAttribute('aria-pressed') === 'true' || sw.classList.contains('ant-switch-checked');
-aiSwitch = isOn ? 'on' : 'off';
-break;
-}
-return {text, buttons, hasMp3, mp3, ai_switch: aiSwitch};
-}"#;
-
-// 对齐旧版 xunfei/page_actions.py:1821-1905：只点真实的 aria-checked 开关，并返回点击结果。
-const CLICK_AI_SWITCH: &str = r#"() => {
-const normalize = value => String(value || '').replace(/\s+/g, '');
+macro_rules! ai_switch_helpers {
+    () => {
+        r#"const normalize = value => String(value || '').replace(/\s+/g, '');
 const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
 const modals = Array.from(document.querySelectorAll('.ant-modal,.ant-modal-content,[role="dialog"],.el-dialog,.el-message-box')).filter(visible);
 const switchSelector = '[role="switch"], .ant-switch, button[aria-pressed]';
@@ -973,6 +944,7 @@ parent = parent.parentElement;
 }
 return null;
 };
+const findAiSwitch = () => {
 for (const modal of modals) {
 const modalText = normalize(modal.innerText || modal.textContent || '');
 if (modalText.includes('不再提示')) continue;
@@ -980,12 +952,40 @@ if (!modalText.includes('作品设置') && !modalText.includes('确认合成') &
 const sw = findSwitch(modal);
 if (!sw || !visible(sw)) continue;
 const isOn = sw.getAttribute('aria-checked') === 'true' || sw.getAttribute('aria-pressed') === 'true' || sw.classList.contains('ant-switch-checked');
-if (!isOn) return 'already_off';
-sw.click();
-return 'clicked';
+return {sw, isOn};
 }
-return 'not_found';
-}"#;
+return null;
+};
+"#
+    };
+}
+
+const PROBE_STATE: &str = concat!(
+    "() => {\n",
+    ai_switch_helpers!(),
+    r#"const alerts = Array.from(document.querySelectorAll('.ant-message-notice,.ant-notification-notice,[role="alert"],.el-message')).filter(visible);
+const text = modals.concat(alerts).map(el => normalize(el.innerText)).join('\n');
+const buttons = modals.flatMap(el => Array.from(el.querySelectorAll('button,[role="button"]')).filter(visible).map(button => normalize(button.textContent)));
+const mp3Labels = modals.flatMap(el => Array.from(el.querySelectorAll('label')).filter(label => visible(label) && label.textContent.trim().toUpperCase() === 'MP3'));
+const hasMp3 = mp3Labels.length > 0;
+const mp3 = hasMp3 && mp3Labels.some(label => label.querySelector('input[type="radio"]:checked'));
+const found = findAiSwitch();
+const aiSwitch = found ? (found.isOn ? 'on' : 'off') : 'not_found';
+return {text, buttons, hasMp3, mp3, ai_switch: aiSwitch};
+}"#
+);
+
+// 对齐旧版 xunfei/page_actions.py:1821-1905：只点真实的 aria-checked 开关，并返回点击结果。
+const CLICK_AI_SWITCH: &str = concat!(
+    "() => {\n",
+    ai_switch_helpers!(),
+    r#"const found = findAiSwitch();
+if (!found) return 'not_found';
+if (!found.isOn) return 'already_off';
+found.sw.click();
+return 'clicked';
+}"#
+);
 
 // 对齐旧版 page_scripts.CHECK_NO_REMIND / CLICK_AI_CONFIRM / CLEAR_AI_WATERMARK：
 // 「不再提示」弹窗先勾选再点确认，水印提示点「已明确并使用」。

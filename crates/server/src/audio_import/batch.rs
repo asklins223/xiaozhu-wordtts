@@ -135,6 +135,9 @@ impl Batch {
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("录音分析意外中断，请重新导入")));
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.phase == RecordingPhase::Completed {
+            return;
+        }
         if self.cancelled.load(Ordering::Acquire) {
             state.phase = RecordingPhase::Cancelled;
             return;
@@ -240,11 +243,10 @@ impl Batch {
             fs::remove_file(&wav).map_err(ServiceError::internal)?;
             clips.push(clip);
         }
-        // Once publication begins, closing this batch waits for the saved result.
-        let mut state = self.state.lock().unwrap();
         self.check_active()
             .map_err(|error| ServiceError::conflict(error.to_string()))?;
         let saved = publish(store, job, &encoded, clips)?;
+        let mut state = self.state.lock().unwrap();
         state.phase = RecordingPhase::Completed;
         state.completed = state.total;
         Ok(saved)

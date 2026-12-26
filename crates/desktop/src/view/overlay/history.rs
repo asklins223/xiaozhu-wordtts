@@ -24,7 +24,7 @@ impl Desktop {
             },
             self.view_motion.history.clone(),
             palette,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
         );
         let recent = self.sheet_tab(
             &rail,

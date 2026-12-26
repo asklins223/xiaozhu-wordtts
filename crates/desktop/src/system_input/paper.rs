@@ -52,12 +52,6 @@ impl PaperSetup {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum PaperPicker {
-    Region(RegionStep),
-    Template,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum RegionStep {
     Province,
     City,
@@ -220,13 +214,6 @@ impl SystemInput {
             }
             RegionStep::District => self.paper_setup.pending_districts.contains(choice),
         }
-    }
-
-    pub(crate) fn pending_province(&self) -> Option<&str> {
-        self.paper_setup
-            .pending_province
-            .as_ref()
-            .map(|province| province.label.as_str())
     }
 
     pub(crate) fn pending_district_count(&self) -> usize {
@@ -722,18 +709,6 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn close_paper_picker(&mut self, cx: &mut Context<Self>) {
-        let return_focus = match self.system_input.paper_picker.take() {
-            Some(PaperPicker::Template) => "paper-template",
-            Some(PaperPicker::Region(step)) => step.focus_id(),
-            None => return,
-        };
-        self.system_input.close_editor();
-        self.system_input.expanded_catalog = None;
-        self.focus_after_render = Some(return_focus);
-        cx.notify();
-    }
-
     pub(crate) fn locate_paper_issue(
         &mut self,
         field: SystemInputField,
@@ -775,7 +750,6 @@ impl Desktop {
             return;
         }
         self.system_input.close_editor();
-        self.system_input.paper_picker = None;
         let step = match field {
             SystemInputField::Province => Some(RegionStep::Province),
             SystemInputField::City => Some(RegionStep::City),
@@ -878,59 +852,6 @@ impl Desktop {
             self.persist_input_choice(field, cx);
             self.system_input.expanded_catalog = None;
             cx.notify();
-        }
-    }
-
-    pub(crate) fn select_region_choice(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !matches!(self.system_input.paper_picker, Some(PaperPicker::Region(_))) {
-            return;
-        }
-        let Some(choice) = self
-            .system_input
-            .region_choices()
-            .into_iter()
-            .find(|item| item.id == id)
-        else {
-            return;
-        };
-        let step = self.system_input.region_step;
-        self.system_input.apply_region_choice(choice);
-        self.system_input.error = None;
-        match step {
-            RegionStep::Province => {
-                let cities = self.system_input.region_choices();
-                if let [city] = cities.as_slice()
-                    && self.system_input.pending_province() == Some(city.label.as_str())
-                {
-                    self.system_input.apply_region_choice(city.clone());
-                    self.persist_input_choice("paper.city", cx);
-                    self.review_open_paper_templates(cx);
-                    self.close_paper_picker(cx);
-                } else {
-                    self.focus_region_search(cx);
-                }
-            }
-            RegionStep::City => {
-                self.persist_input_choice("paper.city", cx);
-                self.review_open_paper_templates(cx);
-                self.close_paper_picker(cx);
-            }
-            RegionStep::District => {}
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn set_region_step(&mut self, step: RegionStep, cx: &mut Context<Self>) {
-        self.system_input.region_step = step;
-        self.focus_region_search(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn finish_region_picker(&mut self, cx: &mut Context<Self>) {
-        if self.system_input.paper_picker == Some(PaperPicker::Region(RegionStep::District)) {
-            self.system_input.commit_districts();
-            self.persist_input_choice("paper:districts", cx);
-            self.close_paper_picker(cx);
         }
     }
 

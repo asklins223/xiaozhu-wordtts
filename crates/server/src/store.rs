@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use wordtts_protocol::{
     ReviewLayout, SourceFormat, Stage,
 };
 
-use crate::error::ServiceError;
+use crate::error::{ErrorKind, ServiceError};
 use crate::source::{ExtractedImage, render::ReviewPageAsset};
 
 pub struct Store {
@@ -31,10 +32,12 @@ pub struct Store {
     pub(super) input_runs: Mutex<BTreeMap<Uuid, Arc<crate::system_input::RunControl>>>,
     pub(super) collection_files: Mutex<()>,
     pub(super) collection_events: Mutex<crate::collection::EventLog>,
+    pub(super) model_import_slot: Arc<tokio::sync::Semaphore>,
     job_write: Mutex<()>,
     states: Mutex<BTreeMap<Uuid, JobStatus>>,
     input_statuses: Mutex<BTreeMap<Uuid, (u64, InputRunStatus)>>,
     generation_changed: Condvar,
+    shutting_down: AtomicBool,
 }
 
 pub(crate) struct WorkflowGuard<'a> {
@@ -193,10 +196,12 @@ impl Store {
             input_runs: Mutex::new(BTreeMap::new()),
             collection_files: Mutex::default(),
             collection_events: Mutex::default(),
+            model_import_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             job_write: Mutex::new(()),
             states: Mutex::new(BTreeMap::new()),
             input_statuses: Mutex::new(BTreeMap::new()),
             generation_changed: Condvar::new(),
+            shutting_down: AtomicBool::new(false),
         };
         fs::create_dir_all(store.root.join("jobs"))?;
         let mut states = store.states.lock().unwrap();
@@ -361,11 +366,18 @@ impl Store {
             .ok_or_else(|| ServiceError::not_found("任务不存在"))
     }
 
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let _states = self.states.lock().unwrap();
+        self.generation_changed.notify_all();
+    }
+
     pub(super) fn wait_for_generation(&self, job: &Job) -> bool {
         let mut states = self.states.lock().unwrap();
-        while let Some(status) = states
-            .get(&job.id)
-            .filter(|status| status.is_generating(job))
+        while !self.shutting_down.load(Ordering::Acquire)
+            && let Some(status) = states
+                .get(&job.id)
+                .filter(|status| status.is_generating(job))
         {
             if !status.paused {
                 return true;
@@ -571,7 +583,15 @@ impl Store {
 
     pub fn all_jobs(&self) -> Result<Vec<Job>, ServiceError> {
         let ids: Vec<_> = self.states.lock().unwrap().keys().copied().collect();
-        ids.into_iter().map(|id| self.read(id)).collect()
+        let mut jobs = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.read(id) {
+                Ok(job) => jobs.push(job),
+                Err(error) if matches!(error.kind, ErrorKind::NotFound) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(jobs)
     }
 
     /// 按创建时间倒序分页列出任务摘要。`before` 是上一页返回的游标
@@ -668,6 +688,8 @@ impl Store {
         self.states.lock().unwrap().remove(&id);
         self.input_statuses.lock().unwrap().remove(&id);
         drop(write);
+        crate::jobs::clear_live_progress(id);
+        crate::jobs::clear_export_cache(id);
         self.workflow_cache.lock().unwrap().remove(&id);
         self.workflow_pages.lock().unwrap().remove_job(id);
         self.finish_deletion(id, &removed)
@@ -761,14 +783,14 @@ impl JobStatus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct FileRevision {
-    bytes: u64,
-    modified: SystemTime,
+pub(crate) struct FileRevision {
+    pub(crate) bytes: u64,
+    pub(crate) modified: SystemTime,
     #[cfg(unix)]
-    inode: u64,
+    pub(crate) inode: u64,
 }
 
-pub(super) fn file_revision(path: &Path) -> Option<FileRevision> {
+pub(crate) fn file_revision(path: &Path) -> Option<FileRevision> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
@@ -1105,5 +1127,29 @@ mod archive_tests {
         store.create(&ready, Vec::new(), None, None).unwrap();
         assert!(store.delete(ready.id, 1).is_err());
         assert!(store.read(ready.id).is_ok());
+    }
+
+    #[test]
+    fn shutdown_wakes_paused_generation_and_all_jobs_skips_missing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(directory.path().to_path_buf())?);
+        let mut job = make_job(Stage::Generating);
+        job.generation_paused = true;
+        store.create(&job, Vec::new(), None, None)?;
+
+        let waiter_store = store.clone();
+        let waiter_job = job.clone();
+        let handle = std::thread::spawn(move || waiter_store.wait_for_generation(&waiter_job));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        store.begin_shutdown();
+        assert!(!handle.join().unwrap());
+
+        let missing = make_job(Stage::Draft);
+        store.create(&missing, Vec::new(), None, None)?;
+        fs::remove_file(store.job_path(missing.id))?;
+        let jobs = store.all_jobs()?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, job.id);
+        Ok(())
     }
 }

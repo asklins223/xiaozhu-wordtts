@@ -15,10 +15,43 @@ pub(crate) enum DropPurpose {
     Wait,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileDropState {
+    paths: Vec<PathBuf>,
+    busy: bool,
+    allow_audio: bool,
+    pub(crate) purpose: DropPurpose,
+}
+
 impl Desktop {
-    pub(crate) fn drop_purpose(&self, paths: &[PathBuf]) -> DropPurpose {
+    pub(crate) fn update_file_drop(&mut self, paths: &[PathBuf]) -> bool {
+        let (busy, allow_audio) = self.drop_context();
+        if let Some(current) = &self.file_drop
+            && current.paths == paths
+            && current.busy == busy
+            && current.allow_audio == allow_audio
+        {
+            return false;
+        }
+        let purpose = classify(paths, busy, allow_audio);
+        let changed = self.file_drop.as_ref().map(|state| state.purpose) != Some(purpose);
+        self.file_drop = Some(FileDropState {
+            paths: paths.to_vec(),
+            busy,
+            allow_audio,
+            purpose,
+        });
+        changed
+    }
+
+    fn drop_context(&self) -> (bool, bool) {
         let busy = self.busy.is_some()
+            || self.dialog_open
             || self.client.is_none()
+            || self.overlay.is_some()
+            || self.document_import.is_some()
+            || self.audio_import_state.is_some()
+            || !self.workflow.allows_manual_changes()
             || self
                 .job
                 .as_ref()
@@ -31,7 +64,12 @@ impl Desktop {
         let audio = self
             .job
             .as_ref()
-            .is_some_and(|job| job.stage == Stage::Draft);
+            .is_some_and(|job| job.stage == Stage::Draft && !job.archived && job.audio.is_empty());
+        (busy, audio)
+    }
+
+    pub(crate) fn drop_purpose(&self, paths: &[PathBuf]) -> DropPurpose {
+        let (busy, audio) = self.drop_context();
         classify(paths, busy, audio)
     }
 
@@ -51,7 +89,7 @@ impl Desktop {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let purpose = self.file_drop?;
+        let purpose = self.file_drop.as_ref()?.purpose;
         if !cx.has_active_drag() {
             self.file_drop = None;
             return None;

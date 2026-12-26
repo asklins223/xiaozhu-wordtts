@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -83,12 +84,23 @@ pub fn import_session(session: &Path, root: &Path) -> Result<Uuid> {
     let mut manuscript = parsed_source.manuscript;
     let mut audio_paths = Vec::new();
     let segment_count = manuscript.segments.len();
+    let mut matched = HashSet::new();
     for (index, segment) in manuscript.segments.iter_mut().enumerate() {
-        let item = items
+        let target = normalize(&segment.text);
+        let matched_index = items
             .iter()
-            .copied()
-            .find(|item| normalize(&item_text(item)) == normalize(&segment.text))
-            .or_else(|| (items.len() == segment_count).then(|| items[index]));
+            .enumerate()
+            .find(|(item_index, item)| {
+                !matched.contains(item_index) && normalize(&item_text(item)) == target
+            })
+            .map(|(item_index, _)| item_index)
+            .or_else(|| {
+                (items.len() == segment_count && !matched.contains(&index)).then_some(index)
+            });
+        let item = matched_index.map(|item_index| {
+            matched.insert(item_index);
+            items[item_index]
+        });
         let filename = item.and_then(legacy_filename);
         let audio = filename.and_then(|name| {
             let path = session.join("audio").join(name);
@@ -121,16 +133,24 @@ pub fn import_session(session: &Path, root: &Path) -> Result<Uuid> {
         parsed_source.pages,
         Some((&source_path, format)),
     )?;
-    if !audio_paths.is_empty() {
-        fs::create_dir_all(root.join("staging"))?;
-        let temporary = tempfile::tempdir()?;
-        let archive = temporary.path().join("recordings.zip");
-        write_archive(&archive, &audio_paths)?;
-        let recordings = audio_import::Recordings::default();
-        let batch = recordings.start(&store, &job)?;
-        batch.import_legacy(&store, &job, &archive)?;
+    let finalize = (|| -> Result<()> {
+        // 先写标记再导入音频：失败时任务仍是 Draft，回滚可以干净删除。
+        fs::write(store.job_dir(job.id).join("legacy-session"), key)?;
+        if !audio_paths.is_empty() {
+            fs::create_dir_all(root.join("staging"))?;
+            let temporary = tempfile::tempdir()?;
+            let archive = temporary.path().join("recordings.zip");
+            write_archive(&archive, &audio_paths)?;
+            let recordings = audio_import::Recordings::default();
+            let batch = recordings.start(&store, &job)?;
+            batch.import_legacy(&store, &job, &archive)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = finalize {
+        let _ = store.delete(job.id, job.version);
+        return Err(error);
     }
-    fs::write(store.job_dir(job.id).join("legacy-session"), key)?;
     Ok(job.id)
 }
 

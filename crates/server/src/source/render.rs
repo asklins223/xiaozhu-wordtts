@@ -165,12 +165,18 @@ fn insert_inline_diagrams(
         let Some(page_image) = page_images.get(page_index) else {
             continue;
         };
-        let (updated_page, added_height) = insert_diagram_at_anchor(
-            page_image,
-            pages.get(page_index).context("原文配图页面不存在")?,
-            &block,
-            &image.bytes,
-        )?;
+        let Some(page) = pages.get(page_index) else {
+            continue;
+        };
+        let (updated_page, added_height) =
+            match insert_diagram_at_anchor(page_image, page, &block, &image.bytes) {
+                Ok(Some(inserted)) => inserted,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("内联导图渲染失败：{error:#}");
+                    continue;
+                }
+            };
         page_images[page_index] = updated_page;
         let page = &mut pages[page_index];
         page.height += added_height;
@@ -188,7 +194,7 @@ fn insert_diagram_at_anchor(
     page: &ReviewDocumentPage,
     block: &ReviewDocumentBlock,
     image_bytes: &[u8],
-) -> Result<(Vec<u8>, f32)> {
+) -> Result<Option<(Vec<u8>, f32)>> {
     let original = image::load_from_memory(page_bytes)?.into_rgba8();
     let diagram = image::load_from_memory(image_bytes)?.into_rgba8();
     ensure!(
@@ -204,7 +210,6 @@ fn insert_diagram_at_anchor(
     let top = (block.y * scale_y)
         .round()
         .clamp(0.0, original.height() as f32) as u32;
-    ensure!(top < original.height(), "原文思维导图位置超出页面");
     let added_height = block.height;
     let insert_height = (added_height * scale_y).round().max(1.0) as u32;
     let output_height = original.height().saturating_add(insert_height);
@@ -213,12 +218,16 @@ fn insert_diagram_at_anchor(
         output_height,
         image::Rgba([255, 255, 255, 255]),
     );
-    let upper = image::imageops::crop_imm(&original, 0, 0, original.width(), top).to_image();
-    image::imageops::overlay(&mut output, &upper, 0, 0);
-    let lower_height = original.height() - top;
-    let lower =
-        image::imageops::crop_imm(&original, 0, top, original.width(), lower_height).to_image();
-    image::imageops::overlay(&mut output, &lower, 0, i64::from(top + insert_height));
+    if top > 0 {
+        let upper = image::imageops::crop_imm(&original, 0, 0, original.width(), top).to_image();
+        image::imageops::overlay(&mut output, &upper, 0, 0);
+    }
+    let lower_height = original.height().saturating_sub(top);
+    if lower_height > 0 {
+        let lower =
+            image::imageops::crop_imm(&original, 0, top, original.width(), lower_height).to_image();
+        image::imageops::overlay(&mut output, &lower, 0, i64::from(top + insert_height));
+    }
 
     let target_width = (block.width * scale_x).round().max(1.0) as u32;
     let target_height = insert_height;
@@ -243,7 +252,7 @@ fn insert_diagram_at_anchor(
             image::ImageFormat::Png,
         )
         .context("原文思维导图页面编码失败")?;
-    Ok((encoded, added_height))
+    Ok(Some((encoded, added_height)))
 }
 
 fn select_fonts(
@@ -278,7 +287,7 @@ fn select_fonts(
     Ok((fonts, aliases))
 }
 
-fn fallback_cjk() -> Result<&'static [u8]> {
+pub(super) fn fallback_cjk() -> Result<&'static [u8]> {
     static FONT: OnceLock<io::Result<Vec<u8>>> = OnceLock::new();
     FONT.get_or_init(|| {
         let mut font = Vec::new();
@@ -751,7 +760,12 @@ fn render_pages(
             continue;
         };
         for fragment in layout.body_layout_fragments(body_index).unwrap_or_default() {
-            let page = fragment.physical_page - 1;
+            let Some(page) = fragment.physical_page.checked_sub(1) else {
+                continue;
+            };
+            if page >= blocks.len() {
+                continue;
+            }
             let bounds = Fragment {
                 x: fragment.x as f32,
                 y: fragment.y as f32,
@@ -871,7 +885,7 @@ fn render_separated_diagram_images(
             image::Rgba([255, 255, 255, 255]),
         );
         image::imageops::overlay(&mut canvas, &resized, 0, 0);
-        if let Ok(png) = canvas_to_png(&canvas) {
+        if let Ok(png) = canvas_to_png(canvas) {
             output.insert(diagram.id, png);
         }
     }
@@ -1036,9 +1050,9 @@ fn draw_line(image: &mut image::RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32) {
     }
 }
 
-fn canvas_to_png(image: &image::RgbaImage) -> Result<Vec<u8>> {
+fn canvas_to_png(canvas: image::RgbaImage) -> Result<Vec<u8>> {
     let mut bytes = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(image.clone()).write_to(&mut bytes, image::ImageFormat::Png)?;
+    image::DynamicImage::ImageRgba8(canvas).write_to(&mut bytes, image::ImageFormat::Png)?;
     Ok(bytes.into_inner())
 }
 
@@ -1221,6 +1235,41 @@ mod tests {
             .map(|block| block.y + block.height)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(bottom - top >= 140., "表格裁图高度不足：{}pt", bottom - top);
+        Ok(())
+    }
+
+    #[test]
+    fn insert_diagram_at_anchor_handles_bottom_edge_without_bailing() -> Result<()> {
+        let page_image = canvas_to_png(image::RgbaImage::from_pixel(
+            200,
+            100,
+            image::Rgba([255, 255, 255, 255]),
+        ))?;
+        let diagram_image = canvas_to_png(image::RgbaImage::from_pixel(
+            100,
+            40,
+            image::Rgba([0, 0, 0, 255]),
+        ))?;
+        let page = ReviewDocumentPage {
+            width: 200.0,
+            height: 100.0,
+            blocks: Vec::new(),
+        };
+        let block = ReviewDocumentBlock {
+            paragraph: 1,
+            figure_id: Some(1),
+            x: 10.0,
+            y: 100.0,
+            width: 100.0,
+            height: 40.0,
+        };
+        let (updated, added) =
+            insert_diagram_at_anchor(&page_image, &page, &block, &diagram_image)?
+                .context("底部导图应成功插入")?;
+        assert_eq!(added, 40.0);
+        let decoded = image::load_from_memory(&updated)?;
+        assert_eq!(decoded.width(), 200);
+        assert_eq!(decoded.height(), 140);
         Ok(())
     }
 }

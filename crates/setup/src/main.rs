@@ -134,12 +134,18 @@ impl Wizard {
         cx.spawn(async move |wizard, cx| {
             let result = selected.await;
             let _ = wizard.update(cx, |this, cx| {
+                if this.step != Step::Destination {
+                    return;
+                }
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next()
                             && let Some(options) = this.options.as_mut()
                         {
-                            options.destination = if path.ends_with(platform::INSTALL_FOLDER) {
+                            options.destination = if path.file_name().is_some_and(|name| {
+                                name.to_string_lossy()
+                                    .eq_ignore_ascii_case(platform::INSTALL_FOLDER)
+                            }) {
                                 path
                             } else {
                                 path.join(platform::INSTALL_FOLDER)
@@ -179,6 +185,9 @@ impl Wizard {
     }
 
     fn install(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.step != Step::Shortcuts {
+            return;
+        }
         let Some(options) = self.options.clone() else {
             return;
         };

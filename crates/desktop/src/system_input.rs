@@ -24,7 +24,7 @@ use crate::components::text_editor::TextEditor;
 pub(crate) use catalog::Catalog;
 pub(crate) use clipboard::{EntryClipboardConfig, InputCopy};
 use paper::{DEFAULT_ANSWER_TIME_MINUTES, current_paper_year};
-pub(crate) use paper::{PaperPicker, PaperSetup, RegionStep};
+pub(crate) use paper::{PaperSetup, RegionStep};
 pub(crate) use textbook::{BatchField, ClassificationField};
 pub(crate) use title_suggestion::TitleLookupStatus;
 
@@ -51,7 +51,6 @@ pub(super) struct SystemInput {
     pub(super) textbook_placement_open: bool,
     pub(super) expanded_catalog: Option<SystemInputField>,
     pub(super) inline_editor_field: Option<SystemInputField>,
-    pub(super) paper_picker: Option<paper::PaperPicker>,
     pub(super) region_step: paper::RegionStep,
     pub(super) edited: HashSet<String>,
     pub(crate) catalog: Catalog<TextbookCatalog>,
@@ -398,7 +397,6 @@ impl Default for SystemInput {
             textbook_placement_open: false,
             expanded_catalog: None,
             inline_editor_field: None,
-            paper_picker: None,
             region_step: paper::RegionStep::Province,
             edited: HashSet::new(),
             catalog: Catalog::default(),
@@ -442,7 +440,7 @@ impl Default for SystemInput {
 }
 
 impl Desktop {
-    pub(super) fn reset_system_input(&mut self, job: &Job) {
+    pub(super) fn clear_system_input(&mut self) {
         let revision = self.system_input.revision.wrapping_add(1);
         self.system_input = SystemInput {
             revision,
@@ -451,6 +449,10 @@ impl Desktop {
             ..SystemInput::default()
         };
         self.system_input.paper_setup.reset_suggestions();
+    }
+
+    pub(super) fn reset_system_input(&mut self, job: &Job) {
+        self.clear_system_input();
         let Some(review) = &job.manuscript.review else {
             return;
         };
@@ -983,11 +985,10 @@ impl Desktop {
         let focus = self.focus_item("system-input-editor", cx);
         let editor = cx.new(|_| TextEditor::new(value, focus.clone()));
         self.system_input.editor_watch = Some(cx.observe(&editor, |this, _, cx| {
-            if this.system_input.paper_picker.is_some()
-                || this
-                    .system_input
-                    .expanded_catalog
-                    .is_some_and(SystemInputField::is_paper_search)
+            if this
+                .system_input
+                .expanded_catalog
+                .is_some_and(SystemInputField::is_paper_search)
             {
                 this.system_input
                     .field_scroll
@@ -1005,7 +1006,6 @@ impl Desktop {
             || !self.workflow.allows_manual_changes()
             || self.busy.is_some()
             || self.system_input.inline_editor_field.is_some()
-            || self.system_input.paper_picker.is_some()
         {
             return;
         }
@@ -1070,10 +1070,12 @@ impl Desktop {
                 }
             },
             move |this, result, cx| {
+                if this.busy == Some("正在准备录入") {
+                    this.busy = None;
+                }
                 if this.system_input.revision != revision {
                     return;
                 }
-                this.busy = None;
                 match result {
                     Ok((state, error)) => {
                         let running = state.status.is_active();
@@ -1237,10 +1239,12 @@ impl Desktop {
             cx,
             move || client.lookup_system_input(id, &request),
             move |this, result, cx| {
+                if this.busy == Some("正在查询平台") {
+                    this.busy = None;
+                }
                 if this.system_input.revision != revision {
                     return;
                 }
-                this.busy = None;
                 if this.overlay != Some(Overlay::SystemInputReconcile(index)) {
                     return;
                 }
@@ -1273,10 +1277,12 @@ impl Desktop {
         self.busy = Some(action);
         self.system_input.error = None;
         Self::request(cx, work, move |this, result, cx| {
+            if this.busy == Some(action) {
+                this.busy = None;
+            }
             if this.system_input.revision != revision {
                 return;
             }
-            this.busy = None;
             match result {
                 Ok(state) => {
                     let running = state.status.is_active();
@@ -1311,9 +1317,6 @@ impl Desktop {
                 .is_some_and(SystemInputField::is_paper_search)
             {
                 self.close_paper_search(cx);
-                cx.stop_propagation();
-            } else if self.system_input.paper_picker.is_some() {
-                self.close_paper_picker(cx);
                 cx.stop_propagation();
             }
             return;
@@ -1352,34 +1355,6 @@ impl Desktop {
                 {
                     self.select_inline_region(field, &choice.id, cx);
                 }
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if matches!(self.system_input.paper_picker, Some(PaperPicker::Region(_))) {
-            let query = self.system_input.field_text(cx).to_owned();
-            let mut matches = self
-                .system_input
-                .filtered_region_choices(&query)
-                .into_iter();
-            if let Some(choice) = matches.next()
-                && matches.next().is_none()
-            {
-                self.select_region_choice(&choice.id, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if self.system_input.paper_picker == Some(paper::PaperPicker::Template) {
-            let query = self.system_input.field_text(cx).to_owned();
-            let mut matches = self
-                .system_input
-                .filtered_paper_choices(SystemInputField::PaperTemplate, &query)
-                .into_iter();
-            if let Some(choice) = matches.next()
-                && matches.next().is_none()
-            {
-                self.select_inline_paper_choice(SystemInputField::PaperTemplate, &choice.id, cx);
             }
             cx.stop_propagation();
             return;

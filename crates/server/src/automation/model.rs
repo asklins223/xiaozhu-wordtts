@@ -328,6 +328,9 @@ mod tests {
 
     #[test]
     fn import_rejects_swapped_formats_and_preserves_an_installed_model() {
+        let _serial = super::super::local_model::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let decision = gguf((CONTRACT_KEY, CONTRACT), 1);

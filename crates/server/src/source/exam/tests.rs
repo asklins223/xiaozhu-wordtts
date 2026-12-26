@@ -1325,3 +1325,42 @@ fn response_answer_ignores_trailing_period_and_normalizes_scoring_spacing() -> R
     );
     Ok(())
 }
+
+#[test]
+fn payload_before_control_handles_fullwidth_bracket_with_space_without_panic() {
+    assert_eq!(
+        payload_before_control("Hello world（ 计算机屏幕显示）"),
+        Some("Hello world")
+    );
+    assert_eq!(
+        payload_before_control("Take notes 【 屏幕显示内容】"),
+        Some("Take notes")
+    );
+    assert_eq!(
+        payload_before_control("Answer here( 参考答案：yes)"),
+        Some("Answer here")
+    );
+}
+
+#[test]
+fn letter_options_does_not_bleed_trailing_red_space_into_next_option() {
+    let text = "A. apple   B. banana   C. orange";
+    let b_start = text.find("B.").unwrap();
+    let paragraph = Paragraph {
+        number: 1,
+        text: text.to_owned(),
+        heading: false,
+        heading_format: false,
+        centered: false,
+        table: false,
+        automatic_number: false,
+        numbering_number: None,
+        marked_red: vec![0..b_start],
+        source_path: None,
+    };
+    let options = letter_options(&paragraph);
+    assert_eq!(options.len(), 3);
+    assert!(options[0].correct);
+    assert!(!options[1].correct);
+    assert!(!options[2].correct);
+}

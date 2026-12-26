@@ -203,6 +203,7 @@ impl Desktop {
             return;
         };
         let lookup = matches!(resolution, SpeechResolution::Lookup);
+        let revision = self.workflow.revision;
         self.workflow.command = true;
         self.workflow.error = None;
         Self::request(
@@ -217,7 +218,7 @@ impl Desktop {
                 )
             },
             move |this, result, cx| {
-                if this.workflow.job_id != Some(id) {
+                if this.workflow.job_id != Some(id) || this.workflow.revision != revision {
                     return;
                 }
                 this.workflow.command = false;

@@ -4,7 +4,7 @@
 //! 因此把进程句柄集中登记，供退出路径在有限时间内只结束本服务自己启动的
 //! 子进程。外部已有浏览器（通过 DevTools 端口附着的实例）从不登记。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Child, ChildStdin, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -167,6 +167,10 @@ impl Drop for BrowserProcess {
 /// 只结束本进程启动且仍登记的子进程，整体不超过 `timeout`。
 pub(crate) fn reclaim(timeout: Duration) {
     let deadline = Instant::now() + timeout;
+    let mut terminated = BTreeSet::new();
+    // Phase 1 & 2: signal all acquirable processes first without waiting per-process,
+    // then poll remaining processes with a fixed sleep interval so a contended mutex
+    // never causes a busy-spin.
     loop {
         let snapshot: Vec<_> = registry()
             .iter()
@@ -176,48 +180,28 @@ pub(crate) fn reclaim(timeout: Duration) {
             return;
         }
         for (id, process) in snapshot {
-            reclaim_one(id, &process, deadline);
-        }
-        if Instant::now() >= deadline {
-            return;
-        }
-    }
-}
-
-fn reclaim_one(id: u64, process: &Arc<Mutex<Process>>, deadline: Instant) {
-    let mut guard = match process.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            // 句柄正被正常关闭路径持有；交给它在有界回收之后再结束。
-            return;
-        }
-    };
-    if guard.exited().unwrap_or(false) {
-        drop(guard);
-        forget(id);
-        return;
-    }
-    guard.terminate();
-    drop(guard);
-    loop {
-        let exited = {
-            let Ok(mut guard) = process.try_lock() else {
-                if Instant::now() >= deadline {
-                    return;
-                }
-                thread::sleep(WAIT_INTERVAL);
-                continue;
+            let mut guard = match process.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
             };
-            guard.exited().unwrap_or(false)
-        };
-        if exited {
-            forget(id);
+            if guard.exited().unwrap_or(false) {
+                drop(guard);
+                forget(id);
+                continue;
+            }
+            if terminated.insert(id) {
+                guard.terminate();
+            }
+        }
+        if registry().is_empty() {
             return;
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return;
         }
-        thread::sleep(WAIT_INTERVAL);
+        thread::sleep(WAIT_INTERVAL.min(remaining));
     }
 }
 
@@ -289,6 +273,39 @@ mod tests {
         );
         let _ = unowned.kill();
         let _ = unowned.wait();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaim_terminates_multiple_processes_in_parallel_and_bounds_contended_locks()
+    -> anyhow::Result<()> {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let contended = BrowserProcess::spawn(sleeper())?;
+        let mut peer_a = BrowserProcess::spawn(sleeper())?;
+        let mut peer_b = BrowserProcess::spawn(sleeper())?;
+        let held = contended.lock();
+
+        let started = Instant::now();
+        reclaim(Duration::from_millis(160));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(2),
+            "回收应在超时边界内结束，实际：{elapsed:?}"
+        );
+        assert!(
+            peer_a.wait_for_exit(Duration::ZERO)?,
+            "并行回收应结束未被锁定的进程 A"
+        );
+        assert!(
+            peer_b.wait_for_exit(Duration::ZERO)?,
+            "并行回收应结束未被锁定的进程 B"
+        );
+        assert_eq!(tracked(), 1, "被持锁进程仍应保留在登记表直到释放");
+
+        drop(held);
+        drop(contended);
+        assert_eq!(tracked(), 0);
         Ok(())
     }
 }

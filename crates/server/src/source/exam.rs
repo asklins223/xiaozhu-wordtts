@@ -1305,7 +1305,7 @@ fn control_line(text: &str) -> bool {
 }
 
 fn payload_before_control(text: &str) -> Option<&str> {
-    let mut index = [
+    let index = [
         "计算机",
         "屏幕显示",
         "答题区域",
@@ -1319,8 +1319,7 @@ fn payload_before_control(text: &str) -> Option<&str> {
     // 旧版把控制提示前的括号算进匹配范围，括号前的内容才是正文。
     let before = text[..index].trim_end();
     let stripped = before.trim_end_matches(['（', '(', '【', '[']);
-    index -= before.len() - stripped.len();
-    Some(text[..index].trim())
+    Some(stripped.trim())
 }
 
 fn body_only(paragraphs: &[Paragraph]) -> Vec<Paragraph> {
@@ -1429,12 +1428,13 @@ fn letter_options(paragraph: &Paragraph) -> Vec<ReviewOption> {
             } else {
                 label as u32
             })?;
+            let letter_start = matched.get(1)?.start();
             let raw = &paragraph.text[option.end()..end];
             let text = raw.trim();
             (!text.is_empty()).then(|| ReviewOption {
                 label: label.to_string(),
                 text: text.to_owned(),
-                correct: paragraph.red_in(option.start(), option.end() + raw.trim_end().len()),
+                correct: paragraph.red_in(letter_start, option.end() + raw.trim_end().len()),
             })
         })
         .collect()

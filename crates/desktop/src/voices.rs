@@ -431,12 +431,15 @@ impl Desktop {
         let revision = self.voice_ui.preview_revision;
         Self::request(
             cx,
-            move || client.voice_sample(&voice, job),
+            move || {
+                let path = client.voice_sample(&voice, job)?;
+                crate::player::PreparedAudio::load(&path)
+            },
             move |this, result, cx| {
                 if revision != this.voice_ui.preview_revision {
                     return;
                 }
-                match result.and_then(|path| Player::open(&path)) {
+                match result.and_then(Player::open_prepared) {
                     Ok(player) if player.play() => {
                         this.voice_ui.preview = Some(player);
                         this.poll_voice_preview(cx);
@@ -696,7 +699,7 @@ impl Desktop {
             self.voice_ui.filter.id(),
             self.view_motion.voice_filter.clone(),
             palette,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
         );
         let mut filters = filter_rail.track().w_full();
         for filter in [
@@ -713,7 +716,7 @@ impl Desktop {
                         self.control(
                             filter.id(),
                             filter.label(),
-                            Tone::Quiet,
+                            filter_rail.tone(filter.id()),
                             true,
                             palette,
                             cx,

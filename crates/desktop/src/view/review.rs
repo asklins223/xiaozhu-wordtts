@@ -117,16 +117,18 @@ impl Desktop {
         let delivery = (stage == Stage::Accepted && mode != ReviewMode::Entry)
             .then(|| self.delivery_panel(palette));
         let mode_bar = self.review_mode_bar(palette, cx);
-        let current_paper = self.review_paper(mode, &model, width, compact, palette, window, cx);
         let saved = ReviewPanelSnapshot::capture(self, mode);
+        let saved_player = self.player.clone();
         let has_outgoing = frame.outgoing.is_some();
         let outgoing_paper = frame.outgoing.map(|(snapshot, opacity)| {
             snapshot.apply(self);
             let paper =
                 self.review_paper(snapshot.mode, &model, width, compact, palette, window, cx);
             saved.restore(self);
+            self.player = saved_player;
             (paper, opacity)
         });
+        let current_paper = self.review_paper(mode, &model, width, compact, palette, window, cx);
         self.view_motion.review_paper.finish(saved);
         let incoming_offset = frame.direction * (1. - frame.incoming_opacity) * 12.;
         let paper = div()
@@ -906,7 +908,7 @@ impl Desktop {
                     player,
                     duration,
                     palette,
-                    self.appearance.reduced_motion,
+                    self.appearance.reduced_motion || cx.reduce_motion(),
                     cx,
                 );
             });

@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
@@ -47,7 +47,7 @@ pub(super) struct ReviewPanelSnapshot {
     visible_page: usize,
     word_zoom: usize,
     selected: Option<u32>,
-    player: Option<Rc<Player>>,
+    player: Weak<Player>,
     detail_scroll: ScrollHandle,
     detail_offset: Point<Pixels>,
     result_scroll: ScrollHandle,
@@ -73,7 +73,10 @@ impl ReviewPanelSnapshot {
             visible_page: desktop.review.visible_page,
             word_zoom: desktop.review.word_zoom,
             selected: desktop.selected,
-            player: desktop.player.clone(),
+            player: desktop
+                .player
+                .as_ref()
+                .map_or_else(Weak::new, Rc::downgrade),
             detail_scroll: desktop.review.detail_scroll.clone(),
             detail_offset: desktop.review.detail_scroll.offset(),
             result_scroll: desktop.review.result_scroll.clone(),
@@ -117,7 +120,7 @@ impl ReviewPanelSnapshot {
         desktop.review.visible_page = self.visible_page;
         desktop.review.word_zoom = self.word_zoom;
         desktop.selected = self.selected;
-        desktop.player = self.player.clone();
+        desktop.player = self.player.upgrade();
     }
 }
 
@@ -237,6 +240,16 @@ impl ReviewPaperMotion {
 
     pub(in crate::view::review) fn finish(&mut self, snapshot: ReviewPanelSnapshot) {
         self.snapshot = Some(snapshot);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.job = None;
+        self.mode = None;
+        self.snapshot = None;
+        self.outgoing = None;
+        self.width = None;
+        self.incoming = None;
+        self.outgoing_opacity = None;
     }
 }
 

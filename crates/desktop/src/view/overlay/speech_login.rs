@@ -22,15 +22,11 @@ impl Desktop {
             .is_none_or(|current| current.id != next.id)
         {
             self.speech_login_dismissed = None;
-            self.focus_after_render = Some("speech-login-close");
         }
         self.speech_login = Some(next);
         // 不抢占用户正在用的设置/历史等弹层；当前没有弹层时才自动展开，
         // 收起其它弹层后的下一轮轮询会再把它带出来。
-        if self.speech_login_dismissed.is_none()
-            && self.overlay.is_none()
-            && self.focus_after_render != Some("speech-login-close")
-        {
+        if self.speech_login_dismissed.is_none() && self.overlay.is_none() {
             self.overlay = Some(Overlay::SpeechLogin);
             self.focus_after_render = Some("speech-login-close");
         }

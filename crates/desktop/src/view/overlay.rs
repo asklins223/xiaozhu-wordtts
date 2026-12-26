@@ -106,6 +106,7 @@ impl Desktop {
             }
             Overlay::SystemInputBatch => {
                 self.system_input.close_editor();
+                self.system_input.expanded_catalog = None;
                 self.overlay = Some(Overlay::SystemInput);
                 "overlay-close"
             }
@@ -118,7 +119,6 @@ impl Desktop {
                 let from_plan = std::mem::take(&mut self.workflow.show_input_draft);
                 self.system_input.close_editor();
                 self.system_input.expanded_catalog = None;
-                self.system_input.paper_picker = None;
                 if from_plan {
                     self.return_to_plan(cx);
                     return;
@@ -518,6 +518,8 @@ impl Desktop {
         let margin = if width < px(720.) { px(12.) } else { px(25.) };
         let right = anchor_right(width);
         let focus = self.focus_item("automation-menu", cx);
+        let wide_popover = self.workflow_popover_wide();
+        let max_width = if wide_popover { 344. } else { 284. };
         let body = self.workflow_panel(palette, window, cx);
         div()
             .id("workflow-popover-layer")
@@ -533,16 +535,24 @@ impl Desktop {
             .pr(right + px(3.))
             .pb(px(POPOVER_BOTTOM))
             .on_click(cx.listener(|this, _, window, cx| this.close_overlay_panel(window, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(crate::window_shape::corner_radius(window))
+                    .bg(palette.scrim)
+                    .opacity(frame.scrim * 0.45),
+            )
             .child(translated(
                 surface(Surface::Popover, palette)
                     .id("automation-menu")
                     .track_focus(&focus)
                     .tab_group()
-                    .w_full()
-                    .max_w(px(372.))
+                    .w(px(max_width))
+                    .max_w_full()
                     .max_h_full()
                     .overflow_y_scroll()
-                    .p(px(13.))
+                    .p(px(14.))
                     .opacity(frame.opacity)
                     .on_mouse_down(
                         MouseButton::Left,

@@ -41,6 +41,7 @@ fn publish(
     encoded: &Path,
     clips: Vec<AudioClip>,
 ) -> Result<Job, ServiceError> {
+    let automation = crate::automation::workflow::manual(store, job.id)?;
     let mut moved_to = None;
     let result = store.modify(job.id, Some(job.version), |latest| {
         check_draft(latest)?;
@@ -68,10 +69,14 @@ fn publish(
         latest.error = None;
         Ok(())
     });
+    drop(automation);
     if result.is_err()
         && let Some(destination) = moved_to
     {
         let _ = fs::remove_dir_all(destination);
+    }
+    if let Ok(updated_job) = &result {
+        crate::collection::capture(store, updated_job);
     }
     result
 }

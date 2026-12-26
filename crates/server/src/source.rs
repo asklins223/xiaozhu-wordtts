@@ -526,63 +526,185 @@ fn vocabulary_columns(row: &[calamine::Data]) -> Option<(Option<usize>, Option<u
 }
 
 fn check_xlsx_size(path: &Path) -> Result<()> {
+    check_xlsx_size_with_limit(path, MAX_XML_BYTES)
+}
+
+fn check_xlsx_size_with_limit(path: &Path, max_xml_bytes: u64) -> Result<()> {
     let mut zip = ZipArchive::new(File::open(path)?).context("文件格式有误")?;
     ensure!(zip.len() <= 2_048, "工作簿包含过多内容");
     let mut xml_bytes = 0_u64;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
-        let name = entry.name()?;
-        if !name.ends_with(".xml") && !name.ends_with(".rels") {
+        let name = entry.name()?.to_owned();
+        let lower = name.to_ascii_lowercase();
+        let is_rels = lower.ends_with(".rels");
+        if !lower.ends_with(".xml") && !is_rels {
             continue;
         }
-        xml_bytes = xml_bytes.saturating_add(entry.size());
-        ensure!(xml_bytes <= MAX_XML_BYTES, "表格正文过大，请拆分工作簿");
-        if name.starts_with("xl/worksheets/") {
-            check_sheet_bounds(&mut entry)?;
-        }
+        let remaining = max_xml_bytes.saturating_sub(xml_bytes);
+        // calamine 按 workbook.xml.rels 的原样路径读取工作表，因此大小写与目录都不能作为放行依据。
+        let is_sheet = !is_rels
+            && lower.starts_with("xl/")
+            && ![
+                "sharedstrings",
+                "styles",
+                "theme",
+                "drawing",
+                "chart",
+                "workbook.xml",
+            ]
+            .iter()
+            .any(|skip| lower.contains(skip));
+        let read = if is_sheet {
+            check_sheet_bounds(&mut entry, remaining)?
+        } else {
+            std::io::copy(
+                &mut (&mut entry).take(remaining.saturating_add(1)),
+                &mut std::io::sink(),
+            )?
+        };
+        xml_bytes = xml_bytes.saturating_add(read);
+        ensure!(xml_bytes <= max_xml_bytes, "表格正文过大，请拆分工作簿");
     }
     Ok(())
 }
 
-fn check_sheet_bounds(sheet: impl Read) -> Result<()> {
-    let mut reader = XmlReader::from_reader(BufReader::new(sheet.take(MAX_XML_BYTES + 1)));
+fn parse_cell_reference(reference: &str) -> Result<(u32, u32)> {
+    let reference = reference.replace('$', "");
+    let column = reference.bytes().take_while(u8::is_ascii_uppercase);
+    let col = column.fold(0_u32, |sum, ch| {
+        sum.saturating_mul(26)
+            .saturating_add(u32::from(ch - b'A' + 1))
+    });
+    let row = reference
+        .trim_start_matches(|c: char| c.is_ascii_uppercase())
+        .parse::<u32>()
+        .ok();
+    match row {
+        Some(row) if col <= MAX_WORKBOOK_COLUMNS && row <= MAX_WORKBOOK_ROWS => Ok((col, row)),
+        _ => bail!("工作表范围过大，请删除空白区域或拆分工作簿"),
+    }
+}
+
+fn check_sheet_bounds(sheet: impl Read, max_bytes: u64) -> Result<u64> {
+    let limit = max_bytes.saturating_add(1);
+    let mut reader = XmlReader::from_reader(BufReader::new(sheet.take(limit)));
     let mut buffer = Vec::new();
+    let mut current_row = 0_u32;
+    let mut current_col = 0_u32;
     loop {
-        match reader.read_event_into(&mut buffer)? {
-            Event::Start(element) | Event::Empty(element)
-                if matches!(element.local_name().as_ref(), "c" | "row" | "dimension") =>
-            {
-                for attribute in element.attributes() {
-                    let attribute = attribute?;
-                    match attribute.key.as_ref() {
-                        "r" | "ref" => {
+        let event = match reader.read_event_into(&mut buffer) {
+            Ok(event) => event,
+            Err(error) => {
+                let remaining = reader.into_inner().into_inner().limit();
+                ensure!(remaining > 0, "表格正文过大，请拆分工作簿");
+                return Err(error.into());
+            }
+        };
+        match event {
+            Event::Start(element) | Event::Empty(element) => match element.local_name().as_ref() {
+                "row" => {
+                    let mut explicit_row = None;
+                    for attribute in element.attributes() {
+                        let attribute = attribute?;
+                        if attribute.key.as_ref() == "r" {
+                            let value = attribute.normalized_value(XmlVersion::Implicit1_0)?;
+                            let (col, row) = parse_cell_reference(&value)?;
+                            ensure!(col == 0, "工作表范围过大，请删除空白区域或拆分工作簿");
+                            explicit_row = Some(row);
+                        }
+                    }
+                    current_row = explicit_row.unwrap_or_else(|| current_row.saturating_add(1));
+                    ensure!(
+                        current_row <= MAX_WORKBOOK_ROWS,
+                        "工作表范围过大，请删除空白区域或拆分工作簿"
+                    );
+                    current_col = 0;
+                }
+                "c" => {
+                    let mut explicit_col = None;
+                    for attribute in element.attributes() {
+                        let attribute = attribute?;
+                        if attribute.key.as_ref() == "r" {
+                            let value = attribute.normalized_value(XmlVersion::Implicit1_0)?;
+                            let (col, _row) = parse_cell_reference(&value)?;
+                            explicit_col = Some(col);
+                        }
+                    }
+                    current_col = explicit_col.unwrap_or_else(|| current_col.saturating_add(1));
+                    ensure!(
+                        current_col <= MAX_WORKBOOK_COLUMNS && current_row <= MAX_WORKBOOK_ROWS,
+                        "工作表范围过大，请删除空白区域或拆分工作簿"
+                    );
+                }
+                "dimension" => {
+                    for attribute in element.attributes() {
+                        let attribute = attribute?;
+                        if matches!(attribute.key.as_ref(), "r" | "ref") {
                             let value = attribute.normalized_value(XmlVersion::Implicit1_0)?;
                             for reference in value.split(':') {
-                                let reference = reference.replace('$', "");
-                                let column = reference.bytes().take_while(u8::is_ascii_uppercase);
-                                let col = column.fold(0_u32, |sum, ch| {
-                                    sum.saturating_mul(26)
-                                        .saturating_add(u32::from(ch - b'A' + 1))
-                                });
-                                let row =
-                                    reference.trim_start_matches(|c: char| c.is_ascii_uppercase());
-                                ensure!(
-                                    col <= MAX_WORKBOOK_COLUMNS
-                                        && row
-                                            .parse::<u32>()
-                                            .is_ok_and(|row| row <= MAX_WORKBOOK_ROWS),
-                                    "工作表范围过大，请删除空白区域或拆分工作簿"
-                                );
+                                parse_cell_reference(reference)?;
                             }
                         }
-                        _ => {}
                     }
                 }
-            }
+                _ => {}
+            },
             Event::DocType(_) => bail!("表格含不支持的 XML 声明"),
-            Event::Eof => return Ok(()),
+            Event::Eof => {
+                let remaining = reader.into_inner().into_inner().limit();
+                let bytes_read = limit.saturating_sub(remaining);
+                ensure!(bytes_read <= max_bytes, "表格正文过大，请拆分工作簿");
+                return Ok(bytes_read);
+            }
             _ => {}
         }
         buffer.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn check_sheet_bounds_rejects_implicit_row_and_column_overflow() {
+        let mut many_cols = String::from("<worksheet><sheetData><row>");
+        for _ in 0..=MAX_WORKBOOK_COLUMNS {
+            many_cols.push_str("<c/>");
+        }
+        many_cols.push_str("</row></sheetData></worksheet>");
+        assert!(check_sheet_bounds(many_cols.as_bytes(), MAX_XML_BYTES).is_err());
+
+        let mut many_rows = String::from("<worksheet><sheetData>");
+        for _ in 0..=MAX_WORKBOOK_ROWS {
+            many_rows.push_str("<row/>");
+        }
+        many_rows.push_str("</sheetData></worksheet>");
+        assert!(check_sheet_bounds(many_rows.as_bytes(), MAX_XML_BYTES).is_err());
+
+        let valid = "<worksheet><sheetData><row><c/><c/></row><row><c r=\"IV2\"/></row></sheetData></worksheet>";
+        assert!(check_sheet_bounds(valid.as_bytes(), MAX_XML_BYTES).is_ok());
+    }
+
+    #[test]
+    fn check_xlsx_size_enforces_actual_decompressed_byte_limit() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut zip = zip::ZipWriter::new(file.reopen()?);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("xl/worksheets/sheet1.xml", options)?;
+        let sheet = format!(
+            "<worksheet><sheetData><row><c><v>{}</v></c></row></sheetData></worksheet>",
+            "a".repeat(2048)
+        );
+        zip.write_all(sheet.as_bytes())?;
+        zip.finish()?;
+
+        assert!(check_xlsx_size_with_limit(file.path(), 512).is_err());
+        assert!(check_xlsx_size_with_limit(file.path(), 4096).is_ok());
+        Ok(())
     }
 }

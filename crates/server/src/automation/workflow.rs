@@ -124,13 +124,31 @@ fn load(store: &Store, id: Uuid) -> Result<Journal, ServiceError> {
     Journal::load(store, id).map_err(journal_read_error)
 }
 
-fn save(store: &Store, id: Uuid, journal: &mut Journal) -> Result<(), ServiceError> {
-    journal.save(store, id).map_err(ServiceError::internal)?;
-    store
+const MAX_WORKFLOW_CACHE: usize = 64;
+
+pub(super) fn cache_workflow_state(store: &Store, id: Uuid, state: AutomationState) {
+    let mut cache = store
         .workflow_cache
         .lock()
-        .unwrap()
-        .insert(id, journal.state.clone());
+        .unwrap_or_else(|error| error.into_inner());
+    if !cache.contains_key(&id) {
+        while cache.len() >= MAX_WORKFLOW_CACHE {
+            let Some(evict) = cache
+                .iter()
+                .find(|(_, entry)| !entry.run.as_ref().is_some_and(|run| run.status.is_active()))
+                .map(|(job_id, _)| *job_id)
+            else {
+                break;
+            };
+            cache.remove(&evict);
+        }
+    }
+    cache.insert(id, state);
+}
+
+fn save(store: &Store, id: Uuid, journal: &mut Journal) -> Result<(), ServiceError> {
+    journal.save(store, id).map_err(ServiceError::internal)?;
+    cache_workflow_state(store, id, journal.state.clone());
     Ok(())
 }
 
@@ -852,7 +870,7 @@ fn execute(
         .ok_or_else(|| ServiceError::invalid("请先确认录入目标"))?;
     let kind =
         suggestions::input::kind(&job).ok_or_else(|| ServiceError::invalid("文稿没有录入内容"))?;
-    {
+    let _permit = {
         let _lock = store.workflow_lock(id);
         let mut journal = load(store, id)?;
         running(&journal, run_id)?;
@@ -868,15 +886,20 @@ fn execute(
                 "文件已核验，请试听确认后再提交乐学",
             );
         }
+        let Ok(permit) = state.input_slot.clone().try_acquire_owned() else {
+            return wait(
+                store,
+                id,
+                &mut journal,
+                AutomationBlocker::Resource,
+                "平台正在同步或录入，请稍后继续",
+            );
+        };
         if job.stage == Stage::Ready {
             job = jobs::approve(store, id, job.version, AudioApproval::Automatic)?;
         }
-    }
-    let _permit = state
-        .input_slot
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ServiceError::conflict("平台正在同步或录入，请稍后继续"))?;
+        permit
+    };
     let checked = catalog::suggest(store, &job, kind, Some(config.clone()), true, None)?;
     let target = system_input::preview_plan(
         &job,

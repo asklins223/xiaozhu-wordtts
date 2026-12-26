@@ -1,12 +1,22 @@
 use gpui::{Context, Div, FontWeight, Rgba, Stateful, Window, div, prelude::*, px};
-use wordtts_protocol::{InputRunStatus, InputUnitStatus, Stage};
+use wordtts_protocol::{AutomationGoal, AutomationPhase, InputRunStatus, InputUnitStatus, Stage};
 
-use crate::components::timeline::progress_track;
+use crate::components::material::alpha;
 use crate::components::workflow_orb::OrbMood;
 use crate::components::{Icon, Palette, Tone, caption, icon};
 use crate::{Desktop, Overlay};
 
 impl Desktop {
+    pub(crate) fn workflow_popover_wide(&self) -> bool {
+        self.workflow.pending()
+            || self
+                .workflow
+                .state
+                .pending_speech
+                .iter()
+                .any(|work| work.works_id.is_none())
+    }
+
     pub(crate) fn showing_plan(&self) -> bool {
         self.job.is_some()
             && !self.workflow.active()
@@ -46,40 +56,99 @@ impl Desktop {
             return self.plan_panel(palette, window, cx);
         }
         let mood = self.workflow_mood();
-        let mut panel = div().flex().flex_col().gap(px(2.));
+        let mut panel = div().flex().flex_col().gap(px(10.));
         if let Some(status) = self.workflow_panel_status(mood, palette) {
             panel = panel.child(status);
         }
         if self.workflow.active() {
-            if let Some(job) = &self.job
-                && job.stage == Stage::Generating
-            {
-                let paused = job.generation_paused;
-                panel = panel.child(self.workflow_action(
+            let can_act = mood != OrbMood::Stopping;
+            let generating_paused = self
+                .job
+                .as_ref()
+                .filter(|job| job.stage == Stage::Generating)
+                .map(|job| job.generation_paused);
+            let pause = generating_paused.map(|paused| {
+                let label = if paused {
+                    "继续生成"
+                } else {
+                    "暂停生成"
+                };
+                let symbol = if paused { Icon::Play } else { Icon::Pause };
+                self.control(
                     "plan-pause",
-                    if paused {
-                        "继续生成"
-                    } else {
-                        "暂停生成"
-                    },
-                    if paused { Icon::Play } else { Icon::Pause },
-                    palette.blue,
-                    mood != OrbMood::Stopping,
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(icon(
+                            symbol,
+                            if can_act { palette.blue } else { palette.muted },
+                            13.,
+                        ))
+                        .child(label),
+                    Tone::Secondary,
+                    can_act,
                     palette,
                     cx,
                     move |this, _, cx| this.set_generation_paused(!paused, cx),
-                ));
-            }
-            return panel.child(self.workflow_action(
-                "automation-stop",
-                "停止自动执行",
-                Icon::Stop,
-                palette.error,
-                mood != OrbMood::Stopping,
-                palette,
-                cx,
-                |this, _, cx| this.stop_workflow(cx),
-            ));
+                )
+                .flex_1()
+                .h(px(32.))
+                .rounded(px(9.))
+            });
+            let stop_label = if pause.is_some() {
+                "停止执行"
+            } else {
+                "停止自动执行"
+            };
+            let stop = self
+                .control(
+                    "automation-stop",
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_color(if can_act {
+                            palette.error
+                        } else {
+                            palette.muted
+                        })
+                        .child(icon(
+                            Icon::Stop,
+                            if can_act {
+                                palette.error
+                            } else {
+                                palette.muted
+                            },
+                            12.,
+                        ))
+                        .child(stop_label),
+                    Tone::Quiet,
+                    can_act,
+                    palette,
+                    cx,
+                    |this, _, cx| this.stop_workflow(cx),
+                )
+                .flex_1()
+                .h(px(32.))
+                .rounded(px(9.))
+                .when(can_act, |button| {
+                    button
+                        .bg(alpha(palette.error, 0.11))
+                        .hover(|style| style.bg(alpha(palette.error, 0.18)))
+                });
+            let actions = div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(palette.border)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .children(pause)
+                .child(stop);
+            return panel.child(actions);
         }
         if self.workflow.command {
             return panel;
@@ -307,35 +376,144 @@ impl Desktop {
                 }),
             _ => None,
         };
-        let title = div()
+        let badge = match mood {
+            OrbMood::Paused => Some(("已暂停".to_owned(), palette.warning)),
+            OrbMood::NeedsLogin => Some(("待登录".to_owned(), palette.warning)),
+            OrbMood::Stopping => Some(("停止中".to_owned(), palette.muted)),
+            _ => {
+                progress.map(|(done, total, _)| (format!("{done}/{total}"), palette.selected_text))
+            }
+        };
+        let header = div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(7.))
             .child(crate::components::document_mark::mark(
                 palette.selected_text,
-                15.,
+                16.,
             ))
             .child(
                 div()
                     .flex_1()
+                    .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.ink)
                     .child(label),
             )
-            .children(
-                progress.map(|(done, total, _)| caption(format!("{done}/{total}"), palette.muted)),
-            );
+            .children(badge.map(|(text, color)| {
+                div()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(alpha(color, 0.14))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(text)
+            }));
+        let steps = self
+            .current_workflow_run()
+            .filter(|run| run.status.is_active())
+            .map(|run| {
+                let phases: &[AutomationPhase] = match run.goal {
+                    AutomationGoal::Audio => {
+                        &[AutomationPhase::Preparing, AutomationPhase::Generating]
+                    }
+                    AutomationGoal::Platform => &[
+                        AutomationPhase::Preparing,
+                        AutomationPhase::Generating,
+                        AutomationPhase::Input,
+                    ],
+                };
+                let current_rank = phase_rank(run.phase);
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(palette.field);
+                for &phase in phases {
+                    let rank = phase_rank(phase);
+                    let done = rank < current_rank;
+                    let active = rank == current_rank;
+                    let detail = if active {
+                        match phase {
+                            AutomationPhase::Preparing => Some("核对配置".to_owned()),
+                            AutomationPhase::Generating => progress
+                                .map(|(done, total, _)| format!("{done} / {total} 段"))
+                                .or_else(|| Some("准备中".to_owned())),
+                            AutomationPhase::Input => progress
+                                .map(|(done, total, _)| format!("{done} / {total} 单元"))
+                                .or_else(|| Some("核对记录".to_owned())),
+                        }
+                    } else if done {
+                        Some("已完成".to_owned())
+                    } else {
+                        None
+                    };
+                    let indicator = if done {
+                        icon(Icon::Check, palette.success, 12.).into_any_element()
+                    } else if active {
+                        let dot_color = match mood {
+                            OrbMood::Paused | OrbMood::NeedsLogin => palette.warning,
+                            OrbMood::Stopping => palette.muted,
+                            _ => palette.blue,
+                        };
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(dot_color)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.outline)
+                            .into_any_element()
+                    };
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(indicator),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active { palette.ink } else { palette.muted })
+                                    .child(phase_label(phase)),
+                            )
+                            .children(detail.map(|text| {
+                                caption(text, if active { palette.ink } else { palette.muted })
+                            })),
+                    );
+                }
+                list
+            });
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .text_size(px(12.))
-                .px(px(9.))
-                .pt(px(5.))
-                .pb(px(7.))
-                .child(title)
-                .children(progress.map(|(_, _, fraction)| progress_track(fraction, palette)))
+                .gap(px(8.))
+                .child(header)
+                .children(steps)
                 .children(reason.map(|reason| caption(reason, palette.muted))),
         )
     }
@@ -373,5 +551,21 @@ impl Desktop {
         if self.front_panel() == Some(Overlay::Automation) && self.keyboard_focus {
             self.focus_after_render = Some("automation-menu");
         }
+    }
+}
+
+fn phase_rank(phase: AutomationPhase) -> u8 {
+    match phase {
+        AutomationPhase::Preparing => 0,
+        AutomationPhase::Generating => 1,
+        AutomationPhase::Input => 2,
+    }
+}
+
+fn phase_label(phase: AutomationPhase) -> &'static str {
+    match phase {
+        AutomationPhase::Preparing => "准备配置",
+        AutomationPhase::Generating => "生成音频",
+        AutomationPhase::Input => "录入乐学",
     }
 }

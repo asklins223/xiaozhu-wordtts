@@ -187,6 +187,12 @@ impl RevealFrame {
 }
 
 impl RevealStates {
+    pub(crate) fn clear(&self) {
+        let mut bank = self.0.borrow_mut();
+        bank.entries.clear();
+        bank.animating = false;
+    }
+
     pub(crate) fn reset_frame(&self) {
         self.0.borrow_mut().animating = false;
     }

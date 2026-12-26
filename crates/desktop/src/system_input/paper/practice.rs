@@ -200,7 +200,6 @@ impl Desktop {
         self.system_input.paper_setup.inactive_split = None;
         self.system_input.close_editor();
         self.system_input.expanded_catalog = None;
-        self.system_input.paper_picker = None;
         self.system_input.config_imported = false;
         self.system_input.error = None;
         self.system_input

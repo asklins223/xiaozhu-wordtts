@@ -508,7 +508,7 @@ const NEXT_CONTROL_SCRIPT: &str = r#"(() => {
         button = Array.from(document.querySelectorAll(selector)).find(visible) || null;
         if (button) break;
     }
-    if (!button) return 'missing';
+    if (!button) return null;
     const target = button.classList.contains('arrow-right') ? (button.parentElement || button) : button;
     //RESULT//
 })()"#;
@@ -648,4 +648,16 @@ fn json_int(value: &Value) -> Option<i64> {
         return integral.then_some(number as i64);
     }
     value.as_str().and_then(|text| text.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_control_script_returns_null_when_button_is_missing() {
+        let click_script = next_control_script("return target;");
+        assert!(click_script.contains("if (!button) return null;"));
+        assert!(!click_script.contains("return 'missing'"));
+    }
 }

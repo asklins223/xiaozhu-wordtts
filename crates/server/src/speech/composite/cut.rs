@@ -237,7 +237,7 @@ fn expected_positions(
                 accumulated += length;
                 positions.push(
                     (speech_ms * accumulated as f64 / total_length as f64
-                        + (index as f64 + 1.0) * pause_ms)
+                        + (index as f64 + 0.5) * pause_ms)
                         .round(),
                 );
             }
@@ -246,7 +246,8 @@ fn expected_positions(
     }
     (1..=count)
         .map(|index| {
-            (speech_ms * index as f64 / (count + 1) as f64 + index as f64 * pause_ms).round()
+            (speech_ms * index as f64 / (count + 1) as f64 + (index as f64 - 0.5) * pause_ms)
+                .round()
         })
         .collect()
 }
@@ -653,5 +654,18 @@ mod tests {
         let second = (pieces[1].1 - pieces[1].0) as f64 * 1000.0 / f64::from(RATE);
         assert!((1090.0..=1100.0).contains(&first), "第一段{first}ms");
         assert!((1090.0..=1100.0).contains(&second), "第二段{second}ms");
+    }
+
+    #[test]
+    fn expected_positions_align_to_pause_centers() {
+        // 3 equal 1000ms speeches separated by two 2000ms pauses -> total 7000ms.
+        // Pause centers sit at 2000ms (1000..3000) and 5000ms (4000..6000).
+        assert_eq!(
+            expected_positions(7000.0, 2, Some(&[5, 5, 5])),
+            [2000.0, 5000.0]
+        );
+        assert_eq!(expected_positions(7000.0, 2, None), [2000.0, 5000.0]);
+        // Unequal lengths [1, 3] with 4000ms speech + 2000ms pause -> pause spans 1000..3000, center 2000ms.
+        assert_eq!(expected_positions(6000.0, 1, Some(&[1, 3])), [2000.0]);
     }
 }

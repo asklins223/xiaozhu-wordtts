@@ -150,7 +150,8 @@ impl Desktop {
                     move |_, _, _| {
                         let offset = scroll.offset();
                         let shift = px(width * 0.58 * if previous { 1. } else { -1. });
-                        scroll.set_offset(point(offset.x + shift, offset.y));
+                        let min_x = -scroll.max_offset().x.max(px(0.));
+                        scroll.set_offset(point((offset.x + shift).clamp(min_x, px(0.)), offset.y));
                     },
                 )
                 .h(px(27.))
@@ -440,7 +441,7 @@ impl Desktop {
             let focus_on_click = focus.clone();
             let key_name = name.clone();
             let mut field = div()
-                .id(("review-sheet-cell", (number as usize) * 256 + start))
+                .id(("review-sheet-cell", (number as usize) * 16_384 + start))
                 .relative()
                 .w(px(width))
                 .h_full()

@@ -28,6 +28,7 @@ use welcome::Welcome;
 #[derive(Default)]
 pub(crate) struct WorkflowUi {
     job_id: Option<Uuid>,
+    revision: u64,
     pub(crate) state: AutomationState,
     plan: planning::PlanUi,
     pub(crate) original_selection: Option<Vec<bool>>,
@@ -96,6 +97,7 @@ impl WorkflowUi {
 impl Desktop {
     pub(crate) fn open_workflow(&mut self, cx: &mut Context<Self>) {
         self.undock_plan();
+        self.workflow.revision = self.workflow.revision.wrapping_add(1);
         self.workflow.job_id = self.job.as_ref().map(|job| job.id);
         self.workflow.state = AutomationState::default();
         self.workflow.plan = Default::default();
@@ -111,20 +113,48 @@ impl Desktop {
         self.observe_workflow(Duration::ZERO, cx);
     }
 
+    pub(crate) fn clear_workflow(&mut self) {
+        self.undock_plan();
+        self.workflow.revision = self.workflow.revision.wrapping_add(1);
+        self.workflow.job_id = None;
+        self.workflow.state = AutomationState::default();
+        self.workflow.plan = Default::default();
+        self.workflow.original_selection = None;
+        self.workflow.connection_error = None;
+        self.workflow.observing = false;
+        self.workflow.command = false;
+        self.workflow.error = None;
+        self.workflow.show_input_draft = false;
+        self.workflow.review = review::Picker::default();
+        self.workflow.orb = None;
+        self.workflow.orb_hovered = false;
+    }
+
     pub(crate) fn resume_workflow_outbox(&mut self, cx: &mut Context<Self>) {
         if !self.workflow.recovered {
-            match outbox::load() {
-                Ok(mut choices) => {
-                    choices.append(&mut self.workflow.choices);
-                    self.workflow.choices = choices;
-                }
-                Err(error) => {
-                    self.workflow.error = Some(format!("无法恢复待保存的选择：{error}"));
-                    return;
-                }
-            }
             self.workflow.recovered = true;
+            Self::request(cx, outbox::load, |this, result, cx| {
+                match result {
+                    Ok(mut choices) => {
+                        if !choices.is_empty() {
+                            choices.append(&mut this.workflow.choices);
+                            this.workflow.choices = choices;
+                        }
+                    }
+                    Err(error) => {
+                        this.workflow.error = Some(format!("无法恢复待保存的选择：{error}"));
+                        cx.notify();
+                        return;
+                    }
+                }
+                this.apply_recovered_outbox(cx);
+            });
+            return;
         }
+        self.apply_recovered_outbox(cx);
+    }
+
+    fn apply_recovered_outbox(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.workflow.job_id
             && let Some((config, revision)) =
                 self.workflow
@@ -377,12 +407,13 @@ impl Desktop {
         self.error = None;
         self.workflow.error = None;
         self.workflow.command = true;
+        let revision = self.workflow.revision;
         self.focus_workflow_menu();
         Self::request(
             cx,
             move || client.start_workflow(id, &request),
             move |this, result, cx| {
-                if this.workflow.job_id != Some(id) {
+                if this.workflow.job_id != Some(id) || this.workflow.revision != revision {
                     return;
                 }
                 this.workflow.command = false;
@@ -476,13 +507,14 @@ impl Desktop {
             return;
         }
         let run_id = run.id;
+        let revision = self.workflow.revision;
         self.workflow.command = true;
         self.focus_workflow_menu();
         Self::request(
             cx,
             move || client.stop_workflow(id, run_id),
             move |this, result, cx| {
-                if this.workflow.job_id != Some(id) {
+                if this.workflow.job_id != Some(id) || this.workflow.revision != revision {
                     return;
                 }
                 this.workflow.command = false;
@@ -506,12 +538,21 @@ impl Desktop {
             return;
         }
         self.workflow.observing = true;
+        let revision = self.workflow.revision;
         let (known_stage, known_version) = (job.stage, job.version);
         let draft_revision = self.workflow.draft_revision;
         let delay = cx.background_executor().timer(wait);
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             delay.await;
+            let still_current = this
+                .update(cx, |this, _| {
+                    this.workflow.job_id == Some(id) && this.workflow.revision == revision
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             let result = bg
                 .spawn(async move {
                     let state = client.workflow(id)?;
@@ -529,7 +570,7 @@ impl Desktop {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.workflow.job_id != Some(id) {
+                if this.workflow.job_id != Some(id) || this.workflow.revision != revision {
                     return;
                 }
                 this.workflow.observing = false;

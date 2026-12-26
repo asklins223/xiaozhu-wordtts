@@ -49,6 +49,18 @@ const UPDATE_WAIT_FOR_WORK: &str = "请等当前文稿任务结束后再安装�
 
 pub(crate) struct Startup(LaunchState);
 
+impl Startup {
+    pub(crate) fn is_required_update(&self) -> bool {
+        matches!(
+            self.0,
+            LaunchState::Issue {
+                issue: LaunchIssue::RequiredUpdate(_),
+                ..
+            }
+        )
+    }
+}
+
 enum LaunchState {
     Loading(BootProgress),
     Landing {
@@ -241,11 +253,18 @@ impl Desktop {
                         this.update_state = UpdateState::from_download(offer.downloaded);
                         match offer.notice {
                             Some(update) if update.required => {
-                                this.overlay = None;
-                                this.startup.0 = LaunchState::Issue {
-                                    issue: LaunchIssue::RequiredUpdate(update),
-                                    opened: Instant::now(),
-                                };
+                                if this.work_in_progress() {
+                                    this.available_update = Some(update);
+                                } else {
+                                    this.stop_audio();
+                                    this.polling_revision = this.polling_revision.wrapping_add(1);
+                                    this.clear_workflow();
+                                    this.overlay = None;
+                                    this.startup.0 = LaunchState::Issue {
+                                        issue: LaunchIssue::RequiredUpdate(update),
+                                        opened: Instant::now(),
+                                    };
+                                }
                             }
                             update => this.available_update = update,
                         }
@@ -315,6 +334,28 @@ impl Desktop {
                 self.update_state = UpdateState::Failed(error.to_string());
                 cx.notify();
             }
+        }
+    }
+
+    /// 运行中发现的强制更新先挂起；任务结束后再切到强制更新页。
+    pub(crate) fn apply_deferred_required_update(&mut self) {
+        if self.work_in_progress()
+            || !self
+                .available_update
+                .as_ref()
+                .is_some_and(|update| update.required)
+        {
+            return;
+        }
+        if let Some(update) = self.available_update.take() {
+            self.stop_audio();
+            self.polling_revision = self.polling_revision.wrapping_add(1);
+            self.clear_workflow();
+            self.overlay = None;
+            self.startup.0 = LaunchState::Issue {
+                issue: LaunchIssue::RequiredUpdate(update),
+                opened: Instant::now(),
+            };
         }
     }
 

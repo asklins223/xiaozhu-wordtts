@@ -43,6 +43,7 @@ pub(crate) struct ExtensionSettings {
     decision: Option<ModelImportOutcome>,
     translation: Option<ModelImportOutcome>,
     model_revision: u64,
+    asr_poll_revision: u64,
 }
 
 impl ExtensionSettings {
@@ -164,12 +165,16 @@ impl Desktop {
         cx.notify();
     }
 
-    fn poll_asr_extension(&self, cx: &mut Context<Self>) {
+    fn poll_asr_extension(&mut self, cx: &mut Context<Self>) {
+        self.extension_settings.asr_poll_revision =
+            self.extension_settings.asr_poll_revision.wrapping_add(1);
+        let revision = self.extension_settings.asr_poll_revision;
         let background = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             background.timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |this, cx| {
-                if this.showing_extension_settings()
+                if this.extension_settings.asr_poll_revision == revision
+                    && this.showing_extension_settings()
                     && this
                         .extension_settings
                         .status

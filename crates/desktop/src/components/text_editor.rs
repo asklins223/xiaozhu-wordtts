@@ -68,7 +68,8 @@ impl TextEditor {
     }
 
     pub(crate) fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.insert_text(0..self.content.len(), text, cx);
+        let text = single_line_text(text);
+        self.insert_text(0..self.content.len(), &text, cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -134,6 +135,7 @@ impl TextEditor {
             SelectAll => {
                 self.selection_reversed = false;
                 self.selected_range = 0..self.content.len();
+                self.marked_range = None;
                 cx.notify();
             }
             Copy => self.copy_selection(cx),
@@ -196,6 +198,7 @@ impl TextEditor {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.marked_range = None;
         cx.notify();
     }
 
@@ -209,6 +212,7 @@ impl TextEditor {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.marked_range = None;
         cx.notify();
     }
 
@@ -390,6 +394,9 @@ impl EntityInputHandler for TextEditor {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let line = self.last_layout.as_ref()?;
+        if !self.matches_layout(&line.text) {
+            return None;
+        }
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(

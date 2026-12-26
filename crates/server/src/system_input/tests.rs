@@ -726,3 +726,34 @@ fn paper_plan_keeps_region_template_and_seven_audio_clips() -> Result<()> {
     assert_eq!(readback.grade_label, "七年级");
     Ok(())
 }
+
+#[test]
+fn browser_disconnected_detects_browser_close_and_transport_errors() {
+    for message in [
+        "浏览器已关闭，任务已停止",
+        "浏览器在处理 Runtime.evaluate 时断开",
+        "读取 Page.navigate 响应失败: Trying to work with closed connection",
+        "读取 DOM.getDocument 响应失败: Broken pipe (os error 32)",
+        "读取 Runtime.evaluate 响应失败: unexpected end of file",
+        "连接已断开",
+        "Runtime.evaluate：{\"code\":-32001,\"message\":\"Session with given id not found.\"}",
+        "浏览器进程在调试端口就绪前退出",
+    ] {
+        let error = anyhow::anyhow!(message);
+        assert!(
+            browser_disconnected(&error),
+            "应识别为浏览器断开错误：{message}"
+        );
+    }
+    for message in [
+        "页面控件尚未就绪或被遮挡（等待 5.0s）",
+        "表单填写后回读不一致：期望 \"foo\"，实际 \"bar\"",
+        "录入已停止",
+    ] {
+        let error = anyhow::anyhow!(message);
+        assert!(
+            !browser_disconnected(&error),
+            "不应把普通页面错误误判为断开：{message}"
+        );
+    }
+}

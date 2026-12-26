@@ -11,6 +11,8 @@ use crate::components::image_frame;
 
 type Key = (String, String);
 const MAX_REQUESTS: usize = 4;
+const MAX_CACHED_PORTRAITS: usize = 64;
+const PREFETCH_LIMIT: usize = 24;
 const RETRY_AFTER: Duration = Duration::from_secs(20);
 
 enum Portrait {
@@ -26,15 +28,38 @@ enum Portrait {
 #[derive(Default)]
 pub(super) struct Avatars {
     images: HashMap<Key, Portrait>,
+    lru: VecDeque<Key>,
     queue: VecDeque<(Key, Option<Uuid>)>,
     running: usize,
     generation: u64,
 }
 
 impl Avatars {
+    fn touch(&mut self, key: &Key) {
+        if let Some(index) = self.lru.iter().position(|item| item == key) {
+            self.lru.remove(index);
+        }
+        self.lru.push_back(key.clone());
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.lru.len() > MAX_CACHED_PORTRAITS {
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            if matches!(self.images.get(&oldest), Some(Portrait::Ready(_))) {
+                self.images.remove(&oldest);
+            }
+        }
+    }
+
     fn request(&mut self, key: Key, job: Option<Uuid>, urgent: bool) -> Option<Arc<RenderImage>> {
+        if let Some(Portrait::Ready(image)) = self.images.get(&key) {
+            let image = image.clone();
+            self.touch(&key);
+            return Some(image);
+        }
         match self.images.get(&key) {
-            Some(Portrait::Ready(image)) => return Some(image.clone()),
             Some(Portrait::Loading) => return None,
             Some(Portrait::Failed { since, .. }) if since.elapsed() < RETRY_AFTER => return None,
             Some(Portrait::Queued) => {
@@ -69,8 +94,9 @@ impl Avatars {
     fn complete(&mut self, key: Key, generation: u64, image: Option<Arc<RenderImage>>) {
         self.running = self.running.saturating_sub(1);
         if generation == self.generation {
+            let ready = image.is_some();
             self.images.insert(
-                key,
+                key.clone(),
                 image.map_or_else(
                     || Portrait::Failed {
                         since: Instant::now(),
@@ -79,6 +105,10 @@ impl Avatars {
                     Portrait::Ready,
                 ),
             );
+            if ready {
+                self.touch(&key);
+                self.evict_overflow();
+            }
         }
     }
 
@@ -114,6 +144,7 @@ impl Avatars {
     pub(super) fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.images.clear();
+        self.lru.clear();
         self.queue.clear();
     }
 
@@ -146,7 +177,7 @@ impl Desktop {
         for key in selected {
             self.voice_ui.avatars.request(key, None, true);
         }
-        // 启动时只取当前音色需要的头像；整目录的预取等用户打开音色面板再做。
+        // 启动时只取当前音色需要的头像；打开音色面板时只预取首屏附近，其余滚动时按需加载。
         if all {
             let keys = self
                 .catalog
@@ -158,6 +189,7 @@ impl Desktop {
                         .as_ref()
                         .map(|url| (voice.id.clone(), url.clone()))
                 })
+                .take(PREFETCH_LIMIT)
                 .collect::<Vec<_>>();
             for key in keys {
                 self.voice_ui.avatars.request(key, None, false);

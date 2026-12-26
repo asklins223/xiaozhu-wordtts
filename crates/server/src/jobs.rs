@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use sha2::Digest;
 use uuid::Uuid;
 use wordtts_protocol::{
@@ -12,17 +13,71 @@ use wordtts_protocol::{
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::speech::composite;
-use crate::store::{Store, private_file};
+use crate::store::{FileRevision, Store, file_revision, private_file};
 use crate::{error::ServiceError, speech};
 
 mod reuse;
 
-static LIVE_PROGRESS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<(Uuid, u64), (f64, String)>>,
-> = std::sync::OnceLock::new();
+const MAX_EXPORT_CACHE_ENTRIES: usize = 64;
 
-fn live_map() -> &'static std::sync::Mutex<std::collections::HashMap<(Uuid, u64), (f64, String)>> {
-    LIVE_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+#[derive(Clone, Eq, PartialEq)]
+struct ExportValidation {
+    zip_revision: FileRevision,
+    clips: Vec<(u32, FileRevision, String)>,
+}
+
+struct ExportCache {
+    tick: u64,
+    entries: HashMap<(Uuid, u64), (u64, ExportValidation)>,
+}
+
+static EXPORT_CACHE: OnceLock<Mutex<ExportCache>> = OnceLock::new();
+
+fn export_cache() -> &'static Mutex<ExportCache> {
+    EXPORT_CACHE.get_or_init(|| {
+        Mutex::new(ExportCache {
+            tick: 0,
+            entries: HashMap::new(),
+        })
+    })
+}
+
+pub(crate) fn clear_export_cache(id: Uuid) {
+    if let Ok(mut cache) = export_cache().lock() {
+        cache.entries.retain(|(job, _), _| *job != id);
+    }
+}
+
+fn cache_export_validation(id: Uuid, generation: u64, validation: ExportValidation) {
+    if let Ok(mut cache) = export_cache().lock() {
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        if cache.entries.len() >= MAX_EXPORT_CACHE_ENTRIES
+            && !cache.entries.contains_key(&(id, generation))
+            && let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(key, _)| *key)
+        {
+            cache.entries.remove(&oldest);
+        }
+        cache.entries.insert((id, generation), (tick, validation));
+    }
+}
+
+static LIVE_PROGRESS: OnceLock<Mutex<HashMap<(Uuid, u64), (f64, String)>>> = OnceLock::new();
+
+fn live_map() -> &'static Mutex<HashMap<(Uuid, u64), (f64, String)>> {
+    LIVE_PROGRESS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct LiveProgressGuard(Uuid);
+
+impl Drop for LiveProgressGuard {
+    fn drop(&mut self) {
+        clear_live_progress(self.0);
+    }
 }
 
 pub(crate) fn set_live_progress(id: Uuid, generation: u64, processed: f64, phase: String) {
@@ -408,6 +463,7 @@ fn planned_works(
 }
 
 fn generate_clips(store: &Store, job: &Job) -> Result<()> {
+    let _live = LiveProgressGuard(job.id);
     let directory = store.generation_dir(job);
     fs::create_dir_all(&directory)?;
     let overall_total = job
@@ -505,17 +561,31 @@ fn generate_clips(store: &Store, job: &Job) -> Result<()> {
         latest.generation_paused = false;
         Ok(())
     })?;
-    if job.generation > 1 {
-        let previous = store
-            .job_dir(job.id)
-            .join(format!("audio-{}", job.generation - 1));
-        let _ = fs::remove_dir_all(previous);
-    }
+    cleanup_stale_generations(store, job.id, job.generation);
     clear_live_progress(job.id);
     if let Ok(latest) = store.read(job.id) {
         crate::collection::capture(store, &latest);
     }
     Ok(())
+}
+
+fn cleanup_stale_generations(store: &Store, job_id: Uuid, current: u64) {
+    let Ok(entries) = fs::read_dir(store.job_dir(job_id)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(generation) = name
+            .to_string_lossy()
+            .strip_prefix("audio-")
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if generation != current && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 pub(crate) fn cut_work(
@@ -698,36 +768,78 @@ pub(super) fn verify_delivery(
     Ok(verified)
 }
 
-pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
-    ensure!(
-        matches!(job.stage, Stage::Ready | Stage::Accepted),
-        "音频通过核验后可以导出"
-    );
+pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf, ServiceError> {
+    if !matches!(job.stage, Stage::Ready | Stage::Accepted) {
+        return Err(ServiceError::conflict("音频通过核验后可以导出"));
+    }
     let directory = store.generation_dir(job);
     let destination = directory.join("交付音频.zip");
     let clips = job
         .audio
         .iter()
         .map(|clip| (clip.segment_id, clip))
-        .collect::<std::collections::HashMap<_, _>>();
-    let included = job
+        .collect::<HashMap<_, _>>();
+    let included: Vec<_> = job
         .manuscript
         .segments
         .iter()
-        .filter(|segment| segment.included);
+        .filter(|segment| segment.included)
+        .collect();
     if destination.is_file() {
-        for segment in included {
-            let clip = clips.get(&segment.id).context("导出缺少已验收片段")?;
-            ensure!(
-                clip_valid(store, job, clip),
-                "导出音频缺失或已改变，请重新验收"
+        let zip_revision = file_revision(&destination);
+        let mut current = Vec::with_capacity(included.len());
+        for segment in &included {
+            let clip = clips
+                .get(&segment.id)
+                .ok_or_else(|| ServiceError::conflict("导出缺少已验收片段"))?;
+            let expected = clip
+                .sha256
+                .as_deref()
+                .ok_or_else(|| ServiceError::conflict("导出音频缺失或已改变，请重新验收"))?;
+            let revision = file_revision(&store.clip_path(job, segment.id))
+                .filter(|rev| rev.bytes == clip.bytes)
+                .ok_or_else(|| ServiceError::conflict("导出音频缺失或已改变，请重新验收"))?;
+            current.push((segment.id, revision, expected.to_owned()));
+        }
+        if let Some(zip_revision) = zip_revision
+            && let Ok(mut guard) = export_cache().lock()
+        {
+            let cache = &mut *guard;
+            if let Some((tick, entry)) = cache.entries.get_mut(&(job.id, job.generation))
+                && entry.zip_revision == zip_revision
+                && entry.clips == current
+            {
+                cache.tick = cache.tick.wrapping_add(1);
+                *tick = cache.tick;
+                return Ok(destination);
+            }
+        }
+        for segment in &included {
+            let clip = clips[&segment.id];
+            if !clip_valid(store, job, clip) {
+                if let Ok(mut cache) = export_cache().lock() {
+                    cache.entries.remove(&(job.id, job.generation));
+                }
+                return Err(ServiceError::conflict("导出音频缺失或已改变，请重新验收"));
+            }
+        }
+        if let Some(zip_revision) = zip_revision {
+            cache_export_validation(
+                job.id,
+                job.generation,
+                ExportValidation {
+                    zip_revision,
+                    clips: current,
+                },
             );
         }
         return Ok(destination);
     }
     let staged = directory.join(format!(".{}.zip.part", Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        let mut zip = ZipWriter::new(BufWriter::new(private_file(&staged)?));
+    let result = (|| -> Result<Vec<(u32, FileRevision, String)>, ServiceError> {
+        let mut zip = ZipWriter::new(BufWriter::new(
+            private_file(&staged).map_err(ServiceError::internal)?,
+        ));
         let raw = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         let mut lines = String::new();
         let mut checksums = String::new();
@@ -735,7 +847,8 @@ pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
         let mut excluded_count = 0usize;
         let mut names = HashSet::new();
         let mut buffer = vec![0_u8; 64 * 1024];
-        for segment in included {
+        let mut verified = Vec::with_capacity(included.len());
+        for segment in &included {
             let stem: String = segment
                 .filename_stem
                 .as_deref()
@@ -765,32 +878,50 @@ pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
                 name = format!("{stem}-{suffix}");
             }
             let export_name = format!("音频/{name}.mp3");
-            zip.start_file(&export_name, raw)?;
-            let clip = clips.get(&segment.id).context("导出缺少已验收片段")?;
+            zip.start_file(&export_name, raw)
+                .map_err(ServiceError::internal)?;
+            let clip = clips
+                .get(&segment.id)
+                .ok_or_else(|| ServiceError::conflict("导出缺少已验收片段"))?;
+            let clip_path = store.clip_path(job, segment.id);
+            let revision = file_revision(&clip_path)
+                .filter(|rev| rev.bytes == clip.bytes)
+                .ok_or_else(|| ServiceError::conflict("导出音频缺失或已改变，请重新验收"))?;
             // 复制、计长和校验一次读完，避免每个 MP3 读两遍。
-            let mut source = BufReader::new(File::open(store.clip_path(job, segment.id))?);
+            let mut source = BufReader::new(File::open(&clip_path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    ServiceError::conflict("导出音频缺失或已改变，请重新验收")
+                } else {
+                    ServiceError::internal(error)
+                }
+            })?);
             let mut digest = sha2::Sha256::new();
             let mut copied = 0_u64;
             loop {
-                let count = source.read(&mut buffer)?;
+                let count = source.read(&mut buffer).map_err(ServiceError::internal)?;
                 if count == 0 {
                     break;
                 }
                 copied += count as u64;
-                ensure!(copied <= clip.bytes, "导出音频不完整");
+                if copied > clip.bytes {
+                    return Err(ServiceError::conflict("导出音频不完整"));
+                }
                 digest.update(&buffer[..count]);
-                zip.write_all(&buffer[..count])?;
+                zip.write_all(&buffer[..count])
+                    .map_err(ServiceError::internal)?;
             }
-            ensure!(copied == clip.bytes, "导出音频不完整");
+            if copied != clip.bytes {
+                return Err(ServiceError::conflict("导出音频不完整"));
+            }
             let actual = digest
                 .finalize()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
-            ensure!(
-                clip.sha256.as_deref() == Some(actual.as_str()),
-                "导出音频校验失败"
-            );
+            if clip.sha256.as_deref() != Some(actual.as_str()) {
+                return Err(ServiceError::conflict("导出音频校验失败"));
+            }
+            verified.push((segment.id, revision, actual.clone()));
             checksums.push_str(&format!("{actual}  {export_name}\n"));
             lines.push_str(&format!(
                 "{export_name} · {}\n{}\n\n",
@@ -809,25 +940,48 @@ pub fn export_archive(store: &Store, job: &Job) -> Result<PathBuf> {
                 segment.location, segment.text
             ));
         }
-        zip.start_file("朗读清单.txt", raw)?;
-        zip.write_all(lines.as_bytes())?;
+        zip.start_file("朗读清单.txt", raw)
+            .map_err(ServiceError::internal)?;
+        zip.write_all(lines.as_bytes())
+            .map_err(ServiceError::internal)?;
         if excluded_count > 0 {
-            zip.start_file("未交付清单.txt", raw)?;
-            zip.write_all(format!("未交付 {excluded_count} 段\n\n{excluded}").as_bytes())?;
+            zip.start_file("未交付清单.txt", raw)
+                .map_err(ServiceError::internal)?;
+            zip.write_all(format!("未交付 {excluded_count} 段\n\n{excluded}").as_bytes())
+                .map_err(ServiceError::internal)?;
         }
-        zip.start_file("SHA256SUMS.txt", raw)?;
-        zip.write_all(checksums.as_bytes())?;
-        let mut target = zip.finish()?;
-        target.flush()?;
-        target.get_ref().sync_all()?;
-        fs::rename(&staged, &destination)?;
-        Ok(())
+        zip.start_file("SHA256SUMS.txt", raw)
+            .map_err(ServiceError::internal)?;
+        zip.write_all(checksums.as_bytes())
+            .map_err(ServiceError::internal)?;
+        let mut target = zip.finish().map_err(ServiceError::internal)?;
+        target.flush().map_err(ServiceError::internal)?;
+        target
+            .get_ref()
+            .sync_all()
+            .map_err(ServiceError::internal)?;
+        fs::rename(&staged, &destination).map_err(ServiceError::internal)?;
+        Ok(verified)
     })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(staged);
-        return Err(error);
+    match result {
+        Ok(verified) => {
+            if let Some(zip_revision) = file_revision(&destination) {
+                cache_export_validation(
+                    job.id,
+                    job.generation,
+                    ExportValidation {
+                        zip_revision,
+                        clips: verified,
+                    },
+                );
+            }
+            Ok(destination)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(staged);
+            Err(error)
+        }
     }
-    Ok(destination)
 }
 
 #[cfg(test)]
@@ -844,5 +998,93 @@ mod tests {
         clear_live_progress(id);
         assert_eq!(live_progress(id, 1), None);
         assert_eq!(live_progress(id, 2), None);
+    }
+
+    #[test]
+    fn cleanup_stale_generations_removes_all_non_current_audio_dirs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        let id = Uuid::now_v7();
+        let job_dir = store.job_dir(id);
+        for generation in [1_u64, 2, 3, 4] {
+            fs::create_dir_all(job_dir.join(format!("audio-{generation}")))?;
+        }
+        cleanup_stale_generations(&store, id, 4);
+        assert!(!job_dir.join("audio-1").exists());
+        assert!(!job_dir.join("audio-2").exists());
+        assert!(!job_dir.join("audio-3").exists());
+        assert!(job_dir.join("audio-4").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn export_archive_caches_validation_and_returns_conflict_on_corruption() -> Result<()> {
+        use wordtts_protocol::{
+            AudioClip, AudioFormat, ClipOrigin, Language, Manuscript, Segment, SegmentKind,
+            SourceFormat,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        let clip_bytes = b"fake-mp3-payload".to_vec();
+        let mut job = Job {
+            id: Uuid::now_v7(),
+            created_at: crate::store::now(),
+            version: 1,
+            stage: Stage::Ready,
+            archived: false,
+            manuscript: Manuscript {
+                filename: "a.docx".into(),
+                title: "A".into(),
+                format: SourceFormat::Docx,
+                segments: vec![Segment {
+                    id: 1,
+                    location: "p1".into(),
+                    text: "Hello world".into(),
+                    language: Language::English,
+                    kind: SegmentKind::Text,
+                    included: true,
+                    filename_stem: None,
+                    voice_role: None,
+                    script: Vec::new(),
+                }],
+                review: None,
+            },
+            settings: Default::default(),
+            voice_snapshot: Vec::new(),
+            generation: 1,
+            generation_paused: false,
+            generation_stopped: false,
+            approval: None,
+            audio: Vec::new(),
+            error: None,
+        };
+        store.create(&job, Vec::new(), None, None)?;
+        fs::create_dir_all(store.generation_dir(&job))?;
+        let clip_path = store.clip_path(&job, 1);
+        fs::write(&clip_path, &clip_bytes)?;
+        let hash = speech::sha256_file(&clip_path)?;
+        job.audio.push(AudioClip {
+            origin: ClipOrigin::Synthesized,
+            segment_id: 1,
+            duration_ms: 1000,
+            bytes: clip_bytes.len() as u64,
+            peaks: Vec::new(),
+            format: AudioFormat::Mp3,
+            sha256: Some(hash),
+            voices: Vec::new(),
+        });
+
+        let archive = export_archive(&store, &job)?;
+        assert!(archive.is_file());
+        assert_eq!(export_archive(&store, &job)?, archive);
+
+        let mut damaged = clip_bytes.clone();
+        damaged[0] ^= 0xff;
+        fs::write(&clip_path, &damaged)?;
+        let err = export_archive(&store, &job).unwrap_err();
+        assert!(matches!(err.kind, crate::error::ErrorKind::Conflict));
+        clear_export_cache(job.id);
+        Ok(())
     }
 }

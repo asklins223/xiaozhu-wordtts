@@ -48,7 +48,7 @@ fn imports_existing_audio_and_saves_mp3_without_review() -> Result<()> {
     fs::write(&clip_path, &damaged)?;
     assert_eq!(
         server.get(&format!("/jobs/{}/export", job.id))?.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::CONFLICT
     );
     assert_eq!(
         server

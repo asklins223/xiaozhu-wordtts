@@ -76,15 +76,24 @@ pub fn audio_supported(path: &Path) -> bool {
 }
 
 pub fn collect_audio_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    const MAX_DEPTH: usize = 16;
     let mut files = Vec::new();
     for path in paths {
         if path.is_dir() {
-            collect_audio_directory(path, &mut files)?;
+            collect_audio_directory(path, 0, MAX_DEPTH, &mut files)?;
         } else if audio_supported(path) {
             files.push(path.clone());
         }
+        anyhow::ensure!(
+            files.len() <= MAX_RECORDING_FILES,
+            "音频文件数量超过 {MAX_RECORDING_FILES} 个"
+        );
     }
-    files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    files.sort_by(|left, right| {
+        left.file_name()
+            .cmp(&right.file_name())
+            .then(left.cmp(right))
+    });
     files.dedup();
     anyhow::ensure!(!files.is_empty(), "请选择音频文件、文件夹或音频 ZIP");
     anyhow::ensure!(
@@ -94,13 +103,35 @@ pub fn collect_audio_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn collect_audio_directory(directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(directory).context("无法读取音频文件夹")? {
-        let entry = entry?;
+fn collect_audio_directory(
+    directory: &Path,
+    depth: usize,
+    max_depth: usize,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if depth > max_depth || files.len() > MAX_RECORDING_FILES {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if depth == 0 => {
+            return Err(error).context("无法读取音频文件夹");
+        }
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        if files.len() > MAX_RECORDING_FILES {
+            return Ok(());
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
         let path = entry.path();
-        let file_type = entry.file_type()?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if file_type.is_dir() {
-            collect_audio_directory(&path, files)?;
+            collect_audio_directory(&path, depth + 1, max_depth, files)?;
         } else if file_type.is_file() && audio_supported(&path) {
             files.push(path);
         }

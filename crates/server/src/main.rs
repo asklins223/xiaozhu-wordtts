@@ -35,11 +35,10 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 use wordtts_protocol::{
     API_VERSION, ApiError, AudioFormat, AutomationAssessment, AutomationModelKind, CatalogSync,
-    ENDPOINT_FILE, Endpoint, GenerateRequest, Health, Job, JobPage, JobProgress,
-    MAX_AUTOMATION_MODEL_BYTES, MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog,
-    ReconcileRequest, RecordingImport, ReviewImageFormat, ReviewLayout, Stage, SystemInputRequest,
-    SystemInputState, TextbookCatalog, VersionRequest, Voice, VoiceAssetKind, VoiceSettings,
-    data_dir, xunfei_common_id,
+    ENDPOINT_FILE, Endpoint, GenerateRequest, Health, Job, JobPage, MAX_AUTOMATION_MODEL_BYTES,
+    MAX_UPLOAD_BYTES, PaperOptions, PaperTemplateCatalog, ReconcileRequest, RecordingImport,
+    ReviewImageFormat, ReviewLayout, Stage, SystemInputRequest, SystemInputState, TextbookCatalog,
+    VersionRequest, Voice, VoiceAssetKind, VoiceSettings, data_dir, xunfei_common_id,
 };
 
 use error::{ErrorKind, ServiceError};
@@ -80,7 +79,9 @@ fn main() -> Result<()> {
             .get(2)
             .map(PathBuf::from)
             .context("用法：wordtts-server --import-legacy <旧版任务目录>")?;
-        let id = legacy::import_session(&session, &data_dir()?)?;
+        let root = data_dir()?;
+        let _owner = lock_data_dir(&root)?;
+        let id = legacy::import_session(&session, &root)?;
         println!("{id}");
         return Ok(());
     }
@@ -144,6 +145,9 @@ async fn serve(root: PathBuf) -> Result<()> {
             fs::remove_dir_all(leftover.path())?;
         }
     }
+
+    collection::cleanup_stale(&root);
+    audio_import::recognition::model::cleanup_stale_downloads(&root);
 
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -270,7 +274,7 @@ async fn serve(root: PathBuf) -> Result<()> {
     let app = mcp.with_state(state.clone()).nest("/api/v1", routes);
     let result = tokio::select! {
         result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown(state.recordings, shutdown_signal)) =>
+            .with_graceful_shutdown(shutdown(state.store, state.recordings, shutdown_signal)) =>
         {
             result.context("后端连接中断")
         }
@@ -302,11 +306,13 @@ async fn shutdown_deadline(signal: tokio::sync::oneshot::Receiver<()>) {
 }
 
 async fn shutdown(
+    store: Arc<Store>,
     recordings: Arc<audio_import::Recordings>,
     signal: tokio::sync::oneshot::Sender<()>,
 ) {
     wait_for_shutdown().await;
     let _ = signal.send(());
+    store.begin_shutdown();
     recordings.stop();
     speech::login::stop_waiting();
 }
@@ -352,8 +358,8 @@ async fn voices(State(state): State<StateData>) -> Json<Vec<Voice>> {
 
 async fn voice_catalog_status(
     State(state): State<StateData>,
-) -> Json<wordtts_protocol::VoiceCatalogStatus> {
-    Json(speech::voice_catalog_status(&state.store.root))
+) -> ApiResult<Json<wordtts_protocol::VoiceCatalogStatus>> {
+    blocking(move || Ok(Json(speech::voice_catalog_status(&state.store.root)))).await
 }
 
 async fn refresh_voices(State(state): State<StateData>) -> ApiResult<Json<Vec<Voice>>> {
@@ -435,11 +441,17 @@ async fn extensions_install_asr(
     State(state): State<StateData>,
 ) -> ApiResult<Json<wordtts_protocol::ExtensionsStatus>> {
     blocking(move || {
-        extensions::install_asr(&state.store)
-            .map_err(|error| ServiceError::internal(error.to_string()))?;
+        extensions::install_asr(&state.store).map_err(ServiceError::internal)?;
         Ok(Json(extensions::status(&state.store)))
     })
     .await
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
 }
 
 async fn extensions_import_automation_model(
@@ -447,10 +459,21 @@ async fn extensions_import_automation_model(
     Path(slot): Path<AutomationModelKind>,
     request: Request,
 ) -> ApiResult<Json<wordtts_protocol::ExtensionsStatus>> {
+    if content_length(request.headers())
+        .is_some_and(|length| length > MAX_AUTOMATION_MODEL_BYTES as u64)
+    {
+        return Err(ServiceError::upload_limit("模型文件超出大小限制"));
+    }
+    let permit = state
+        .store
+        .model_import_slot
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ServiceError::conflict("正在导入另一份模型文件"))?;
     let directory = automation::model::staging_dir(&state.store.root);
     tokio::fs::create_dir_all(&directory)
         .await
-        .map_err(|error| ServiceError::internal(error.to_string()))?;
+        .map_err(ServiceError::internal)?;
     // 上次进程中断可能留下未完成的整份上传，一小时前的临时文件可以安全清理。
     clean_stale_model_uploads(&directory).await;
     let staged = tempfile::Builder::new()
@@ -461,6 +484,7 @@ async fn extensions_import_automation_model(
         .into_temp_path();
     receive_model(request, &staged).await?;
     blocking(move || {
+        let _permit = permit;
         automation::model::install(&state.store.root, slot, staged)?;
         Ok(Json(extensions::status(&state.store)))
     })
@@ -490,33 +514,34 @@ async fn clean_stale_model_uploads(directory: &std::path::Path) {
 }
 
 async fn receive_model(request: Request, staged: &std::path::Path) -> Result<(), ServiceError> {
-    let mut file = tokio::fs::File::create(staged)
-        .await
-        .map_err(|error| ServiceError::internal(error.to_string()))?;
-    let mut stream = request.into_body().into_data_stream();
-    let mut received = 0_u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| ServiceError::invalid("模型文件读取中断"))?;
-        received += chunk.len() as u64;
-        if received > MAX_AUTOMATION_MODEL_BYTES as u64 {
-            return Err(ServiceError::invalid("模型文件超出大小限制"));
-        }
-        file.write_all(&chunk)
+    tokio::time::timeout(Duration::from_secs(900), async {
+        let mut file = tokio::fs::File::create(staged)
             .await
-            .map_err(|error| ServiceError::internal(error.to_string()))?;
-    }
-    file.sync_all()
-        .await
-        .map_err(|error| ServiceError::internal(error.to_string()))?;
-    Ok(())
+            .map_err(ServiceError::internal)?;
+        let mut stream = request.into_body().into_data_stream();
+        let mut received = 0_u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| ServiceError::invalid("模型文件读取中断"))?;
+            received += chunk.len() as u64;
+            if received > MAX_AUTOMATION_MODEL_BYTES as u64 {
+                return Err(ServiceError::upload_limit("模型文件超出大小限制"));
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(ServiceError::internal)?;
+        }
+        file.sync_all().await.map_err(ServiceError::internal)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| ServiceError::invalid("模型文件上传超时"))?
 }
 
 async fn extensions_clear_voice_cache(
     State(state): State<StateData>,
 ) -> ApiResult<Json<wordtts_protocol::ExtensionsStatus>> {
     blocking(move || {
-        extensions::clear_voice_cache(&state.store)
-            .map_err(|error| ServiceError::internal(error.to_string()))?;
+        extensions::clear_voice_cache(&state.store).map_err(ServiceError::internal)?;
         Ok(Json(extensions::status(&state.store)))
     })
     .await
@@ -528,7 +553,7 @@ async fn collection_status(
     blocking(move || {
         collection::status(&state.store)
             .map(Json)
-            .map_err(|error| ServiceError::internal(error.to_string()))
+            .map_err(ServiceError::internal)
     })
     .await
 }
@@ -543,29 +568,15 @@ async fn collection_export(
     Query(options): Query<ExportOptions>,
     State(state): State<StateData>,
 ) -> ApiResult<Json<wordtts_protocol::CollectionExport>> {
-    blocking(move || {
-        collection::export(&state.store, options.full)
-            .map(Json)
-            .map_err(|error| ServiceError::internal(error.to_string()))
-    })
-    .await
+    blocking(move || collection::export(&state.store, options.full).map(Json)).await
 }
 
 async fn collection_download(
     State(state): State<StateData>,
     Path(id): Path<String>,
-) -> ApiResult<([(axum::http::header::HeaderName, &'static str); 1], Vec<u8>)> {
-    blocking(move || {
-        let path = collection::export_path(&state.store, &id)
-            .map_err(|error| ServiceError::internal(error.to_string()))?;
-        let bytes = std::fs::read(path)
-            .map_err(|error| ServiceError::internal(format!("读取数据包失败：{error}")))?;
-        Ok((
-            [(axum::http::header::CONTENT_TYPE, "application/zip")],
-            bytes,
-        ))
-    })
-    .await
+) -> ApiResult<Response> {
+    let path = blocking(move || collection::export_path(&state.store, &id)).await?;
+    send_file(path, "application/zip").await
 }
 
 #[derive(Deserialize)]
@@ -664,10 +675,7 @@ async fn automation_assessment(
     .await
 }
 
-async fn progress(
-    State(state): State<StateData>,
-    Path(id): Path<Uuid>,
-) -> ApiResult<Json<JobProgress>> {
+async fn progress(State(state): State<StateData>, Path(id): Path<Uuid>) -> ApiResult<Response> {
     let (mut progress, generation) = state.store.status(id)?;
     if progress.stage == wordtts_protocol::Stage::Generating {
         progress.speech_login = speech::login::status(id);
@@ -676,7 +684,11 @@ async fn progress(
             progress.phase = Some(phase);
         }
     }
-    Ok(Json(progress))
+    let mut response = Json(progress).into_response();
+    response
+        .headers_mut()
+        .insert("x-wordtts-generation", HeaderValue::from(generation));
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -690,6 +702,20 @@ struct Upload(PathBuf);
 impl Drop for Upload {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct DocumentPhaseGuard {
+    phase: Arc<RwLock<Option<(Uuid, wordtts_protocol::DocumentPhase)>>>,
+    token: Uuid,
+}
+
+impl Drop for DocumentPhaseGuard {
+    fn drop(&mut self) {
+        let mut slot = self.phase.write().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some_and(|(current, _)| current == self.token) {
+            *slot = None;
+        }
     }
 }
 
@@ -708,12 +734,7 @@ async fn import(
     }
     let format = source::format(&filename)
         .ok_or_else(|| ServiceError::invalid("请选择 DOCX 或 XLSX 文档"))?;
-    if headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|length| length > MAX_UPLOAD_BYTES)
-    {
+    if content_length(&headers).is_some_and(|length| length > MAX_UPLOAD_BYTES) {
         return Err(ServiceError::too_large());
     }
     let permit = state
@@ -722,6 +743,10 @@ async fn import(
         .try_acquire_owned()
         .map_err(|_| ServiceError::conflict("正在导入另一份文档"))?;
     let token = query.import_id.unwrap_or_else(Uuid::new_v4);
+    let phase_guard = DocumentPhaseGuard {
+        phase: state.document_phase.clone(),
+        token,
+    };
     let meter = state.document_phase.clone();
     let mut tick = Instant::now();
     let mut last = None;
@@ -763,6 +788,7 @@ async fn import(
 
     blocking(move || {
         let _permit = permit;
+        let _phase_guard = phase_guard;
         let document = source::parse_with_progress(&upload.0, filename, format, &mut report)
             .map_err(|error| ServiceError::invalid(error.to_string()))?;
         report(wordtts_protocol::DocumentPhase::Saving);
@@ -791,7 +817,6 @@ async fn import(
         )?;
         collection::capture(&state.store, &job);
         eprintln!("文稿导入 {token} Saving {}ms", saving.elapsed().as_millis());
-        *state.document_phase.write().unwrap() = None;
         Ok((StatusCode::CREATED, job_response(job)))
     })
     .await
@@ -854,16 +879,14 @@ async fn import_audio(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<(StatusCode, Json<RecordingImport>)> {
-    let content_length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|length| length.to_str().ok())
-        .and_then(|length| length.parse::<u64>().ok());
+    let content_length = content_length(&headers);
     if content_length.is_some_and(|length| length > wordtts_protocol::MAX_RECORDING_TOTAL_BYTES) {
         return Err(ServiceError::upload_limit("音频压缩包超过 4 GB"));
     }
     let store = state.store.clone();
     let expected_version = query.expected_version;
     blocking(move || {
+        let _automation = automation::workflow::manual(&store, id)?;
         let job = store.read(id)?;
         if job.version != expected_version {
             return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
@@ -878,6 +901,7 @@ async fn import_audio(
         .map_err(|_| ServiceError::conflict("已有任务正在导入"))?;
     let upload = receive_audio_archive(&state.store, body, content_length).await?;
     blocking(move || {
+        let _automation = automation::workflow::manual(&state.store, id)?;
         let mut job = state.store.read(id)?;
         if job.version != query.expected_version {
             return Err(ServiceError::conflict("任务已更新，请刷新后继续"));
@@ -892,6 +916,7 @@ async fn import_audio(
         }
         let batch = state.recordings.start(&state.store, &job)?;
         let progress = batch.progress();
+        drop(_automation);
         tokio::task::spawn_blocking(move || {
             let _permit = import_permit;
             batch.analyze(&state.store, &job, &upload.0);
@@ -905,14 +930,14 @@ async fn audio_import_progress(
     State(state): State<StateData>,
     Path((id, batch)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<RecordingImport>> {
-    Ok(Json(state.recordings.find(id, batch)?.progress()))
+    blocking(move || Ok(Json(state.recordings.find(id, batch)?.progress()))).await
 }
 
 async fn close_audio_import(
     State(state): State<StateData>,
     Path((id, batch)): Path<(Uuid, Uuid)>,
 ) -> StatusCode {
-    state.recordings.close(id, batch);
+    let _ = tokio::task::spawn_blocking(move || state.recordings.close(id, batch)).await;
     StatusCode::NO_CONTENT
 }
 
@@ -1345,7 +1370,7 @@ async fn export(
         if !matches!(job.stage, Stage::Ready | Stage::Accepted) {
             return Err(ServiceError::conflict("音频通过核验后可以导出"));
         }
-        jobs::export_archive(&state.store, &job).map_err(ServiceError::internal)
+        jobs::export_archive(&state.store, &job)
     })
     .await?;
     send_file_slice(path, "application/zip", 0, slice).await

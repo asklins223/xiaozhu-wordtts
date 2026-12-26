@@ -621,7 +621,9 @@ impl Desktop {
                 cx,
                 move |this, _, cx| {
                     let picker = &mut this.workflow.review;
-                    let row = &mut picker.rows[index];
+                    let Some(row) = picker.rows.get_mut(index) else {
+                        return;
+                    };
                     if row.option.is_some() {
                         row.checked = !row.checked;
                         row.explicit = true;
@@ -710,7 +712,7 @@ impl Desktop {
                 (item.label.clone(), voice.cloned())
             })
             .collect::<Vec<_>>();
-        let current = picker.rows[index].option;
+        let current = picker.rows.get(index)?.option;
         let enabled = !picker.applying;
         let scroll = picker.options_scroll.clone();
         let choices: Vec<_> = candidates
@@ -731,7 +733,10 @@ impl Desktop {
                     cx,
                     move |this, _, cx| {
                         let picker = &mut this.workflow.review;
-                        picker.rows[index] = Selection {
+                        let Some(slot) = picker.rows.get_mut(index) else {
+                            return;
+                        };
+                        *slot = Selection {
                             option: Some(choice),
                             checked: true,
                             explicit: true,

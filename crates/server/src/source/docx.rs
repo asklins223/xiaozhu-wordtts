@@ -445,7 +445,11 @@ fn numbering_number(
         .or_else(|| model.starts.get(&(abstract_id.clone(), level)).copied())
         .unwrap_or(1);
     let key = (num_id.to_owned(), level);
-    let value = *counters.entry(key.clone()).or_insert(start - 1) + 1;
+    let entry = counters
+        .entry(key)
+        .or_insert_with(|| start.saturating_sub(1));
+    *entry = entry.saturating_add(1);
+    let value = *entry;
     // 进入更高层级后，较低层级通常会重新从起点计数。
     counters.retain(|(id, other), _| !(id == num_id && *other > level));
     u16::try_from(value).ok()
@@ -781,14 +785,108 @@ mod tests {
 
     use super::*;
 
-    fn write_docx(document_xml: &str) -> Result<tempfile::NamedTempFile> {
+    fn write_docx_with_numbering(
+        document_xml: &str,
+        numbering_xml: Option<&str>,
+    ) -> Result<tempfile::NamedTempFile> {
         let file = tempfile::NamedTempFile::new()?;
         let mut zip = zip::ZipWriter::new(file.reopen()?);
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("word/document.xml", options)?;
         zip.write_all(document_xml.as_bytes())?;
+        if let Some(numbering_xml) = numbering_xml {
+            zip.start_file("word/numbering.xml", options)?;
+            zip.write_all(numbering_xml.as_bytes())?;
+        }
         zip.finish()?;
         Ok(file)
+    }
+
+    fn write_docx(document_xml: &str) -> Result<tempfile::NamedTempFile> {
+        write_docx_with_numbering(document_xml, None)
+    }
+
+    #[test]
+    fn numbering_increments_consecutively_and_resets_lower_levels() -> Result<()> {
+        let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+    </w:lvl>
+    <w:lvl w:ilvl="1">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="-9223372036854775808"/>
+      <w:numFmt w:val="decimal"/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1">
+    <w:abstractNumId w:val="0"/>
+  </w:num>
+  <w:num w:numId="2">
+    <w:abstractNumId w:val="1"/>
+  </w:num>
+</w:numbering>"#;
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>First</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>Second</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>Third</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>Sub one</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>Sub two</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>Fourth</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>Sub reset</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr>
+      <w:r><w:t>Extreme start</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let file = write_docx_with_numbering(document_xml, Some(numbering_xml))?;
+        let docx = read(file.path())?;
+        let numbers: Vec<_> = docx.paragraphs.iter().map(|p| p.numbering_number).collect();
+        assert_eq!(
+            numbers,
+            [
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(1),
+                None,
+            ]
+        );
+        Ok(())
     }
 
     #[test]

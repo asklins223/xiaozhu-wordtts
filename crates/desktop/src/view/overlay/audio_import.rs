@@ -76,7 +76,12 @@ impl Desktop {
         };
         let track = match reading {
             Some((done, total, _)) => progress_track(done as f32 / total as f32, palette),
-            None => indeterminate_track(started, self.appearance.reduced_motion, palette, window),
+            None => indeterminate_track(
+                started,
+                self.appearance.reduced_motion || cx.reduce_motion(),
+                palette,
+                window,
+            ),
         };
         let footer = can_cancel.then(|| {
             self.control(
@@ -393,7 +398,9 @@ fn indeterminate_track(
     if reduced_motion {
         return progress_track(0., palette);
     }
-    window.request_animation_frame();
+    if window.is_window_active() {
+        window.request_animation_frame();
+    }
     let span = 0.24;
     let fraction = (started.elapsed().as_secs_f32() / 1.2).fract();
     let left = fraction * (1. + span) - span;

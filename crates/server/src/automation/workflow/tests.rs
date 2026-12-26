@@ -184,3 +184,160 @@ async fn stopping_an_adopted_generation_records_intent_checkpoint_and_manual_cho
     assert_eq!(events[2]["checkpoint"]["stage"], "failed");
     Ok(())
 }
+
+#[test]
+fn workflow_cache_is_bounded_and_preserves_active_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path().to_path_buf())?;
+    let active_id = Uuid::from_u128(1);
+    let mut active_state = AutomationState::default();
+    active_state.run = Some(AutomationRun {
+        id: Uuid::new_v4(),
+        goal: AutomationGoal::Audio,
+        status: AutomationStatus::Running,
+        phase: AutomationPhase::Generating,
+        message: None,
+        blocker: None,
+        finished_job_version: None,
+        finished_input_version: None,
+    });
+    cache_workflow_state(&store, active_id, active_state);
+    for seq in 2..=80_u128 {
+        cache_workflow_state(&store, Uuid::from_u128(seq), AutomationState::default());
+    }
+    let cache = store.workflow_cache.lock().unwrap();
+    assert_eq!(cache.len(), MAX_WORKFLOW_CACHE);
+    assert!(
+        cache.contains_key(&active_id),
+        "运行中的任务不应在缓存淘汰时被移除"
+    );
+    assert!(
+        !cache.contains_key(&Uuid::from_u128(2)),
+        "最旧的非活动条目应被淘汰"
+    );
+    assert!(cache.contains_key(&Uuid::from_u128(80)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn occupied_input_slot_waits_with_resource_blocker_before_approving_audio() -> Result<()> {
+    use wordtts_protocol::{
+        AudioClip, AudioFormat, ClipOrigin, ManuscriptReview, ReviewEntry, ReviewGroup, ReviewKind,
+        ReviewMaterial, SubmissionPolicy, TextbookClassification, TextbookConfig, TextbookForm,
+        TextbookUnitConfig,
+    };
+
+    let (_dir, state, job, mut command) = fixture(Stage::Ready)?;
+    let audio_bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00fixture";
+    let audio_path = state.store.mp3_path(&job, 1);
+    std::fs::create_dir_all(audio_path.parent().unwrap())?;
+    std::fs::write(&audio_path, audio_bytes)?;
+    let audio_sha = crate::speech::sha256_file(&audio_path)?;
+    let job = state.store.modify(job.id, Some(job.version), |stored| {
+        stored.manuscript.review = Some(ManuscriptReview::new(
+            ReviewKind::Textbook,
+            vec![ReviewGroup {
+                title: "Section A".into(),
+                groups: vec![ReviewGroup {
+                    title: "句子跟读".into(),
+                    entries: vec![ReviewEntry {
+                        id: 1,
+                        materials: vec![ReviewMaterial {
+                            segment_id: 1,
+                            source: None,
+                            plays: None,
+                            part: None,
+                            sheet_column: None,
+                            role: None,
+                            question_prompt: false,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        ));
+        stored.audio = vec![AudioClip {
+            origin: ClipOrigin::Synthesized,
+            segment_id: 1,
+            format: AudioFormat::Mp3,
+            duration_ms: 1000,
+            bytes: audio_bytes.len() as u64,
+            peaks: Vec::new(),
+            sha256: Some(audio_sha.clone()),
+            voices: Vec::new(),
+        }];
+        Ok(())
+    })?;
+
+    let config = SystemInputConfig::Textbook(TextbookConfig {
+        classification: TextbookClassification {
+            version: "人教版".into(),
+            stage: "初中".into(),
+            grade: "七年级".into(),
+            volume: "上册".into(),
+            unit: "Unit 1".into(),
+        },
+        units: vec![TextbookUnitConfig {
+            unit_id: "0/0".into(),
+            classification: None,
+            lesson: "Section A".into(),
+            form: TextbookForm::RolePlay,
+            name_zh: "你好".into(),
+            name_en: "Hello".into(),
+        }],
+    });
+    let mut journal = load(&state.store, job.id)?;
+    journal.state.draft = Some(config.clone());
+    journal.state.draft_revision = 1;
+    save(&state.store, job.id, &mut journal)?;
+
+    command.goal = AutomationGoal::Platform;
+    command.submission = SubmissionPolicy::SubmitVerifiedPlan;
+    let plan = wordtts_protocol::WorkflowPlan {
+        plan_id: "test-plan".into(),
+        job_version: job.version,
+        draft_revision: 1,
+        goal: AutomationGoal::Platform,
+        retained: vec![1],
+        recordings: Vec::new(),
+        scheduled: Vec::new(),
+        new_batches: Vec::new(),
+        units: vec!["Hello".into()],
+        receipts: vec![None],
+        issues: Vec::new(),
+        config: Some(config),
+        settings: job.settings.clone(),
+    };
+    let mut journal = load(&state.store, job.id)?;
+    journal.state.run = Some(AutomationRun {
+        id: command.id,
+        goal: AutomationGoal::Platform,
+        status: AutomationStatus::Running,
+        phase: AutomationPhase::Preparing,
+        message: None,
+        blocker: None,
+        finished_job_version: None,
+        finished_input_version: None,
+    });
+    save(&state.store, job.id, &mut journal)?;
+
+    let _busy = state.input_slot.clone().try_acquire_owned()?;
+    let error = execute(&state, job.id, command, plan).expect_err("录入槽位被占用时应等待资源释放");
+    assert!(error.message.contains("平台正在同步或录入"));
+    let updated = state.store.read(job.id)?;
+    assert_eq!(
+        updated.stage,
+        Stage::Ready,
+        "录入槽位被占用时不应提前自动确认音频"
+    );
+    assert!(updated.approval.is_none());
+    let run = load(&state.store, job.id)?
+        .state
+        .run
+        .context("missing run")?;
+    assert_eq!(run.blocker, Some(AutomationBlocker::Resource));
+    assert_eq!(run.phase, AutomationPhase::Input);
+    Ok(())
+}

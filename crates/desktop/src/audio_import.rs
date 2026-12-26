@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, PathPromptOptions, Window};
@@ -13,6 +15,7 @@ pub(crate) struct AudioImport {
     selection: Option<wordtts_protocol::RecordingSelection>,
     operation: Uuid,
     batch: Option<Uuid>,
+    cancel_upload: Arc<AtomicBool>,
     pending_paths: Option<Vec<PathBuf>>,
     pub source_label: Option<String>,
     pub target_count: usize,
@@ -53,7 +56,7 @@ impl Desktop {
         let (Some(_), Some(job)) = (self.client.as_ref(), self.job.as_ref()) else {
             return;
         };
-        if self.busy.is_some() {
+        if self.busy.is_some() || !self.workflow.allows_manual_changes() || job.archived {
             return;
         }
         if job.stage != Stage::Draft || !job.audio.is_empty() {
@@ -81,6 +84,7 @@ impl Desktop {
             }),
             operation,
             batch: None,
+            cancel_upload: Arc::new(AtomicBool::new(false)),
             pending_paths: None,
             source_label: None,
             target_count,
@@ -210,6 +214,8 @@ impl Desktop {
         };
         state.step = AudioImportStep::Sending;
         state.pending_paths = Some(paths.clone());
+        let cancel_upload = Arc::new(AtomicBool::new(false));
+        state.cancel_upload = cancel_upload.clone();
         let (job, version) = (state.job, state.version);
         let selection = state.selection.clone();
         self.overlay = Some(Overlay::AudioImport);
@@ -217,7 +223,15 @@ impl Desktop {
         let worker = client.clone();
         Self::request(
             cx,
-            move || worker.start_audio_import(job, version, selection.as_ref(), &paths),
+            move || {
+                worker.start_audio_import(
+                    job,
+                    version,
+                    selection.as_ref(),
+                    &paths,
+                    cancel_upload.clone(),
+                )
+            },
             move |this, result, cx| {
                 let Some(state) = this.current_audio_import(operation) else {
                     if let Ok(progress) = result {
@@ -400,6 +414,7 @@ impl Desktop {
             AudioImportStep::Cancelling => return true,
             _ => return false,
         }
+        state.cancel_upload.store(true, Ordering::Relaxed);
         state.step = AudioImportStep::Cancelling;
         self.busy = Some("正在取消导入");
         if let Some(batch) = state.batch {
@@ -459,6 +474,7 @@ impl Desktop {
         let Some(state) = self.audio_import_state.take() else {
             return;
         };
+        state.cancel_upload.store(true, Ordering::Relaxed);
         if let (Some(client), Some(batch)) = (self.client.clone(), state.batch) {
             Self::request(
                 cx,

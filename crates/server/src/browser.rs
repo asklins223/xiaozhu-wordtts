@@ -10,6 +10,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
+mod disconnect;
+pub(crate) use disconnect::is_disconnect_error;
 mod control;
 mod feedback;
 mod glow;
@@ -60,6 +62,7 @@ pub(crate) fn text_control(text: &str) -> Result<String> {
 pub struct Browser {
     cdp: Cdp,
     session: String,
+    created_target_id: Option<String>,
     process: Option<BrowserProcess>,
     feedback: Option<ControlFeedback>,
 }
@@ -97,54 +100,75 @@ impl Browser {
 
     fn open_with_mode(profile: &Path, url: &str, headless: bool) -> Result<Self> {
         let (mut cdp, process) = startup::connect(profile, url, headless)?;
-        let target = match cdp.find_page(url)? {
-            Some(target) => target,
-            None => cdp.create_page("about:blank")?,
-        };
-        let attached = cdp.call(
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target, "flatten": true}),
-        )?;
-        let session = attached["sessionId"]
-            .as_str()
-            .context("浏览器没有返回页面会话")?
-            .to_owned();
-        cdp.call(Some(&session), "Page.enable", json!({}))?;
-        cdp.call(Some(&session), "Runtime.enable", json!({}))?;
-        cdp.call(Some(&session), "DOM.enable", json!({}))?;
-        cdp.call(
-            Some(&session),
-            "Network.enable",
-            json!({"maxPostDataSize": 128 * 1024}),
-        )?;
-        // 旧版在每次会话建立后统一声明中文语言环境，页面表单和提示才与用户一致。
-        cdp.call(
-            Some(&session),
-            "Network.setExtraHTTPHeaders",
-            json!({"headers": {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}}),
-        )
-        .context("浏览器语言环境设置失败")?;
-        cdp.call(
-            Some(&session),
-            "Emulation.setLocaleOverride",
-            json!({"locale": "zh-CN"}),
-        )
-        .context("浏览器语言环境设置失败")?;
-        cdp.call(Some(&session), "Page.navigate", json!({"url": url}))?;
-        let started = Instant::now();
-        loop {
-            let ready = cdp.call(
-                Some(&session),
-                "Runtime.evaluate",
-                json!({"expression": "document.readyState", "returnByValue": true}),
-            )?;
-            if ready["result"]["value"] == "complete" {
-                break;
+        let (target, created_target_id) = match cdp.find_page(url, process.is_some())? {
+            Some(target) => (target, None),
+            None => {
+                let id = cdp.create_page("about:blank")?;
+                (id.clone(), Some(id))
             }
-            ensure!(started.elapsed() < Duration::from_secs(20), "页面加载超时");
-            thread::sleep(WAIT_INTERVAL);
-        }
+        };
+        let setup = |cdp: &mut Cdp| -> Result<String> {
+            let attached = cdp.call(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": target, "flatten": true}),
+            )?;
+            let session = attached["sessionId"]
+                .as_str()
+                .context("浏览器没有返回页面会话")?
+                .to_owned();
+            cdp.call(Some(&session), "Page.enable", json!({}))?;
+            cdp.call(Some(&session), "Runtime.enable", json!({}))?;
+            cdp.call(Some(&session), "DOM.enable", json!({}))?;
+            cdp.call(
+                Some(&session),
+                "Network.enable",
+                json!({"maxPostDataSize": 128 * 1024}),
+            )?;
+            // 旧版在每次会话建立后统一声明中文语言环境，页面表单和提示才与用户一致。
+            cdp.call(
+                Some(&session),
+                "Network.setExtraHTTPHeaders",
+                json!({"headers": {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}}),
+            )
+            .context("浏览器语言环境设置失败")?;
+            cdp.call(
+                Some(&session),
+                "Emulation.setLocaleOverride",
+                json!({"locale": "zh-CN"}),
+            )
+            .context("浏览器语言环境设置失败")?;
+            cdp.call(Some(&session), "Page.navigate", json!({"url": url}))?;
+            let started = Instant::now();
+            loop {
+                let ready = cdp.call(
+                    Some(&session),
+                    "Runtime.evaluate",
+                    json!({"expression": "document.readyState", "returnByValue": true}),
+                )?;
+                if ready["result"]["value"] == "complete" {
+                    break;
+                }
+                ensure!(started.elapsed() < Duration::from_secs(20), "页面加载超时");
+                thread::sleep(WAIT_INTERVAL);
+            }
+            Ok(session)
+        };
+        let session = match setup(&mut cdp) {
+            Ok(session) => session,
+            Err(error) => {
+                // 附着模式下建立会话失败时，不能把新建的空白标签留在用户浏览器里。
+                if let Some(id) = &created_target_id {
+                    let _ = cdp.call_with_budget(
+                        None,
+                        "Target.closeTarget",
+                        json!({"targetId": id}),
+                        Duration::from_millis(140),
+                    );
+                }
+                return Err(error);
+            }
+        };
         let feedback = (!headless).then(|| {
             let pid = process.as_ref().map(BrowserProcess::pid).or_else(|| {
                 let info = cdp
@@ -168,6 +192,7 @@ impl Browser {
         Ok(Self {
             cdp,
             session,
+            created_target_id,
             process,
             feedback,
         })
@@ -191,6 +216,7 @@ impl Browser {
     pub fn close(&mut self) -> Result<()> {
         self.clear_feedback();
         if let Some(mut process) = self.process.take() {
+            self.created_target_id = None;
             let _ = self.cdp.call(None, "Browser.close", json!({}));
             process.wait_for_exit(Duration::from_secs(3))?;
         } else {
@@ -200,6 +226,14 @@ impl Browser {
                 json!({"sessionId": self.session}),
                 Duration::from_millis(140),
             );
+            if let Some(target_id) = self.created_target_id.take() {
+                let _ = self.cdp.call_with_budget(
+                    None,
+                    "Target.closeTarget",
+                    json!({"targetId": target_id}),
+                    Duration::from_millis(140),
+                );
+            }
         }
         Ok(())
     }
@@ -214,6 +248,9 @@ impl Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         self.clear_feedback();
+        if self.process.is_none() && self.created_target_id.is_some() {
+            let _ = self.close();
+        }
     }
 }
 
@@ -241,17 +278,11 @@ impl Cdp {
         })
     }
 
-    fn find_page(&mut self, url: &str) -> Result<Option<String>> {
+    fn find_page(&mut self, url: &str, launched: bool) -> Result<Option<String>> {
         let result = self.call(None, "Target.getTargets", json!({}))?;
         Ok(result["targetInfos"]
             .as_array()
-            .and_then(|targets| {
-                targets.iter().find_map(|target| {
-                    (target["type"] == "page" && target["url"] == url)
-                        .then(|| target["targetId"].as_str().map(str::to_owned))
-                })
-            })
-            .flatten())
+            .and_then(|targets| pick_page_target(targets, url, launched)))
     }
 
     fn create_page(&mut self, url: &str) -> Result<String> {
@@ -414,25 +445,37 @@ impl<'a> Page<'a> {
         self.cdp.accept_before_unload = true;
         let result = (|| {
             self.navigate(url)?;
-            let started = Instant::now();
-            loop {
-                ensure!(active()?, "已停止生成");
-                ensure!(!self.browser_closed(), "浏览器已关闭，任务已停止");
-                if self
-                    .eval("performance.timeOrigin")
-                    .is_ok_and(|document| document.is_number() && document != previous_document)
-                {
-                    return Ok(());
-                }
-                ensure!(
-                    started.elapsed() < Duration::from_secs(20),
-                    "讯飞编辑器重新加载超时"
-                );
-                thread::sleep(WAIT_INTERVAL);
-            }
+            self.wait_until(
+                Duration::from_secs(20),
+                "讯飞编辑器重新加载超时",
+                |page| {
+                    ensure!(active()?, "已停止生成");
+                    ensure!(!page.browser_closed(), "浏览器已关闭，任务已停止");
+                    Ok(page
+                        .eval("performance.timeOrigin")
+                        .is_ok_and(|document| document.is_number() && document != previous_document)
+                        .then_some(()))
+                },
+            )
         })();
         self.cdp.accept_before_unload = false;
         result
+    }
+
+    fn wait_until<T>(
+        &mut self,
+        timeout: Duration,
+        message: &str,
+        mut check: impl FnMut(&mut Self) -> Result<Option<T>>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        loop {
+            if let Some(value) = check(self)? {
+                return Ok(value);
+            }
+            ensure!(started.elapsed() < timeout, "{message}");
+            thread::sleep(WAIT_INTERVAL);
+        }
     }
 
     pub(crate) fn set_control_feedback(&mut self, active: bool) {
@@ -462,14 +505,8 @@ impl<'a> Page<'a> {
     }
 
     pub fn wait_for_selector_timeout(&mut self, selector: &str, timeout: Duration) -> Result<u64> {
-        let started = Instant::now();
-        loop {
-            if let Some(node) = self.find_selector(selector)? {
-                return Ok(node);
-            }
-            ensure!(started.elapsed() < timeout, "找不到页面元素 {selector}");
-            thread::sleep(WAIT_INTERVAL);
-        }
+        let message = format!("找不到页面元素 {selector}");
+        self.wait_until(timeout, &message, |page| page.find_selector(selector))
     }
 
     pub fn find_selector(&mut self, selector: &str) -> Result<Option<u64>> {
@@ -515,7 +552,11 @@ impl<'a> Page<'a> {
             } else {
                 self.select_all_in(expression)?;
             }
-            self.insert_text(text)?;
+            if text.is_empty() {
+                self.press_backspace()?;
+            } else {
+                self.insert_text(text)?;
+            }
             if self.repair_fill(expression, text)? {
                 return Ok(());
             }
@@ -543,7 +584,7 @@ impl<'a> Page<'a> {
     fn repair_fill(&mut self, expression: &str, text: &str) -> Result<bool> {
         let expected = serde_json::to_string(text)?;
         let matches = format!(
-            "(() => {{ const el = ({expression}); if (!el) return false; const actual = 'value' in el ? el.value : el.innerText; return actual === {expected}; }})()"
+            "(() => {{ const el = ({expression}); if (!el) return false; const actual = 'value' in el ? el.value : el.innerText; if (actual === {expected}) return true; return {expected} === '' && !('value' in el) && actual.replace(/[\\u200b\\u00a0\\s]/g, '') === ''; }})()"
         );
         if self.eval(&matches)?.as_bool() == Some(true) {
             return Ok(true);
@@ -725,18 +766,11 @@ impl<'a> Page<'a> {
 
     pub fn wait_for_text_timeout(&mut self, text: &str, timeout: Duration) -> Result<()> {
         let text = serde_json::to_string(text)?;
-        let started = Instant::now();
-        loop {
-            if self
-                .eval(&format!("document.body.textContent.includes({text})"))?
-                .as_bool()
-                == Some(true)
-            {
-                return Ok(());
-            }
-            ensure!(started.elapsed() < timeout, "页面没有出现 {text}");
-            thread::sleep(WAIT_INTERVAL);
-        }
+        let expression = format!("document.body.textContent.includes({text})");
+        let message = format!("页面没有出现 {text}");
+        self.wait_until(timeout, &message, |page| {
+            Ok((page.eval(&expression)?.as_bool() == Some(true)).then_some(()))
+        })
     }
 
     pub fn clear_events(&mut self) {
@@ -770,9 +804,9 @@ impl<'a> Page<'a> {
             "Runtime.evaluate",
             json!({"expression": "1", "returnByValue": true}),
         )?;
-        let events = std::mem::take(&mut self.cdp.events);
+        let mut events = std::mem::take(&mut self.cdp.events);
         let mut bodies = Vec::new();
-        for event in events {
+        while let Some(event) = events.pop_front() {
             if event["sessionId"] != self.session {
                 continue;
             }
@@ -806,6 +840,8 @@ impl<'a> Page<'a> {
                     if let Some(request) = self.cdp.requests.get_mut(request_id) {
                         let status = response["status"].as_u64().unwrap_or_default();
                         if status == 429 && response["url"].as_str().is_some_and(&url_matches) {
+                            self.cdp.requests.remove(request_id);
+                            restore_events(&mut self.cdp.events, events);
                             return Err(RateLimited.into());
                         }
                         if (200..300).contains(&status) {
@@ -824,6 +860,7 @@ impl<'a> Page<'a> {
                         if body["code"].as_u64() == Some(429)
                             || body["code"].as_str() == Some("429")
                         {
+                            restore_events(&mut self.cdp.events, events);
                             return Err(RateLimited.into());
                         }
                         bodies.push((url, body, request.request));
@@ -933,6 +970,58 @@ impl<'a> Page<'a> {
         self.paint_pointer(x, y, true);
         Ok(())
     }
+}
+
+fn normalize_target_url(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+fn target_origin(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    (!scheme.is_empty() && !authority.is_empty())
+        .then(|| &url.trim()[..scheme.len() + 3 + authority.len()])
+}
+
+fn pick_page_target(targets: &[Value], url: &str, launched: bool) -> Option<String> {
+    let expected = normalize_target_url(url);
+    let pages: Vec<_> = targets
+        .iter()
+        .filter(|target| target["type"] == "page")
+        .collect();
+    if let Some(id) = pages.iter().find_map(|target| {
+        let current = target["url"].as_str()?;
+        (normalize_target_url(current) == expected)
+            .then(|| target["targetId"].as_str().map(str::to_owned))
+            .flatten()
+    }) {
+        return Some(id);
+    }
+    if launched && pages.len() == 1 {
+        let current = pages[0]["url"].as_str().unwrap_or_default();
+        let norm = normalize_target_url(current);
+        let same_origin = target_origin(current)
+            .zip(target_origin(url))
+            .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+        if norm.is_empty()
+            || norm == "about:blank"
+            || norm == "chrome://newtab"
+            || norm.starts_with(expected)
+            || expected.starts_with(norm)
+            || same_origin
+        {
+            return pages[0]["targetId"].as_str().map(str::to_owned);
+        }
+    }
+    None
+}
+
+fn restore_events(target: &mut VecDeque<Value>, mut remaining: VecDeque<Value>) {
+    remaining.append(target);
+    while remaining.len() > MAX_NETWORK_EVENTS {
+        remaining.pop_front();
+    }
+    *target = remaining;
 }
 
 fn decode_json_body(result: &Value) -> Option<Value> {
@@ -1121,6 +1210,37 @@ mod tests {
             .expect_err("浏览器退出时不应继续等待");
         assert!(error.to_string().contains("进程"));
         Ok(())
+    }
+
+    #[test]
+    fn pick_page_target_reuses_normalized_or_initial_launched_tab() {
+        let targets = vec![
+            json!({"type": "page", "targetId": "t1", "url": "https://peiyin.xunfei.cn/make/"}),
+        ];
+        assert_eq!(
+            pick_page_target(&targets, "https://peiyin.xunfei.cn/make", false).as_deref(),
+            Some("t1")
+        );
+        let blank = vec![json!({"type": "page", "targetId": "t2", "url": "about:blank"})];
+        assert_eq!(
+            pick_page_target(&blank, "https://peiyin.xunfei.cn/make", true).as_deref(),
+            Some("t2")
+        );
+        assert_eq!(
+            pick_page_target(&blank, "https://peiyin.xunfei.cn/make", false),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_events_preserves_unprocessed_fifo_order() {
+        let mut target = VecDeque::from([json!({"seq": 3})]);
+        let remaining = VecDeque::from([json!({"seq": 1}), json!({"seq": 2})]);
+        restore_events(&mut target, remaining);
+        assert_eq!(
+            target.into_iter().collect::<Vec<_>>(),
+            vec![json!({"seq": 1}), json!({"seq": 2}), json!({"seq": 3})]
+        );
     }
 
     fn page_server() -> Result<(

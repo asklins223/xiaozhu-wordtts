@@ -301,19 +301,7 @@ fn save_update(store: &Store, id: Uuid, state: &mut SystemInputState) -> Result<
 }
 
 pub(super) fn browser_disconnected(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}").to_lowercase();
-    [
-        "cdp",
-        "connection reset",
-        "connection closed",
-        "websocket",
-        "browser",
-        "chromium",
-        "连接外部浏览器",
-        "浏览器调试端口",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
+    crate::browser::is_disconnect_error(error)
 }
 
 pub fn mark_in_flight(store: &Store, id: Uuid, unit_id: &str) -> Result<()> {

@@ -27,11 +27,7 @@ pub(super) fn status(store: &Store, id: Uuid) -> Result<AutomationState, Service
         Some(state) => state,
         None => {
             let state = read_state(store, id)?;
-            store
-                .workflow_cache
-                .lock()
-                .unwrap()
-                .insert(id, state.clone());
+            cache_workflow_state(store, id, state.clone());
             state
         }
     };

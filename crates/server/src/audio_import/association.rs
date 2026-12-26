@@ -274,7 +274,7 @@ fn recognize_files(
         if candidate.exact {
             continue;
         }
-        let (mut pcm, mut text, mut opening) =
+        let (mut pcm, mut text, opening) =
             match Pcm::open(&batch.wav(source.id)).and_then(|mut pcm| {
                 recognizer
                     .opening(&mut pcm)
@@ -283,25 +283,37 @@ fn recognize_files(
                 Ok(recognized) => recognized,
                 Err(error) => {
                     eprintln!("录音 {} 识别失败：{error:#}", source.id);
+                    candidate.segment_id = None;
+                    candidate.text_score = None;
                     failures += 1;
                     continue;
                 }
             };
         let mut best = best_target(targets, &used, &text, opening);
+        let mut partial_error = false;
         if opening && best.is_none_or(|(_, _, requires_review)| requires_review) {
             match recognizer.continuous(&mut pcm, |_, _| batch.check_active()) {
                 Ok(rows) => {
+                    partial_error = rows.iter().any(|row| row.error);
+                    if partial_error {
+                        eprintln!("录音 {} 的部分片段识别失败", source.id);
+                        failures += 1;
+                    }
                     text = rows
                         .iter()
                         .filter(|row| !row.error)
                         .map(|row| row.text.as_str())
                         .collect::<Vec<_>>()
                         .join(" ");
-                    opening = rows.iter().any(|row| row.error);
-                    best = best_target(targets, &used, &text, opening);
+                    best = if partial_error {
+                        None
+                    } else {
+                        best_target(targets, &used, &text, false)
+                    };
                 }
                 Err(error) => {
                     eprintln!("录音 {} 的完整识别失败：{error:#}", source.id);
+                    best = None;
                     failures += 1;
                 }
             }
@@ -309,7 +321,9 @@ fn recognize_files(
         candidate.transcript = (!text.trim().is_empty()).then_some(text);
         candidate.segment_id = None;
         candidate.text_score = None;
-        if let Some((segment, score, _)) = best
+        if !partial_error
+            && let Some((segment, score, requires_review)) = best
+            && !requires_review
             && used.insert(segment)
         {
             candidate.segment_id = Some(segment);
@@ -422,4 +436,44 @@ fn assemble_bindings(
         );
     }
     Ok(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn best_target_requires_review_for_incomplete_or_ambiguous_full_matches() {
+        let targets = vec![
+            Target::new(
+                1,
+                "Good morning everyone today we will talk about climate change and renewable energy",
+                None,
+            ),
+            Target::new(
+                2,
+                "Good morning everyone today we will talk about climate change and ocean wildlife",
+                None,
+            ),
+        ];
+        let reserved = HashSet::new();
+
+        // Exact complete full match passes without review.
+        let exact = best_target(
+            &targets,
+            &reserved,
+            "Good morning everyone today we will talk about climate change and renewable energy",
+            false,
+        );
+        assert!(matches!(exact, Some((1, score, false)) if score >= 0.82));
+
+        // Truncated full transcript is flagged for review rather than auto-bound.
+        let truncated = best_target(
+            &targets,
+            &reserved,
+            "Good morning everyone today we will talk about climate change",
+            false,
+        );
+        assert!(matches!(truncated, Some((_, _, true)) | None));
+    }
 }

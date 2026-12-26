@@ -57,7 +57,9 @@ impl AvatarCache {
             Some(reader.decode().ok()?.into_rgba8())
         };
         let image = load();
-        if image.is_none() {
+        if image.is_some() {
+            super::touch_modified(&path);
+        } else {
             let _ = std::fs::remove_file(path);
         }
         image
@@ -75,7 +77,9 @@ impl AvatarCache {
             let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
             image::DynamicImage::ImageRgba8(image.clone())
                 .write_to(file.as_file_mut(), ImageFormat::Png)?;
-            file.persist(self.path(id, url))?;
+            let target = self.path(id, url);
+            file.persist(&target)?;
+            super::prune_flat_cache(&self.directory, &target, 64 * 1024 * 1024);
             Ok(())
         };
         // A full or read-only cache must never prevent a portrait from being shown.

@@ -8,7 +8,7 @@ use crate::app::config_clipboard::ConfigCopy;
 use crate::components::material::{Surface, surface};
 use crate::components::motion::translated;
 use crate::components::{Icon, Palette, Tone, caption, disclosure_chevron, icon, title, with_tip};
-use crate::system_input::{PaperPicker, RegionStep, SystemInputField};
+use crate::system_input::SystemInputField;
 
 mod batch;
 mod paper;
@@ -113,10 +113,6 @@ impl Desktop {
                 )));
         }
 
-        let picker = (!is_textbook)
-            .then_some(self.system_input.paper_picker)
-            .flatten();
-
         let textbook_sync = is_textbook && !self.system_input.catalog.has_data();
         let has_multiple_records = is_textbook
             && self
@@ -140,12 +136,12 @@ impl Desktop {
             .input_issue
             .clone()
             .filter(|_| !is_textbook);
-        let setup_blocked = picker.is_none() && (catalog_missing || paper_blocker.is_some());
+        let setup_blocked = catalog_missing || paper_blocker.is_some();
         let editing = self.system_input.inline_editor_field.is_some();
         let issues = self.system_input.setup_issues();
         let issue = issues.first().cloned();
         let field = issue.as_ref().and_then(|issue| issue.field);
-        let target = field.filter(|_| !is_textbook && !setup_blocked && picker.is_none());
+        let target = field.filter(|_| !is_textbook && !setup_blocked);
         if self
             .system_input
             .issue_anchor
@@ -160,9 +156,7 @@ impl Desktop {
                 )
             });
         }
-        let content = if let Some(picker) = picker {
-            self.paper_picker_panel(picker, palette, cx)
-        } else if let Some(message) = &paper_blocker {
+        let content = if let Some(message) = &paper_blocker {
             div().flex_1().min_h_0().child(
                 surface(Surface::Dock, palette)
                     .w_full()
@@ -177,19 +171,10 @@ impl Desktop {
             let form = self.paper_setup_panel(roomy, palette, cx);
             self.scroll_setup_fields(form, cx)
         };
-        let (page_key, page_order) = match picker {
-            Some(PaperPicker::Region(_)) => match self.system_input.region_step {
-                RegionStep::Province => (1, 1),
-                RegionStep::City => (2, 2),
-                RegionStep::District => (3, 1),
-            },
-            Some(PaperPicker::Template) => (4, 1),
-            None => (0, 0),
-        };
         let frame = self.view_motion.system_input_page.sample(
             "system-input",
-            page_key,
-            page_order,
+            0,
+            0,
             !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
             Instant::now(),
         );
@@ -249,23 +234,20 @@ impl Desktop {
         } else {
             ("开始录入", can_start && !catalog_busy)
         };
-        let assist = (!editing
-            && picker.is_none()
-            && !return_only
-            && self.system_input.paper_edit_version.is_none())
-        .then(|| {
-            self.control(
-                "input-assist",
-                "智能辅助",
-                Tone::Secondary,
-                idle && !catalog_busy && !self.workflow.active(),
-                palette,
-                cx,
-                |this, _, cx| {
-                    this.assist_entry(cx);
-                },
-            )
-        });
+        let assist = (!editing && !return_only && self.system_input.paper_edit_version.is_none())
+            .then(|| {
+                self.control(
+                    "input-assist",
+                    "智能辅助",
+                    Tone::Secondary,
+                    idle && !catalog_busy && !self.workflow.active(),
+                    palette,
+                    cx,
+                    |this, _, cx| {
+                        this.assist_entry(cx);
+                    },
+                )
+            });
         let footer_action = self
             .control(
                 "system-input-start",
@@ -307,7 +289,7 @@ impl Desktop {
                 |this, _, cx| this.copy_system_input_setup(cx),
             )
         });
-        let sync = if picker.is_some() || paper_blocker.is_some() {
+        let sync = if paper_blocker.is_some() {
             None
         } else if is_textbook && self.system_input.catalog.has_data() {
             Some(self.textbook_sync_button("textbook-header-sync", Tone::Selected, palette, cx))
@@ -317,32 +299,30 @@ impl Desktop {
             None
         };
         let (source_title, totals) = self.source_summary(is_textbook);
-        let import = (picker.is_none()
-            && !setup_blocked
-            && !self.system_input.paper_revision_scope_locked())
-        .then(|| {
-            self.control(
-                "system-input-import-config",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .children(
-                        self.system_input
-                            .config_imported
-                            .then(|| icon(Icon::Check, palette.success, 13.)),
-                    )
-                    .child("导入配置"),
-                Tone::Secondary,
-                idle,
-                palette,
-                cx,
-                |this, _, cx| this.import_system_input_from_clipboard(cx),
-            )
-            .h(px(30.))
-            .w(px(94.))
-            .flex_none()
-        });
+        let import =
+            (!setup_blocked && !self.system_input.paper_revision_scope_locked()).then(|| {
+                self.control(
+                    "system-input-import-config",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .children(
+                            self.system_input
+                                .config_imported
+                                .then(|| icon(Icon::Check, palette.success, 13.)),
+                        )
+                        .child("导入配置"),
+                    Tone::Secondary,
+                    idle,
+                    palette,
+                    cx,
+                    |this, _, cx| this.import_system_input_from_clipboard(cx),
+                )
+                .h(px(30.))
+                .w(px(94.))
+                .flex_none()
+            });
         div()
             .h_full()
             .min_h_0()
@@ -372,7 +352,7 @@ impl Desktop {
             )
             .child(content)
             .children(error.map(|error| caption(error, palette.error).flex_none()))
-            .children((picker.is_none() && !setup_blocked).then(|| {
+            .children((!setup_blocked).then(|| {
                 div()
                     .flex_none()
                     .pt(px(9.))

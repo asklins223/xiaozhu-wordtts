@@ -86,8 +86,9 @@ pub(crate) fn remove(target: &RemovalTarget) -> Result<()> {
 
     let packages = target.root.join("packages");
     fs::create_dir_all(&packages)?;
-    // Use the updater's lock, while allowing it to be deleted along with the package.
-    let _update = OpenOptions::new()
+    // Probe the updater's lock to ensure no updater is running, then release the handle
+    // before invoking Update.exe so Windows does not block deleting packages/ and <root>.
+    let update = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -95,6 +96,7 @@ pub(crate) fn remove(target: &RemovalTarget) -> Result<()> {
         .share_mode(FILE_SHARE_DELETE.0)
         .open(packages.join(".velopack_lock"))
         .context("无法锁定安装目录，请关闭更新程序后重试")?;
+    drop(update);
 
     let exit = Command::new(target.root.join("Update.exe"))
         .args(["--uninstall", "--silent"])

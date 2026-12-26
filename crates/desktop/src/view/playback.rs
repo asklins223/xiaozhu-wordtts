@@ -36,7 +36,7 @@ impl Desktop {
             palette,
             enabled,
             keyboard_focus: self.keyboard_focus,
-            reduced_motion: self.appearance.reduced_motion,
+            reduced_motion: self.appearance.reduced_motion || cx.reduce_motion(),
         };
         self.timeline.update(cx, |timeline, cx| {
             timeline.set_clip(

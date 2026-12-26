@@ -67,7 +67,7 @@ impl Desktop {
             },
             self.view_motion.batch_mode.clone(),
             palette,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
         );
         let mode = mode_rail
             .track()
@@ -160,64 +160,82 @@ impl Desktop {
                     .flex_col()
                     .child(rows),
             );
-        div()
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .gap(px(18.))
-                    .when(!roomy, |layout| layout.flex_col())
-                    .child(fields)
-                    .child(records),
-            )
-            .children(
-                self.system_input
-                    .error
-                    .clone()
-                    .map(|error| caption(error, palette.error).flex_none()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .pt(px(5.))
-                    .pr(px(9.))
-                    .flex()
-                    .justify_end()
-                    .child(self.control(
-                        "batch-apply",
-                        "应用修改",
-                        Tone::Primary,
-                        selected_count > 0
-                            && self.system_input.batch.has_values()
-                            && self.busy.is_none(),
-                        palette,
-                        cx,
-                        |this, window, cx| {
-                            match this.system_input.apply_batch_edit() {
-                                Ok(()) => {
-                                    this.persist_input_choice("textbook:batch", cx);
-                                    this.system_input.error = None;
-                                    this.overlay = Some(Overlay::SystemInput);
-                                    window.focus(&this.focus_item("system-input", cx), cx);
+        div().size_full().min_h_0().child(
+            div()
+                .id("textbook-batch-panel")
+                .w_full()
+                .h_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.system_input.expanded_catalog.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape"
+                        && !event.is_held
+                        && this.system_input.expanded_catalog.take().is_some()
+                    {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .gap(px(18.))
+                        .when(!roomy, |layout| layout.flex_col())
+                        .child(fields)
+                        .child(records),
+                )
+                .children(
+                    self.system_input
+                        .error
+                        .clone()
+                        .map(|error| caption(error, palette.error).flex_none()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(px(5.))
+                        .pr(px(9.))
+                        .flex()
+                        .justify_end()
+                        .child(self.control(
+                            "batch-apply",
+                            "应用修改",
+                            Tone::Primary,
+                            selected_count > 0
+                                && self.system_input.batch.has_values()
+                                && self.busy.is_none(),
+                            palette,
+                            cx,
+                            |this, window, cx| {
+                                match this.system_input.apply_batch_edit() {
+                                    Ok(()) => {
+                                        this.persist_input_choice("textbook:batch", cx);
+                                        this.system_input.error = None;
+                                        this.system_input.expanded_catalog = None;
+                                        this.overlay = Some(Overlay::SystemInput);
+                                        window.focus(&this.focus_item("system-input", cx), cx);
+                                    }
+                                    Err(error) => {
+                                        eprintln!("保存批量录入设置失败：{error:#}");
+                                        this.system_input.error =
+                                            Some("无法保存批量修改，请重试".into());
+                                    }
                                 }
-                                Err(error) => {
-                                    eprintln!("保存批量录入设置失败：{error:#}");
-                                    this.system_input.error =
-                                        Some("无法保存批量修改，请重试".into());
-                                }
-                            }
-                            cx.notify();
-                        },
-                    )),
-            )
+                                cx.notify();
+                            },
+                        )),
+                ),
+        )
     }
 
     fn textbook_batch_row(

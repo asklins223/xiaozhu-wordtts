@@ -1,5 +1,3 @@
-use std::io::Read;
-
 use anyhow::{Context, Result, bail, ensure};
 use image::{Rgba, RgbaImage};
 use resvg::usvg::{self, Tree};
@@ -20,7 +18,6 @@ const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const WPS_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
 const WPG_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup";
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-const FONT_XZ: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf.xz");
 const OUTPUT_WIDTH: u32 = 1800;
 const MAX_OUTPUT_HEIGHT: u32 = 1600;
 const EMU_PER_POINT: f32 = 12_700.0;
@@ -260,10 +257,12 @@ pub(crate) fn render_cue_image(text: &str) -> Result<Vec<u8>> {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}"><rect width="{WIDTH}" height="{HEIGHT}" fill="white"/><text x="8" y="66" font-family="Noto Sans CJK SC" font-size="48" fill="black">{}</text></svg>"#,
         xml_escape(text.trim())
     );
-    let mut font = Vec::new();
-    xz2::read::XzDecoder::new(FONT_XZ).read_to_end(&mut font)?;
     let mut options = usvg::Options::default();
-    options.fontdb_mut().load_font_data(font);
+    options
+        .fontdb_mut()
+        .load_font_source(usvg::fontdb::Source::Binary(std::sync::Arc::new(
+            super::render::fallback_cjk()?,
+        )));
     options.font_family = "Noto Sans CJK SC".to_owned();
     let tree = Tree::from_str(&svg, &options).context("阅图提示 SVG 解析失败")?;
     let mut pixmap =
@@ -442,7 +441,7 @@ fn shape(
         .max(0.5);
     let fill = if matches!(
         geometry.as_str(),
-        "line" | "lineInv" | "leftBrace" | "rightBrace" | "bracePair"
+        "line" | "lineInv" | "rightBracket" | "leftBrace" | "rightBrace" | "bracePair"
     ) {
         "none".to_owned()
     } else {
@@ -585,9 +584,11 @@ fn render_shapes(shapes: &[Shape], serif: Option<&anchored::Serif>) -> Result<Ve
             .flat_map(|s| &s.lines)
             .any(|line| !line.is_ascii())
     {
-        let mut font = Vec::new();
-        xz2::read::XzDecoder::new(FONT_XZ).read_to_end(&mut font)?;
-        options.fontdb_mut().load_font_data(font);
+        options
+            .fontdb_mut()
+            .load_font_source(usvg::fontdb::Source::Binary(std::sync::Arc::new(
+                super::render::fallback_cjk()?,
+            )));
         if serif.is_none() {
             options.font_family = "Noto Sans CJK SC".to_owned();
         }
@@ -660,8 +661,20 @@ fn render_shape_svg(
             let right = x + width;
             let bottom = y + height;
             svg.push_str(&format!(
-                r#"<path d="M {x} {bottom} Q {x} {y} {} {y} H {} Q {right} {y} {right} {bottom}" fill="none" stroke="{}" stroke-width="{}"/>"#,
+                r#"<path d="M {x} {bottom} Q {x} {y} {} {y} H {} Q {right} {y} {right} {bottom}" fill="none" stroke="{}" stroke-width="{}"{rotation}/>"#,
                 x + radius, right - radius, shape.stroke, shape.stroke_width
+            ));
+        }
+        "rightBracket" => {
+            let radius = (width * 0.12).min(height / 2.);
+            let right = x + width;
+            let bottom = y + height;
+            svg.push_str(&format!(
+                r#"<path d="M {x} {y} Q {right} {y} {right} {} V {} Q {right} {bottom} {x} {bottom}" fill="none" stroke="{}" stroke-width="{}"{rotation}/>"#,
+                y + radius,
+                bottom - radius,
+                shape.stroke,
+                shape.stroke_width
             ));
         }
         "leftBrace" | "rightBrace" | "bracePair" => {
@@ -804,10 +817,13 @@ fn brace_path(shape: &Shape) -> String {
         "rightBrace" => false,
         _ => true,
     };
-    let (a, b) = if left { (x, x + w) } else { (x + w, x) };
-    let middle_x = x + w * 0.32;
+    let (a, b, middle_x) = if left {
+        (x, x + w, x + w * 0.32)
+    } else {
+        (x + w, x, x + w * 0.68)
+    };
     format!(
-        "M {b} {y} C {middle_x} {y}, {middle_x} {} {a} {} C {x} {} {x} {} {a} {} C {middle_x} {} {middle_x} {} {b} {}",
+        "M {b} {y} C {middle_x} {y}, {middle_x} {} {a} {} C {a} {} {a} {} {a} {} C {middle_x} {} {middle_x} {} {b} {}",
         y + h * 0.35,
         y + h * 0.45,
         y + h * 0.49,
@@ -1003,6 +1019,7 @@ fn descendants_named<'a, 'input>(
 }
 
 pub(super) fn combine_vertical(images: &[Vec<u8>]) -> Option<Vec<u8>> {
+    const MAX_COMBINED_HEIGHT: u32 = 16_000;
     if images.is_empty() {
         return None;
     }
@@ -1012,31 +1029,53 @@ pub(super) fn combine_vertical(images: &[Vec<u8>]) -> Option<Vec<u8>> {
     let decoded = images
         .iter()
         .map(|bytes| {
-            image::load_from_memory(bytes)
-                .ok()
-                .map(|image| image.into_rgba8())
+            let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+            (image.width() > 0 && image.height() > 0).then_some(image)
         })
         .collect::<Option<Vec<_>>>()?;
     let gap = 28_u32;
-    let canvas_height = decoded.iter().map(RgbaImage::height).sum::<u32>()
-        + gap.saturating_mul(decoded.len().saturating_sub(1) as u32);
-    let mut canvas = RgbaImage::from_pixel(OUTPUT_WIDTH, canvas_height, Rgba([255; 4]));
-    let mut y = 0_i64;
-    for image in &decoded {
+    let total_gap = gap.saturating_mul(u32::try_from(decoded.len().saturating_sub(1)).ok()?);
+    let mut canvas_height = total_gap;
+    let mut resized = Vec::with_capacity(decoded.len());
+    for image in decoded {
+        let target_height = if image.width() == OUTPUT_WIDTH {
+            image.height()
+        } else {
+            let scaled = (f64::from(image.height()) * f64::from(OUTPUT_WIDTH)
+                / f64::from(image.width()))
+            .round();
+            if !scaled.is_finite() || scaled > f64::from(MAX_COMBINED_HEIGHT) {
+                return None;
+            }
+            (scaled as u32).max(1)
+        };
+        canvas_height = canvas_height.saturating_add(target_height);
+        if canvas_height > MAX_COMBINED_HEIGHT {
+            return None;
+        }
         let image = if image.width() == OUTPUT_WIDTH {
-            image.clone()
+            image
         } else {
             image::imageops::resize(
-                image,
+                &image,
                 OUTPUT_WIDTH,
-                ((image.height() as f32 * OUTPUT_WIDTH as f32 / image.width() as f32).round()
-                    as u32)
-                    .max(1),
+                target_height,
                 image::imageops::FilterType::Lanczos3,
             )
         };
+        resized.push(image);
+    }
+    if canvas_height == 0 {
+        return None;
+    }
+    let mut canvas = RgbaImage::from_pixel(OUTPUT_WIDTH, canvas_height, Rgba([255; 4]));
+    let mut y = 0_i64;
+    for image in resized {
+        let height = image.height();
         image::imageops::overlay(&mut canvas, &image, 0, y);
-        y += i64::from(image.height() + gap);
+        y = y
+            .saturating_add(i64::from(height))
+            .saturating_add(i64::from(gap));
     }
     if canvas_height > MAX_OUTPUT_HEIGHT {
         let scale = MAX_OUTPUT_HEIGHT as f32 / canvas_height as f32;
@@ -1053,4 +1092,68 @@ pub(super) fn combine_vertical(images: &[Vec<u8>]) -> Option<Vec<u8>> {
         .write_to(&mut cursor, image::ImageFormat::Png)
         .ok()?;
     Some(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shape(geometry: &str) -> Shape {
+        Shape {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 200.0,
+            geometry: geometry.to_owned(),
+            fill: "none".to_owned(),
+            stroke: "black".to_owned(),
+            stroke_width: 2.0,
+            lines: Vec::new(),
+            font_size: 11.0 * EMU_PER_POINT,
+            text_color: "black".to_owned(),
+            align: "start".to_owned(),
+            vertical_center: false,
+            rotation: 0.0,
+            left_inset: 0.0,
+            right_inset: 0.0,
+            top_inset: 0.0,
+            bottom_inset: 0.0,
+            bold: false,
+        }
+    }
+
+    #[test]
+    fn renders_right_bracket_and_symmetric_right_brace() -> Result<()> {
+        let mut svg = String::new();
+        render_shape_svg(&mut svg, &test_shape("rightBracket"), None)?;
+        assert!(svg.contains("<path d=\"M 10 20 Q 110 20 110 32 V 208 Q 110 220 10 220\""));
+
+        let right_brace = brace_path(&test_shape("rightBrace"));
+        assert!(
+            right_brace.starts_with("M 10 20 C 78 20, 78 90 110 110 C 110 118 110 122 110 130")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn combine_vertical_uses_resized_heights_and_caps_oversized_canvas() {
+        let make_png = |width: u32, height: u32| {
+            let image = RgbaImage::from_pixel(width, height, Rgba([10, 20, 30, 255]));
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .unwrap();
+            cursor.into_inner()
+        };
+        let a = make_png(900, 100);
+        let b = make_png(900, 100);
+        let combined = combine_vertical(&[a, b]).unwrap();
+        let decoded = image::load_from_memory(&combined).unwrap();
+        // Each 900x100 image scales to 1800x200, plus 28px gap => 1800x428.
+        assert_eq!(decoded.width(), OUTPUT_WIDTH);
+        assert_eq!(decoded.height(), 428);
+
+        let tall = make_png(100, 1000);
+        assert!(combine_vertical(&[tall.clone(), tall]).is_none());
+    }
 }

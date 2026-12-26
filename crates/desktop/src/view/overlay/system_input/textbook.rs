@@ -51,7 +51,7 @@ impl Desktop {
             "textbook-record",
             selected.map_or(0, |index| index as u64 + 1),
             0,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
             Instant::now(),
         );
         if frame.moving {

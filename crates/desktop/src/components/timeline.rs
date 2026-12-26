@@ -80,7 +80,7 @@ impl Render for InlineProgress {
             if player.playing() && !reduced_motion {
                 window.request_animation_frame();
             }
-            let fraction = (player.position() / self.duration).clamp(0., 1.) as f32;
+            let fraction = (player.position() / self.duration.max(0.001)).clamp(0., 1.) as f32;
             element = element
                 .rounded_full()
                 .overflow_hidden()
@@ -155,7 +155,7 @@ impl Timeline {
         }
         self.player = player;
         self.playing = playing;
-        if changed || style.reduced_motion {
+        if changed || (playing && style.reduced_motion) {
             cx.notify();
         }
     }

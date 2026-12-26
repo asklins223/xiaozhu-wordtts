@@ -1,5 +1,5 @@
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,23 +44,25 @@ struct Pending {
 }
 
 impl LoginHub {
+    fn lock(&self) -> MutexGuard<'_, Option<Pending>> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     fn start(&self, job: Uuid) -> Attempt<'_> {
         let id = Uuid::new_v4();
-        *self.state.lock().unwrap() = Some(Pending { job, id });
+        *self.lock() = Some(Pending { job, id });
         Attempt { hub: self, id }
     }
 
     fn status(&self, job: Uuid) -> Option<SpeechLoginChallenge> {
-        self.state
-            .lock()
-            .unwrap()
+        self.lock()
             .as_ref()
             .filter(|pending| pending.job == job)
             .map(|pending| SpeechLoginChallenge { id: pending.id })
     }
 
     fn cancel(&self, job: Uuid) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         if state.as_ref().is_some_and(|pending| pending.job == job) {
             *state = None;
         }
@@ -68,7 +70,7 @@ impl LoginHub {
 
     fn stop_waiting(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
-        *self.state.lock().unwrap() = None;
+        *self.lock() = None;
     }
 }
 
@@ -85,9 +87,7 @@ impl Attempt<'_> {
         );
         ensure!(
             self.hub
-                .state
                 .lock()
-                .unwrap()
                 .as_ref()
                 .is_some_and(|pending| pending.id == self.id),
             "已取消讯飞登录"
@@ -99,7 +99,7 @@ impl Attempt<'_> {
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        let mut state = self.hub.state.lock().unwrap();
+        let mut state = self.hub.lock();
         if state.as_ref().is_some_and(|pending| pending.id == self.id) {
             *state = None;
         }
@@ -188,6 +188,7 @@ pub(super) fn ensure_editor(page: &mut Page<'_>, target: &RenderTarget<'_>) -> R
                 login_button = view.login_button;
                 break;
             }
+            Err(error) if crate::browser::is_disconnect_error(&error) => return Err(error),
             _ => {}
         }
         ensure!(
@@ -210,6 +211,7 @@ pub(super) fn ensure_editor(page: &mut Page<'_>, target: &RenderTarget<'_>) -> R
         match observe(page, &origin) {
             Ok(Some(view)) if view.authenticated() => return Ok(()),
             Ok(_) => unreadable_since = None,
+            Err(error) if crate::browser::is_disconnect_error(&error) => return Err(error),
             Err(error) => {
                 let since = *unreadable_since.get_or_insert_with(Instant::now);
                 ensure!(

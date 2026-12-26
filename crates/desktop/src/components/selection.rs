@@ -9,6 +9,12 @@ use std::time::Instant;
 #[derive(Clone, Default)]
 pub(crate) struct SelectionStates(Rc<RefCell<HashMap<String, SelectionState>>>);
 
+impl SelectionStates {
+    pub(crate) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
 struct SelectionState {
     selected: bool,
     opacity: Transition,

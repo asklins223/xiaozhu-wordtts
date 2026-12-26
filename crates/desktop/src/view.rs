@@ -52,6 +52,14 @@ pub(super) struct ViewMotion {
     playback_height: Rc<Cell<Pixels>>,
 }
 
+impl ViewMotion {
+    pub(crate) fn clear_job(&mut self) {
+        self.review_paper.clear();
+        self.selection.clear();
+        self.reveals.clear();
+    }
+}
+
 const PLAN_WIDTH: f32 = 376.;
 const PLAN_INSET: f32 = 18.;
 
@@ -248,12 +256,17 @@ impl Render for Desktop {
                     }
                 }),
             )
-            .on_action(
-                cx.listener(|this, _: &OpenDocument, window, cx| this.show_files(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &OpenDocument, window, cx| {
+                if this.overlay.is_none() && this.document_import.is_none() {
+                    this.show_files(window, cx);
+                }
+            }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| tray::close_window(window)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !event.is_held {
+                if event.keystroke.key == "escape"
+                    && !event.is_held
+                    && this.document_import.is_none()
+                {
                     if this.front_panel() == Some(Overlay::Automation) {
                         this.close_overlay_panel(window, cx);
                     } else if this.overlay.is_some() {
@@ -265,8 +278,7 @@ impl Render for Desktop {
             }))
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    let purpose = this.drop_purpose(event.drag(cx).paths());
-                    if this.file_drop.replace(purpose) != Some(purpose) {
+                    if this.update_file_drop(event.drag(cx).paths()) {
                         cx.notify();
                     }
                 }),
@@ -383,7 +395,7 @@ impl Desktop {
                 selected,
                 palette.selected,
                 10.,
-                !self.appearance.reduced_motion && !self.keyboard_focus,
+                !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
             ))
             .child(control)
     }
@@ -405,11 +417,7 @@ impl Desktop {
         .into_iter()
         .filter(|(id, _, _, _)| *id != "open" || filename.is_some())
         .map(|(id, label, symbol, action)| {
-            let has_update = id == "settings"
-                && self
-                    .available_update
-                    .as_ref()
-                    .is_some_and(|update| !update.required);
+            let has_update = id == "settings" && self.available_update.is_some();
             let glyph = div()
                 .relative()
                 .size(px(19.))
@@ -1179,9 +1187,9 @@ impl Desktop {
             }
             primary = Some(self.control(
                 "workflow-progress",
-                "查看进度",
+                "执行状态",
                 Tone::Secondary,
-                true,
+                self.overlay.is_none(),
                 palette,
                 cx,
                 |this, window, cx| this.present(Overlay::Automation, window, cx),

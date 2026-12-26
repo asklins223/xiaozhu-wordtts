@@ -24,6 +24,8 @@ use crate::error::ServiceError;
 use crate::store::{FileRevision, Store, file_revision};
 
 static SLOT_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn exclusive() -> Result<MutexGuard<'static, ()>, ServiceError> {
     SLOT_LOCK
@@ -32,8 +34,9 @@ pub(super) fn exclusive() -> Result<MutexGuard<'static, ()>, ServiceError> {
 }
 
 pub(super) fn self_test(root: &Path, slot: Slot, file: &Path) -> Result<(), ServiceError> {
+    let guard = exclusive()?;
     let runtime = runtime::ensure(root)?;
-    let session = launch(exclusive()?, slot, &runtime, file).map_err(|error| {
+    let session = launch(guard, slot, &runtime, file).map_err(|error| {
         ServiceError::conflict(format!("模型启动自检失败，原模型未替换 · {error}"))
     })?;
     match slot {
@@ -210,60 +213,100 @@ pub(crate) struct Translation {
     pub(crate) model_sha256: String,
 }
 
+/// 复用同一个本机翻译会话处理一批未命中缓存的课名，避免逐条启停 `llama-server`。
+pub(crate) struct TranslationModel<'a> {
+    store: &'a Store,
+    session: OnceCell<Result<(LocalModel, Identity), String>>,
+}
+
+impl<'a> TranslationModel<'a> {
+    pub(crate) fn new(store: &'a Store) -> Self {
+        Self {
+            store,
+            session: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn translate(
+        &self,
+        source: &str,
+        language: Language,
+    ) -> Result<Translation, ServiceError> {
+        let path = model::path(&self.store.root, Slot::Translation);
+        let cache = &self.store.model_answers.translations;
+        if let Some(revision) = file_revision(&path)
+            && let Some((_, _, _, result)) = cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .find(|(file, target, title, _)| {
+                    *file == revision && *target == language && title == source
+                })
+        {
+            return Ok(result.clone());
+        }
+        let (session, identity) = self
+            .session
+            .get_or_init(|| {
+                LocalModel::start(self.store, Slot::Translation).map_err(|error| error.message)
+            })
+            .as_ref()
+            .map_err(|message| ServiceError::conflict(message.clone()))?;
+        // 两种指令在 74 组乐学真实课名上实测各占优一个方向：中译英用旧版指令
+        // （完全命中 16 对 13），英译中用续训指令（16 对 11）。
+        let prompt = match language {
+            Language::English => format!(
+                "把这条英语教材的课名译成英文。保留作品名和作者信息，只输出课名。\n课名：{source}"
+            ),
+            Language::Chinese => format!(
+                "把教材或读物课名翻译成简体中文。保留人物、数字和标点语气，只写译文。\n课名：{source}"
+            ),
+        };
+        let text = session
+            .infer(&prompt, 72)
+            .map(|content| {
+                content
+                    .trim()
+                    .trim_matches(['"', '“', '”'])
+                    .trim()
+                    .to_owned()
+            })
+            .map_err(|error| {
+                eprintln!("本机课名翻译失败：{error:#}");
+                ServiceError::conflict("本机课名翻译暂不可用，请重试或手动填写")
+            })?;
+        check_revision(&path, identity)?;
+        let result = Translation {
+            text,
+            model_sha256: identity.sha256.clone(),
+        };
+        let mut answers = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if answers.len() == CACHED_ANSWERS {
+            answers.pop_front();
+        }
+        answers.push_back((identity.revision, language, source.into(), result.clone()));
+        Ok(result)
+    }
+}
+
 pub(crate) fn translate(
     store: &Store,
     source: &str,
     language: Language,
 ) -> Result<Translation, ServiceError> {
-    let path = model::path(&store.root, Slot::Translation);
-    let cache = &store.model_answers.translations;
-    if let Some(revision) = file_revision(&path)
-        && let Some((_, _, _, result)) =
-            cache
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(file, target, title, _)| {
-                    *file == revision && *target == language && title == source
-                })
-    {
-        return Ok(result.clone());
-    }
-    let (session, identity) = LocalModel::start(store, Slot::Translation)?;
-    // 两种指令在 74 组乐学真实课名上实测各占优一个方向：中译英用旧版指令
-    // （完全命中 16 对 13），英译中用续训指令（16 对 11）。
-    let prompt = match language {
-        Language::English => format!(
-            "把这条英语教材的课名译成英文。保留作品名和作者信息，只输出课名。\n课名：{source}"
-        ),
-        Language::Chinese => format!(
-            "把教材或读物课名翻译成简体中文。保留人物、数字和标点语气，只写译文。\n课名：{source}"
-        ),
-    };
-    let text = session
-        .infer(&prompt, 72)
-        .map(|content| {
-            content
-                .trim()
-                .trim_matches(['"', '“', '”'])
-                .trim()
-                .to_owned()
-        })
-        .map_err(|error| {
-            eprintln!("本机课名翻译失败：{error:#}");
-            ServiceError::conflict("本机课名翻译暂不可用，请重试或手动填写")
-        })?;
-    check_revision(&path, &identity)?;
-    let result = Translation {
-        text,
-        model_sha256: identity.sha256,
-    };
-    let mut answers = cache.lock().unwrap();
-    if answers.len() == CACHED_ANSWERS {
-        answers.pop_front();
-    }
-    answers.push_back((identity.revision, language, source.into(), result.clone()));
-    Ok(result)
+    TranslationModel::new(store).translate(source, language)
+}
+
+#[allow(dead_code)]
+pub(crate) fn translate_batch(
+    store: &Store,
+    items: &[(&str, Language)],
+) -> Result<Vec<Translation>, ServiceError> {
+    let model = TranslationModel::new(store);
+    items
+        .iter()
+        .map(|&(source, language)| model.translate(source, language))
+        .collect()
 }
 
 fn check_revision(path: &Path, identity: &Identity) -> Result<(), ServiceError> {
@@ -373,4 +416,78 @@ fn launch(
         key,
         agent,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_acquires_exclusive_lock_before_ensuring_runtime() -> Result<()> {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir()?;
+        let _held = SLOT_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let error = self_test(
+            dir.path(),
+            Slot::Translation,
+            &dir.path().join("missing.gguf"),
+        )
+        .expect_err("持锁时自检应在准备运行时前立即返回冲突");
+        assert!(
+            error.message.contains("正在使用本机模型"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !dir.path().join("runtime").exists(),
+            "持锁时不应触发运行时下载或目录变更"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn translate_batch_reuses_cached_entries_without_starting_runtime() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().to_path_buf())?;
+        let path = model::path(&store.root, Slot::Translation);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, b"fixture")?;
+        let revision = file_revision(&path).context("缺少文件修订号")?;
+        {
+            let mut cache = store
+                .model_answers
+                .translations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cache.push_back((
+                revision,
+                Language::Chinese,
+                "A Little Bridge".into(),
+                Translation {
+                    text: "一座小桥".into(),
+                    model_sha256: "sha-1".into(),
+                },
+            ));
+            cache.push_back((
+                revision,
+                Language::English,
+                "春天的故事".into(),
+                Translation {
+                    text: "Story of Spring".into(),
+                    model_sha256: "sha-1".into(),
+                },
+            ));
+        }
+        let results = translate_batch(
+            &store,
+            &[
+                ("A Little Bridge", Language::Chinese),
+                ("春天的故事", Language::English),
+            ],
+        )?;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].text, "一座小桥");
+        assert_eq!(results[1].text, "Story of Spring");
+        Ok(())
+    }
 }

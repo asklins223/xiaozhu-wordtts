@@ -10,9 +10,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use wordtts_protocol::{
     AutomationAssessment, AutomationGoal, AutomationRunRequest, AutomationState,
-    AutomationStopRequest, GenerateRequest, Job, JobPage, JobProgress, Language, SegmentEdit,
-    SystemInputState, VersionRequest, Voice, VoiceCatalogStatus, VoiceSettings,
-    VoiceSettingsRequest,
+    AutomationStopRequest, GenerateRequest, Job, JobPage, JobProgress, Language,
+    MAX_JSON_RESPONSE_BYTES, SegmentEdit, Stage, SystemInputState, VersionRequest, Voice,
+    VoiceCatalogStatus, VoiceSettings, VoiceSettingsRequest,
 };
 
 use super::{ToolError, ToolResult, WordTtsMcp, reply};
@@ -196,12 +196,32 @@ impl WordTtsMcp {
                 .call(move |api| {
                     let path = format!("/jobs/{}", args.job_id);
                     let workflow: AutomationState = api.get(&format!("{path}/workflow"))?;
-                    let progress: JobProgress = api.get(&format!("{path}/progress"))?;
-                    let input: Option<SystemInputState> =
-                        api.get(&format!("{path}/system-input"))?;
-                    let input = if input.is_some() {
-                        let job: Job = api.get(&path)?;
-                        input.filter(|state| state.current_for(&job))
+                    let progress_response = api.get_file(&format!("{path}/progress"))?;
+                    let generation = progress_response
+                        .headers()
+                        .get("x-wordtts-generation")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok());
+                    let progress: JobProgress = progress_response
+                        .into_body()
+                        .into_with_config()
+                        .limit(MAX_JSON_RESPONSE_BYTES)
+                        .read_json()
+                        .map_err(ToolError::internal)?;
+                    let input = if progress.stage == Stage::Accepted {
+                        let input: Option<SystemInputState> =
+                            api.get(&format!("{path}/system-input"))?;
+                        match (input, generation) {
+                            (Some(state), Some(generation)) => {
+                                (state.plan.audio_revision == generation && state.consistent())
+                                    .then_some(state)
+                            }
+                            (Some(state), None) if state.consistent() => {
+                                let job: Job = api.get(&path)?;
+                                state.current_for(&job).then_some(state)
+                            }
+                            _ => None,
+                        }
                     } else {
                         None
                     };

@@ -72,24 +72,72 @@ fn installed_version() -> Result<Option<(PathBuf, Version)>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("无法读取现有安装信息"),
     };
-    let path = PathBuf::from(key.get_value::<std::ffi::OsString, _>("InstallLocation")?);
-    ensure!(path.is_absolute(), "现有安装目录无效");
+    let Ok(location) = key.get_value::<std::ffi::OsString, _>("InstallLocation") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(location);
+    if !path.is_absolute() {
+        return Ok(None);
+    }
     // Velopack can leave its registry entry after a failed or interrupted uninstall.
     if !path.join("Update.exe").is_file() {
         return Ok(None);
     }
-    let xml = fs::read_to_string(path.join("current").join("sq.version"))
-        .context("无法读取现有安装版本")?;
-    let manifest = roxmltree::Document::parse(&xml)?;
+    let Ok(xml) = fs::read_to_string(path.join("current").join("sq.version")) else {
+        return Ok(None);
+    };
+    let Ok(manifest) = roxmltree::Document::parse(&xml) else {
+        return Ok(None);
+    };
     let value = |name| {
         manifest
             .descendants()
             .find(|node| node.has_tag_name(name))
             .and_then(|node| node.text())
     };
-    ensure!(value("id") == Some(INSTALL_FOLDER), "现有安装目录无效");
-    let version = Version::parse(value("version").context("现有安装版本无效")?)?;
+    if value("id") != Some(INSTALL_FOLDER) {
+        return Ok(None);
+    }
+    let Some(version) = value("version").and_then(|text| Version::parse(text).ok()) else {
+        return Ok(None);
+    };
     Ok(Some((path, version)))
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    if let (Ok(left), Ok(right)) = (fs::canonicalize(left), fs::canonicalize(right)) {
+        return left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase();
+    }
+    normalize_path(left) == normalize_path(right)
+}
+
+fn normalize_path(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                let raw = prefix.as_os_str().to_string_lossy();
+                let trimmed = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{rest}")
+                } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                    rest.to_owned()
+                } else {
+                    raw.into_owned()
+                };
+                parts.push(trimmed.to_lowercase());
+            }
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            std::path::Component::Normal(segment) => {
+                parts.push(segment.to_string_lossy().to_lowercase());
+            }
+        }
+    }
+    parts.join(r"\")
 }
 
 pub(super) fn validate_destination(path: &Path) -> Result<()> {
@@ -98,7 +146,7 @@ pub(super) fn validate_destination(path: &Path) -> Result<()> {
         "请选择应用安装目录"
     );
     if let Some((installed, _)) = installed_version()? {
-        ensure!(installed == path, "已存在安装，请使用原安装目录");
+        ensure!(same_path(&installed, path), "已存在安装，请使用原安装目录");
         return Ok(());
     }
     match fs::symlink_metadata(path) {
@@ -162,9 +210,10 @@ pub(super) fn install(options: &InstallOptions) -> Result<Vec<String>> {
         exit.success(),
         "安装失败（{exit}），请检查目录权限和剩余磁盘空间"
     );
-    let installed = installed_version()?.context("安装完成后找不到 Windows 卸载登记")?;
+    let (installed_path, installed_ver) =
+        installed_version()?.context("安装完成后找不到 Windows 卸载登记")?;
     ensure!(
-        installed == (options.destination.clone(), package_version()?),
+        same_path(&installed_path, &options.destination) && installed_ver == package_version()?,
         "安装目录或版本校验失败"
     );
     ensure!(
@@ -270,11 +319,7 @@ fn shortcut_points_to_app(path: &Path, root: &Path) -> bool {
     let Ok(target) = read() else { return false };
     [root.join(APP_EXE), root.join("current").join(APP_EXE)]
         .iter()
-        .any(|app| {
-            target == *app
-                || fs::canonicalize(&target)
-                    .is_ok_and(|target| fs::canonicalize(app).is_ok_and(|app| target == app))
-        })
+        .any(|app| same_path(&target, app))
 }
 
 fn set_shortcut(root: &Path, folder: &GUID, chosen: bool) -> Result<()> {

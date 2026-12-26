@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -31,9 +32,39 @@ struct Asset {
     sha256: &'static str,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct AssetStamp {
+    bytes: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct VerifiedModel {
+    path: PathBuf,
+    stamps: [AssetStamp; FILES.len()],
+}
+
+static VERIFIED: OnceLock<Mutex<Option<VerifiedModel>>> = OnceLock::new();
+
 pub(crate) fn directory(root: &Path) -> PathBuf {
     root.join("recognition")
         .join(format!("sensevoice-{MODEL_REVISION}"))
+}
+
+pub(crate) fn cleanup_stale_downloads(root: &Path) {
+    let Ok(entries) = fs::read_dir(root.join("recognition")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("download-")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 pub(crate) fn installed(root: &Path) -> bool {
@@ -42,10 +73,31 @@ pub(crate) fn installed(root: &Path) -> bool {
 
 pub(super) fn installed_path(root: &Path) -> Option<PathBuf> {
     let path = directory(root);
-    FILES
+    let mut stamps = Vec::with_capacity(FILES.len());
+    for asset in &FILES {
+        stamps.push(asset_stamp(&path.join(asset.name), asset)?);
+    }
+    let stamps: [AssetStamp; FILES.len()] = stamps.try_into().ok()?;
+    let candidate = VerifiedModel {
+        path: path.clone(),
+        stamps,
+    };
+    let cache = VERIFIED.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && guard.as_ref() == Some(&candidate)
+    {
+        return Some(path);
+    }
+    if FILES
         .iter()
-        .all(|asset| valid_asset(&path.join(asset.name), asset))
-        .then_some(path)
+        .all(|asset| sha256_file(&path.join(asset.name)).is_ok_and(|hash| hash == asset.sha256))
+    {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(candidate);
+        }
+        return Some(path);
+    }
+    None
 }
 
 pub(crate) fn ensure_model(
@@ -116,12 +168,18 @@ pub(crate) fn ensure_model(
     Ok(path)
 }
 
-fn valid_asset(path: &Path, asset: &Asset) -> bool {
-    let Ok(metadata) = path.symlink_metadata() else {
-        return false;
-    };
+fn asset_stamp(path: &Path, asset: &Asset) -> Option<AssetStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = path.symlink_metadata().ok()?;
     if !metadata.is_file() || metadata.len() != asset.bytes {
-        return false;
+        return None;
     }
-    sha256_file(path).is_ok_and(|hash| hash == asset.sha256)
+    Some(AssetStamp {
+        bytes: metadata.len(),
+        modified: metadata.modified().ok()?,
+        #[cfg(unix)]
+        inode: metadata.ino(),
+    })
 }

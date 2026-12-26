@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
@@ -15,7 +15,7 @@ use wordtts_protocol::{
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, ServiceError};
 use crate::store::{
     FileRevision, Store, file_revision, now, read_json, write_cache_json, write_json,
 };
@@ -34,6 +34,43 @@ fn exports_dir(data: &Path) -> PathBuf {
 
 const EVENT_FILES: [&str; 2] = ["events.jsonl", "events.1.jsonl"];
 const EVENTS_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_KEPT_EXPORTS: usize = 5;
+
+struct PartCleanup(Option<PathBuf>);
+
+impl PartCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn cleanup_stale(data: &Path) {
+    let Ok(entries) = fs::read_dir(exports_dir(data)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.')
+            && name.ends_with(".part")
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct EventLog {
@@ -381,20 +418,30 @@ fn export_index(data: &Path) -> Vec<CollectionExport> {
     read_json::<Vec<CollectionExport>>(&path).unwrap_or_default()
 }
 
-pub fn export(store: &Store, full: bool) -> Result<CollectionExport> {
+pub fn export(store: &Store, full: bool) -> Result<CollectionExport, ServiceError> {
     let data = &store.root;
     let mut jobs = store.all_jobs()?;
     jobs.retain(|job| full || !job.archived);
-    ensure!(!jobs.is_empty(), "还没有可导出的采集数据");
-    for job in jobs.iter().filter(|_| full) {
-        capture_inner(store, job)?;
+    if jobs.is_empty() {
+        return Err(ServiceError::conflict("还没有可导出的采集数据"));
     }
-    fs::create_dir_all(exports_dir(data))?;
+    for job in jobs.iter().filter(|_| full) {
+        capture_inner(store, job).map_err(|error| {
+            let text = error.to_string();
+            if text.contains("任务已变化") || text.contains("任务不存在") {
+                ServiceError::conflict("导出期间任务已变化，请重试")
+            } else {
+                ServiceError::internal(error)
+            }
+        })?;
+    }
+    fs::create_dir_all(exports_dir(data)).map_err(ServiceError::internal)?;
     let id = format!("{}-{}", now(), Uuid::new_v4().simple());
     let zip_path = exports_dir(data).join(format!("{id}.zip"));
     let staged = exports_dir(data).join(format!(".{id}.part"));
-    let file = crate::store::private_file(&staged)?;
-    let result = (|| -> Result<()> {
+    let mut cleanup = PartCleanup::new(staged.clone());
+    let file = BufWriter::new(crate::store::private_file(&staged).map_err(ServiceError::internal)?);
+    (|| -> Result<()> {
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let mut manifest = Vec::new();
@@ -541,44 +588,54 @@ pub fn export(store: &Store, full: bool) -> Result<CollectionExport> {
         }))?;
         zip.start_file("manifest.json", options)?;
         zip.write_all(&manifest_bytes)?;
-        zip.finish()?;
+        let mut writer = zip.finish()?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
         Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(staged);
-        return Err(error);
-    }
-    let hash = crate::speech::sha256_file(&staged)?;
+    })()
+    .map_err(ServiceError::internal)?;
+    let hash = crate::speech::sha256_file(&staged).map_err(ServiceError::internal)?;
     let _files = store.collection_files.lock().unwrap();
     if jobs.iter().any(|job| {
         !store
             .status(job.id)
             .is_ok_and(|(p, _)| p.version == job.version)
     }) {
-        fs::remove_file(&staged)?;
-        anyhow::bail!("导出期间任务已变化，请重试");
+        return Err(ServiceError::conflict("导出期间任务已变化，请重试"));
     }
-    fs::rename(&staged, &zip_path)?;
+    fs::rename(&staged, &zip_path).map_err(ServiceError::internal)?;
+    cleanup.disarm();
     let record = CollectionExport {
         id,
         created_at: now(),
-        bytes: fs::metadata(&zip_path)?.len(),
+        bytes: fs::metadata(&zip_path)
+            .map_err(ServiceError::internal)?
+            .len(),
         sha256: hash,
         tasks: jobs.len(),
     };
     let mut index = export_index(data);
     index.push(record.clone());
-    write_json(&exports_dir(data).join("index.json"), &index)?;
+    let stale: Vec<_> = if index.len() > MAX_KEPT_EXPORTS {
+        index.drain(..index.len() - MAX_KEPT_EXPORTS).collect()
+    } else {
+        Vec::new()
+    };
+    write_json(&exports_dir(data).join("index.json"), &index).map_err(ServiceError::internal)?;
+    for old in stale {
+        let _ = fs::remove_file(exports_dir(data).join(format!("{}.zip", old.id)));
+    }
     record_event(
         store,
         "export",
         json!({"tasks": record.tasks, "bytes": record.bytes}),
-    )?;
+    )
+    .map_err(ServiceError::internal)?;
     Ok(record)
 }
 
-fn add_bytes(
-    zip: &mut ZipWriter<fs::File>,
+fn add_bytes<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
     manifest: &mut Vec<Value>,
     name: &str,
     data: &[u8],
@@ -590,8 +647,8 @@ fn add_bytes(
     Ok(())
 }
 
-fn add_file(
-    zip: &mut ZipWriter<fs::File>,
+fn add_file<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
     manifest: &mut Vec<Value>,
     name: String,
     path: &Path,
@@ -620,10 +677,19 @@ fn add_file(
     Ok(())
 }
 
-pub fn export_path(store: &Store, id: &str) -> Result<PathBuf> {
-    ensure!(!id.contains('/') && !id.contains('\\'), "导出编号无效");
+pub fn export_path(store: &Store, id: &str) -> Result<PathBuf, ServiceError> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.chars().any(char::is_control)
+    {
+        return Err(ServiceError::invalid("导出编号无效"));
+    }
     let path = exports_dir(&store.root).join(format!("{id}.zip"));
-    ensure!(path.exists(), "找不到这次导出的数据包");
+    if !path.is_file() {
+        return Err(ServiceError::not_found("找不到这次导出的数据包"));
+    }
     Ok(path)
 }
 
@@ -775,6 +841,39 @@ mod tests {
         assert!(audio_complete(&store, &job));
         job.audio[0].segment_id = 2;
         assert!(!audio_complete(&store, &job));
+        Ok(())
+    }
+
+    #[test]
+    fn export_prunes_older_packages_and_cleanup_removes_orphaned_parts() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_path_buf())?;
+        let job = job(Stage::Ready, 1, None);
+        let source = directory.path().join("source.docx");
+        fs::write(&source, b"docx")?;
+        store.create(&job, Vec::new(), None, Some((&source, SourceFormat::Docx)))?;
+        fs::create_dir_all(store.generation_dir(&job))?;
+        fs::write(store.clip_path(&job, 1), b"mp3")?;
+
+        let mut ids = Vec::new();
+        for _ in 0..7 {
+            ids.push(export(&store, false)?.id);
+        }
+        assert_eq!(export_index(&store.root).len(), MAX_KEPT_EXPORTS);
+        for old in &ids[..2] {
+            let err = export_path(&store, old).unwrap_err();
+            assert!(matches!(err.kind, ErrorKind::NotFound));
+        }
+        for kept in &ids[2..] {
+            assert!(export_path(&store, kept)?.is_file());
+        }
+        let invalid = export_path(&store, "../escape").unwrap_err();
+        assert!(matches!(invalid.kind, ErrorKind::InvalidInput));
+
+        let orphan = exports_dir(&store.root).join(".orphan.part");
+        fs::write(&orphan, b"partial")?;
+        cleanup_stale(&store.root);
+        assert!(!orphan.exists());
         Ok(())
     }
 }

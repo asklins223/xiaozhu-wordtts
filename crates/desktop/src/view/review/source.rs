@@ -88,7 +88,7 @@ impl Desktop {
             selected,
             self.view_motion.review.clone(),
             palette,
-            !self.appearance.reduced_motion && !self.keyboard_focus,
+            !self.appearance.reduced_motion && !self.keyboard_focus && !cx.reduce_motion(),
         );
         rail.track()
             .child(rail.item(

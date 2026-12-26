@@ -3,8 +3,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,7 +32,24 @@ pub struct Client {
     root: PathBuf,
     agent: Agent,
     avatars: Arc<avatar::AvatarCache>,
+    samples: Arc<SampleCache>,
 }
+
+struct SampleCache {
+    generation: AtomicU64,
+    write_lock: Mutex<()>,
+}
+
+impl Default for SampleCache {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            write_lock: Mutex::new(()),
+        }
+    }
+}
+
+static CONNECT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug)]
 pub(crate) struct IncompatibleBackend;
@@ -51,6 +68,10 @@ impl Client {
     }
 
     fn connect_at(root: &Path) -> Result<Self> {
+        let _guard = CONNECT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         match Self::discover(root) {
             Ok(client) => return Ok(client),
             Err(error) if error.is::<IncompatibleBackend>() => return Err(error),
@@ -117,6 +138,7 @@ impl Client {
             root: root.to_owned(),
             agent,
             avatars: Arc::new(avatar::AvatarCache::new(root)),
+            samples: Arc::new(SampleCache::default()),
         };
         let (url, authorization) = client.target("/health");
         let health: Health = read_json(
@@ -193,8 +215,8 @@ impl Client {
     }
 
     pub fn voice_sample(&self, voice: &Voice, job: Option<Uuid>) -> Result<PathBuf> {
+        let generation = self.samples.generation.load(Ordering::SeqCst);
         let directory = self.root.join("desktop-cache").join("voice-samples");
-        fs::create_dir_all(&directory)?;
         let mut fingerprint = DefaultHasher::new();
         voice.id.hash(&mut fingerprint);
         voice.sample_url.hash(&mut fingerprint);
@@ -203,6 +225,7 @@ impl Client {
             .metadata()
             .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
         {
+            touch_modified(&path);
             return Ok(path);
         }
         let response = success(self.voice_asset(&voice.id, VoiceAssetKind::Sample, job)?)?;
@@ -213,7 +236,18 @@ impl Client {
                 .is_some_and(|value| value == "audio/mpeg"),
             "音色样音格式异常"
         );
+        let _guard = self
+            .samples
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("音色缓存暂不可用"))?;
+        ensure!(
+            self.samples.generation.load(Ordering::SeqCst) == generation,
+            "音色缓存已清理，请重新试听"
+        );
+        fs::create_dir_all(&directory)?;
         write_response(response, &path, None)?;
+        prune_flat_cache(&directory, &path, 128 * 1024 * 1024);
         Ok(path)
     }
 
@@ -228,6 +262,12 @@ impl Client {
     /// 清掉本机音色缩略图和样音；仍在进行中的下载不能重新写入旧缓存。
     pub fn clear_local_voice_cache(&self) -> Result<()> {
         self.avatars.clear()?;
+        let _guard = self
+            .samples
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("音色缓存暂不可用"))?;
+        self.samples.generation.fetch_add(1, Ordering::SeqCst);
         let directory = self.root.join("desktop-cache").join("voice-samples");
         if directory.is_dir() {
             std::fs::remove_dir_all(&directory)
@@ -258,15 +298,15 @@ impl Client {
         }
     }
 
-    pub fn archive_job(&self, id: Uuid, expected_version: u64, archived: bool) -> Result<()> {
-        self.post::<Job>(
+    pub fn archive_job(&self, id: Uuid, expected_version: u64, archived: bool) -> Result<Job> {
+        let job: Job = self.post(
             &format!("/jobs/{id}/archive"),
             &serde_json::json!({"expected_version": expected_version, "archived": archived}),
         )?;
         if archived {
             self.clear_audio_cache(id);
         }
-        Ok(())
+        Ok(job)
     }
 
     pub fn delete_job(&self, id: Uuid, version: u64) -> Result<()> {
@@ -375,7 +415,9 @@ impl Client {
         expected_version: u64,
         selection: Option<&wordtts_protocol::RecordingSelection>,
         paths: &[PathBuf],
+        cancelled: Arc<AtomicBool>,
     ) -> Result<RecordingImport> {
+        ensure!(!cancelled.load(Ordering::Relaxed), "已取消导入");
         let files = crate::local::collect_audio_files(paths)?;
         let is_zip = |path: &Path| {
             path.extension()
@@ -386,6 +428,11 @@ impl Client {
         let mut temporary;
         if files.len() == 1 && is_zip(&files[0]) {
             archive = File::open(&files[0]).context("无法读取音频 ZIP")?;
+            let bytes = archive.metadata()?.len();
+            ensure!(
+                bytes <= wordtts_protocol::MAX_RECORDING_TOTAL_BYTES,
+                "音频总大小超过 4 GB"
+            );
         } else {
             ensure!(!files.iter().any(|path| is_zip(path)), "请单独选择音频 ZIP");
             temporary = tempfile::NamedTempFile::new()?;
@@ -395,6 +442,7 @@ impl Client {
                 .large_file(true);
             let mut total = 0_u64;
             for (index, source) in files.iter().enumerate() {
+                ensure!(!cancelled.load(Ordering::Relaxed), "已取消导入");
                 let name = source
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -411,23 +459,38 @@ impl Client {
                     "音频总大小超过 4 GB"
                 );
                 zip.start_file(format!("{index}/{name}"), options)?;
-                io::copy(&mut BufReader::new(file), &mut zip)?;
+                let mut reader = CancellableReader {
+                    inner: BufReader::new(file),
+                    cancelled: cancelled.clone(),
+                };
+                io::copy(&mut reader, &mut zip)?;
             }
+            ensure!(!cancelled.load(Ordering::Relaxed), "已取消导入");
             zip.finish()?.flush()?;
             archive = temporary.reopen()?;
         }
+        let archive_len = archive.metadata()?.len();
+        ensure!(!cancelled.load(Ordering::Relaxed), "已取消导入");
         let (url, authorization) = self.target(&format!("/jobs/{id}/audio-import"));
         let mut request = self
             .agent
             .post(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(900)))
+            .build()
             .query("expected_version", &expected_version.to_string());
         if let Some(selection) = selection {
             request = request.query("selection", selection.as_str());
         }
+        let body = ureq::SendBody::from_owned_reader(CancellableReader {
+            inner: archive,
+            cancelled,
+        });
         let response = request
             .header(header::AUTHORIZATION, authorization)
             .header(header::CONTENT_TYPE, "application/zip")
-            .send(archive)
+            .header(header::CONTENT_LENGTH, archive_len.to_string())
+            .send(body)
             .context("无法上传录音")?;
         read_json(response)
     }
@@ -723,9 +786,7 @@ impl Client {
             ))?;
             write_response(response, &path, None)?;
         }
-        if let Ok(file) = fs::File::open(&path) {
-            let _ = file.set_modified(SystemTime::now());
-        }
+        touch_modified(&path);
         if prune_due() {
             self.prune_audio_cache(&path);
         }
@@ -805,7 +866,7 @@ impl Client {
 
     fn get_response(&self, path: &str) -> Result<Response<ureq::Body>> {
         match self.send_get(path) {
-            Err(_) => {
+            Err(error) if is_reconnectable(&error) => {
                 let client = Self::connect_at(&self.root)?;
                 let endpoint = client.endpoint.read().unwrap().clone();
                 *self.endpoint.write().unwrap() = endpoint;
@@ -857,6 +918,72 @@ fn prune_due() -> bool {
     }
     *last = Some(now);
     true
+}
+
+pub(super) fn touch_modified(path: &Path) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .or_else(|_| File::open(path));
+    if let Ok(file) = file {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+pub(super) fn prune_flat_cache(directory: &Path, keep: &Path, limit: u64) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        if let Ok(metadata) = entry.metadata()
+            && metadata.is_file()
+        {
+            files.push((
+                entry.path(),
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                metadata.len(),
+            ));
+        }
+    }
+    let mut total = files.iter().map(|(_, _, size)| *size).sum::<u64>();
+    if total <= limit {
+        return;
+    }
+    files.sort_by_key(|(_, modified, _)| *modified);
+    for (path, _, size) in files {
+        if total <= limit {
+            break;
+        }
+        if path != keep && fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+fn is_reconnectable(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<ureq::Error>() {
+        Some(ureq::Error::Timeout(_)) => false,
+        Some(ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::Io(_)) => {
+            true
+        }
+        Some(_) => false,
+        None => false,
+    }
+}
+
+struct CancellableReader<R> {
+    inner: R,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for CancellableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::other("已取消导入"));
+        }
+        self.inner.read(buf)
+    }
 }
 
 fn success(response: Response<ureq::Body>) -> Result<Response<ureq::Body>> {

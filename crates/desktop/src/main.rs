@@ -101,7 +101,8 @@ struct Desktop {
     startup: startup::Startup,
     available_update: Option<startup::UpdateNotice>,
     update_state: startup::UpdateState,
-    file_drop: Option<file_drop::DropPurpose>,
+    file_drop: Option<file_drop::FileDropState>,
+    dialog_open: bool,
     keyboard_focus: bool,
     focus: FocusHandle,
     focus_items: HashMap<String, FocusHandle>,
@@ -131,6 +132,7 @@ struct Desktop {
     error: Option<String>,
     /// 当前 error 是否来自生成轮询失败，避免清掉命令类错误。
     poll_error: bool,
+    poll_failures: u32,
     notice: Option<Notice>,
     player: Option<Rc<Player>>,
     inline_progress: gpui::Entity<InlineProgress>,
@@ -171,6 +173,7 @@ impl Desktop {
             available_update: None,
             update_state: startup::UpdateState::Checking,
             file_drop: None,
+            dialog_open: false,
             keyboard_focus: false,
             focus,
             focus_items: HashMap::new(),
@@ -199,6 +202,7 @@ impl Desktop {
             document_import: None,
             error: None,
             poll_error: false,
+            poll_failures: 0,
             notice: None,
             player: None,
             inline_progress: cx.new(|_| InlineProgress::default()),
@@ -266,7 +270,7 @@ impl Desktop {
     }
 
     fn show_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.client.is_none() {
+        if self.busy.is_some() || self.client.is_none() || self.dialog_open {
             return;
         }
         self.prompt_for_document(cx);
@@ -274,6 +278,10 @@ impl Desktop {
     }
 
     fn prompt_for_document(&mut self, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -283,9 +291,12 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |desktop, cx| {
+                desktop.dialog_open = false;
                 match result {
                     Ok(Ok(Some(paths))) => {
-                        if let [path] = paths.as_slice() {
+                        if desktop.busy.is_some() {
+                            desktop.error = Some("当前有操作正在进行，请稍后再导入文稿".into());
+                        } else if let [path] = paths.as_slice() {
                             desktop.import(path.clone(), cx);
                         } else {
                             desktop.error = Some("每次导入一份文稿".into());
@@ -402,14 +413,37 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.update_history(id, false, cx, move |client| {
-            client.archive_job(id, version, archived)
+            client.archive_job(id, version, archived).map(Some)
         });
     }
 
     fn delete_history_job(&mut self, id: Uuid, version: u64, cx: &mut Context<Self>) {
         if self.history.action == Some(app::HistoryChoice::Delete(id)) {
-            self.update_history(id, true, cx, move |client| client.delete_job(id, version));
+            self.update_history(id, true, cx, move |client| {
+                client.delete_job(id, version).map(|()| None)
+            });
         }
+    }
+
+    fn clear_active_job(&mut self, cx: &mut Context<Self>) {
+        self.close_recording_review(cx);
+        self.stop_audio();
+        self.receive_speech_login(None);
+        self.clear_workflow();
+        self.clear_system_input();
+        self.polling_revision = self.polling_revision.wrapping_add(1);
+        self.poll_failures = 0;
+        self.poll_error = false;
+        self.job = None;
+        self.adjustments = None;
+        self.voice_ui.dirty = false;
+        self.progress = None;
+        self.selected = None;
+        self.review_revision += 1;
+        self.review_assets.cancel();
+        self.review = review::ReviewState::default();
+        self.view_motion.clear_job();
+        self.focus_items.clear();
     }
 
     fn update_history(
@@ -417,7 +451,7 @@ impl Desktop {
         id: Uuid,
         deleted: bool,
         cx: &mut Context<Self>,
-        update: impl FnOnce(Client) -> anyhow::Result<()> + Send + 'static,
+        update: impl FnOnce(Client) -> anyhow::Result<Option<Job>> + Send + 'static,
     ) {
         let Some(client) = self.client.clone() else {
             return;
@@ -434,21 +468,16 @@ impl Desktop {
             move |this, result, cx| {
                 this.history.mutating = false;
                 match result {
-                    Ok(()) => {
+                    Ok(updated) => {
                         if deleted {
                             this.discard_queued_choices(id, cx);
                         }
                         if deleted && this.job.as_ref().is_some_and(|job| job.id == id) {
-                            this.close_recording_review(cx);
-                            this.stop_audio();
-                            this.undock_plan();
-                            this.job = None;
-                            this.progress = None;
-                            this.selected = None;
-                            this.review_revision += 1;
-                            this.review_assets.cancel();
-                            this.review = review::ReviewState::default();
-                            this.focus_items.clear();
+                            this.clear_active_job(cx);
+                        } else if let Some(job) = updated
+                            && this.job.as_ref().is_some_and(|current| current.id == id)
+                        {
+                            this.adopt(job, cx);
                         }
                         this.load_history(cx);
                     }
@@ -683,7 +712,8 @@ impl Desktop {
         if new_document {
             self.reset_system_input(&job);
             self.manuscript.reset(job.manuscript.segments.len());
-            // 控件焦点句柄按文档重建，避免跨任务累计。
+            // 控件焦点句柄和动画缓存按文档重建，避免跨任务累计。
+            self.view_motion.clear_job();
             self.focus_items.clear();
             self.review_revision += 1;
             self.review_assets.cancel();
@@ -774,8 +804,11 @@ impl Desktop {
             self.ensure_review_layout(cx);
         }
         self.polling_revision += 1;
+        self.poll_failures = 0;
         if active {
             self.poll(cx);
+        } else {
+            self.apply_deferred_required_update();
         }
     }
 
@@ -831,10 +864,19 @@ impl Desktop {
         };
         let id = job.id;
         let revision = self.polling_revision;
-        let delay = cx.background_executor().timer(Duration::from_millis(350));
+        let wait_ms = (350_u64.saturating_mul(1_u64 << self.poll_failures.min(4))).min(5_000);
+        let delay = cx
+            .background_executor()
+            .timer(Duration::from_millis(wait_ms));
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             delay.await;
+            let still_current = this
+                .update(cx, |desktop, _| desktop.polling_revision == revision)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             let result = bg
                 .spawn(async move {
                     let progress = client.progress(id)?;
@@ -849,10 +891,12 @@ impl Desktop {
                 }
                 match result {
                     Ok((_, Some(snapshot))) => {
+                        desktop.poll_failures = 0;
                         desktop.adopt(snapshot, cx);
                         cx.notify();
                     }
                     Ok((progress, None)) => {
+                        desktop.poll_failures = 0;
                         let overlay = desktop.overlay;
                         desktop.receive_speech_login(progress.speech_login.clone());
                         if desktop.progress.as_ref() != Some(&progress)
@@ -869,14 +913,17 @@ impl Desktop {
                         desktop.poll(cx);
                     }
                     Err(error) => {
-                        // 一次网络抖动不能让进度、登录挑战永久停更。
+                        let incompatible = error.is::<client::IncompatibleBackend>();
                         let error = error.to_string();
                         if !desktop.poll_error || desktop.error.as_ref() != Some(&error) {
                             cx.notify();
                         }
                         desktop.poll_error = true;
                         desktop.error = Some(error);
-                        desktop.poll(cx);
+                        if !incompatible {
+                            desktop.poll_failures = desktop.poll_failures.saturating_add(1);
+                            desktop.poll(cx);
+                        }
                     }
                 }
             });
@@ -886,6 +933,10 @@ impl Desktop {
 
     fn on_command_result(&mut self, result: Result<Job>, cx: &mut Context<Self>) {
         self.busy = None;
+        self.apply_job_result(result, cx);
+    }
+
+    fn apply_job_result(&mut self, result: Result<Job>, cx: &mut Context<Self>) {
         match result {
             Ok(job) => self.adopt(job, cx),
             Err(error) => {
@@ -981,13 +1032,17 @@ impl Desktop {
                 if this.job.as_ref().is_none_or(|job| job.id != id) {
                     return;
                 }
-                this.on_command_result(result, cx);
+                // 暂停/继续不占用 busy，不清除并发中的停止/录入忙碌锁。
+                this.apply_job_result(result, cx);
             },
         );
         cx.notify();
     }
 
     fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let (Some(client), Some(job)) = (self.client.clone(), self.job.as_ref()) else {
             return;
         };
@@ -997,25 +1052,41 @@ impl Desktop {
         Self::request(
             cx,
             move || client.stop(id, version),
-            Self::on_command_result,
+            move |this, result, cx| {
+                if this.busy == Some(STOPPING_GENERATION) {
+                    this.busy = None;
+                }
+                if this.job.as_ref().is_none_or(|job| job.id != id) {
+                    return;
+                }
+                this.apply_job_result(result, cx);
+            },
         );
         cx.notify();
     }
 
     fn choose_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open || self.busy.is_some() {
+            return;
+        }
         let Some(job) = self.job.as_ref() else {
             return;
         };
         let revision = (job.id, job.generation);
         let directory = app::download_directory();
         let name = app::safe_filename(&format!("{}.zip", job.manuscript.title), 96);
+        self.dialog_open = true;
         let receiver = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |desktop, cx| {
+                desktop.dialog_open = false;
                 match result {
                     Ok(Ok(Some(path))) if desktop.can_save_revision(revision) => {
                         desktop.export_to(path, cx)
+                    }
+                    Ok(Ok(Some(_))) if desktop.busy.is_some() => {
+                        desktop.error = Some("当前有操作正在进行，请稍后重新导出".into())
                     }
                     Ok(Ok(Some(_))) => desktop.error = Some("当前文稿已变动，请重新导出".into()),
                     Ok(Err(error)) => desktop.error = Some(error.to_string()),
@@ -1054,6 +1125,9 @@ impl Desktop {
     }
 
     fn choose_segment_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open || self.busy.is_some() {
+            return;
+        }
         let Some(job) = self.job.as_ref() else {
             return;
         };
@@ -1073,13 +1147,18 @@ impl Desktop {
             .unwrap_or_else(|| format!("{selected:04}"));
         let name = app::safe_filename(&format!("{stem}.{}", clip.format.extension()), 96);
         let directory = app::download_directory();
+        self.dialog_open = true;
         let receiver = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |desktop, cx| {
+                desktop.dialog_open = false;
                 match result {
                     Ok(Ok(Some(path))) if desktop.can_save_revision(revision) => {
                         desktop.save_segment_to(path, selected, cx)
+                    }
+                    Ok(Ok(Some(_))) if desktop.busy.is_some() => {
+                        desktop.error = Some("当前有操作正在进行，请稍后重新下载".into())
                     }
                     Ok(Ok(Some(_))) => {
                         desktop.error = Some("当前文稿已变动，请重新下载音频".into())
@@ -1233,13 +1312,16 @@ impl Desktop {
         let revision = self.playback_revision;
         Self::request(
             cx,
-            move || client.audio(id, generation, &clip),
+            move || {
+                let path = client.audio(id, generation, &clip)?;
+                player::PreparedAudio::load(&path)
+            },
             move |this, result, cx| {
                 if this.playback_revision != revision {
                     return;
                 }
                 this.loading_audio = false;
-                match result.and_then(|path| Player::open(&path)) {
+                match result.and_then(Player::open_prepared) {
                     Ok(player) if player.play() => {
                         this.player = Some(Rc::new(player));
                         this.watch_playback(cx);
@@ -1254,7 +1336,13 @@ impl Desktop {
 
     fn watch_playback(&self, cx: &mut Context<Self>) {
         let revision = self.playback_revision;
-        let delay = cx.background_executor().timer(Duration::from_millis(100));
+        let reduced = self.appearance.reduced_motion || cx.reduce_motion();
+        let interval = if reduced {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(100)
+        };
+        let delay = cx.background_executor().timer(interval);
         cx.spawn(async move |this, cx| {
             delay.await;
             let _ = this.update(cx, |desktop, cx| {
@@ -1266,6 +1354,9 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|player| player.playing())
                 {
+                    if desktop.appearance.reduced_motion || cx.reduce_motion() {
+                        cx.notify();
+                    }
                     desktop.watch_playback(cx);
                 } else {
                     cx.notify();
