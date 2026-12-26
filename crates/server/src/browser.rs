@@ -552,11 +552,7 @@ impl<'a> Page<'a> {
             } else {
                 self.select_all_in(expression)?;
             }
-            if text.is_empty() {
-                self.press_backspace()?;
-            } else {
-                self.insert_text(text)?;
-            }
+            self.insert_text(text)?;
             if self.repair_fill(expression, text)? {
                 return Ok(());
             }

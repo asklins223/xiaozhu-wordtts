@@ -1042,7 +1042,12 @@ fn fill_editor_in_scope(
     let expression = labeled_editor_in_scope(scope, label);
     page.fill_expression(&expression, value)?;
     let actual = page.eval(&format!("({expression})?.innerText || ''"))?;
-    ensure!(actual.as_str() == Some(value), "填写{label}后回读不一致");
+    ensure!(
+        actual
+            .as_str()
+            .is_some_and(|text| editor_text_matches(text, value)),
+        "填写{label}后回读不一致"
+    );
     pacing::pace(page, Beat::Field)
 }
 
@@ -1055,8 +1060,24 @@ fn fill_labeled_editor_occurrence(
     let expression = labeled_editor(label, occurrence);
     page.fill_expression(&expression, value)?;
     let actual = page.eval(&format!("({expression})?.innerText || ''"))?;
-    ensure!(actual.as_str() == Some(value), "填写{label}后回读不一致");
+    ensure!(
+        actual
+            .as_str()
+            .is_some_and(|text| editor_text_matches(text, value)),
+        "填写{label}后回读不一致"
+    );
     pacing::pace(page, Beat::Field)
+}
+
+/// 清空富文本后浏览器会留下换行或零宽占位符，空内容按“无可见字符”判断。
+fn editor_text_matches(actual: &str, expected: &str) -> bool {
+    if expected.is_empty() {
+        actual
+            .chars()
+            .all(|ch| ch.is_whitespace() || ch == '\u{200b}')
+    } else {
+        actual == expected
+    }
 }
 
 fn fill_answer_rows(
