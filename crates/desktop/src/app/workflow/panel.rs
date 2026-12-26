@@ -125,7 +125,8 @@ impl Desktop {
                             12.,
                         ))
                         .child(stop_label),
-                    Tone::Quiet,
+                    // Bare 不带内置 hover，下面按可操作态自行设置错误色悬停背景。
+                    Tone::Bare,
                     can_act,
                     palette,
                     cx,
