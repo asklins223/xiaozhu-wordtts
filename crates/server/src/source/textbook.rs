@@ -279,9 +279,13 @@ fn numbered_article_heading(paragraph: &Paragraph, kind: Reading) -> bool {
         && NUMBERED_SECTION.is_match(&paragraph.text)
 }
 
-fn paragraph_heading(paragraph: &Paragraph, kind: Reading) -> bool {
+fn paragraph_heading(paragraph: &Paragraph, kind: Reading, dialogue: bool) -> bool {
     if numbered_article_heading(paragraph, kind) {
         return true;
+    }
+    // 对话里的独立语篇标题也有自己的音频，不能并到下一条台词。
+    if kind == Reading::Discourse && dialogue {
+        return false;
     }
     let text = &paragraph.text;
     let format_heading = kind == Reading::Paragraph
@@ -430,6 +434,38 @@ struct ReadingParagraph<'a> {
     standalone_heading: bool,
 }
 
+// 对齐旧版 _contains_role_dialogue。单一角色只有在至少两行且每行
+// 都标了角色时才构成对话。语篇标题参与判断，译文和结构标题不参与。
+fn contains_role_dialogue(paragraphs: &[Paragraph], kind: Reading) -> bool {
+    let mut speakers = HashSet::new();
+    let mut content_lines = 0;
+    let mut role_lines = 0;
+    for paragraph in paragraphs {
+        if paragraph_heading(paragraph, kind, true) {
+            continue;
+        }
+        for line in paragraph.text.lines().map(str::trim) {
+            if line.is_empty()
+                || translation(line).is_some()
+                || !line.chars().any(|c| c.is_ascii_alphabetic())
+            {
+                continue;
+            }
+            content_lines += 1;
+            let numbered = NUMBERED.captures(line);
+            let text = numbered.as_ref().map_or(line, |m| &m[2]);
+            if let Some((name, _)) = role(text) {
+                role_lines += 1;
+                speakers.insert(speaker_key(name));
+                if speakers.len() >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    role_lines >= 2 && role_lines == content_lines
+}
+
 fn entries(
     paragraphs: &[Paragraph],
     kind: Reading,
@@ -442,6 +478,9 @@ fn entries(
     segments: &mut Segments,
     legacy_female: bool,
 ) -> Result<Vec<ReviewEntry>> {
+    let dialogue = kind == Reading::Dialogue
+        || CONVERSATION.is_match(scope)
+        || (kind != Reading::Sentence && contains_role_dialogue(paragraphs, kind));
     let mut content = Vec::<ReadingParagraph>::new();
     let mut heading = None;
     for paragraph in paragraphs {
@@ -452,7 +491,7 @@ fn entries(
             }
             continue;
         }
-        if paragraph_heading(paragraph, kind) {
+        if paragraph_heading(paragraph, kind, dialogue) {
             heading = Some(paragraph);
             continue;
         }
@@ -507,50 +546,24 @@ fn entries(
     if kind == Reading::Sentence {
         content.sort_by_key(|part| part.number);
     }
-    let whole_turns = kind == Reading::Dialogue || CONVERSATION.is_match(scope);
     let section_format = matches!(prefix, "SA" | "SB" | "RP");
     let legacy_prefix = legacy_audio_prefix(prefix);
-    let named_turns = whole_turns
-        || content
-            .iter()
-            .flat_map(|item| item.text.lines())
-            .filter_map(role_name)
-            .map(|role| speaker_key(&role))
-            .collect::<HashSet<_>>()
-            .len()
-            >= 2;
     let mut result = Vec::new();
     let mut track = 0;
     let mut conversation_track = 0;
     for (index, item) in content.into_iter().enumerate() {
         let mut materials = Vec::new();
-        let parts = if section_format && item.standalone_heading {
-            Vec::new()
-        } else if kind == Reading::Sentence {
+        let parts = if kind == Reading::Sentence {
             vec![(without_role(&item.text).to_owned(), role_name(&item.text))]
-        } else if whole_turns
-            || item
-                .text
-                .lines()
-                .filter(|line| role(line).is_some())
-                .count()
-                >= 2
-        {
+        } else if dialogue {
             dialogue_turns(&item.text)
+        } else if section_format && item.standalone_heading {
+            Vec::new()
         } else {
-            let (role, text) = role(&item.text)
-                .filter(|_| named_turns)
-                .map_or((None, item.text.as_str()), |(role, text)| {
-                    (Some(role.to_owned()), text)
-                });
-            if section_format && role.is_some() {
-                vec![(text.to_owned(), role)]
-            } else {
-                sentences(text)
-                    .into_iter()
-                    .map(|text| (text, role.clone()))
-                    .collect()
-            }
+            sentences(&item.text)
+                .into_iter()
+                .map(|text| (text, None))
+                .collect()
         };
         for (text, role) in parts {
             track += 1;
@@ -1029,6 +1042,174 @@ mod tests {
             singular.items[0].utterances().next().unwrap().slot,
             wordtts_protocol::VoiceSlot::EnglishMale
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_discourse_dialogue_keeps_each_speaker_turn_whole() -> Result<()> {
+        let paragraphs = vec![
+            paragraph(1, "课文跟读", false),
+            paragraph(2, "Reading for writing", true),
+            paragraph(3, "语篇跟读", true),
+            paragraph(4, "Auto-loving girl", false),
+            paragraph(5, "Host: Welcome! Today our guest is Linda.", false),
+            paragraph(6, "Linda: Hello! Thank you.", false),
+        ];
+        let mut segments = Segments {
+            items: Vec::new(),
+            chars: 0,
+            ..Segments::default()
+        };
+        let review = parse(&paragraphs, "课文跟读", &mut segments)?.unwrap();
+        let texts: Vec<_> = segments
+            .items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Auto-loving girl",
+                "Welcome! Today our guest is Linda.",
+                "Hello! Thank you.",
+            ]
+        );
+        let stems: Vec<_> = segments
+            .items
+            .iter()
+            .map(|item| item.filename_stem.as_deref())
+            .collect();
+        assert_eq!(
+            stems,
+            [Some("R-语篇1-1"), Some("R-语篇1-2"), Some("R-语篇1-3")]
+        );
+        let entries = &review.groups[0].groups[0].groups[0].entries;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .materials
+                        .first()
+                        .and_then(|material| material.role.as_deref())
+                })
+                .collect::<Vec<_>>(),
+            [None, Some("Host"), Some("Linda")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_speaker_keeps_turns_when_every_line_has_a_role() -> Result<()> {
+        for kind in ["段落跟读", "语篇跟读"] {
+            let paragraphs = [
+                paragraph(1, "课文跟读", false),
+                paragraph(2, "Reading for writing", true),
+                paragraph(3, kind, true),
+                paragraph(4, "Host: Welcome! Take a seat.", false),
+                paragraph(5, "Host: All right. Let us begin.", false),
+            ];
+            let mut segments = Segments::default();
+            let review = parse(&paragraphs, "课文跟读", &mut segments)?.unwrap();
+            assert_eq!(segments.items.len(), 2);
+            assert_eq!(segments.items[0].text, "Welcome! Take a seat.");
+            assert_eq!(segments.items[1].text, "All right. Let us begin.");
+            let group = &review.groups[0].groups[0];
+            let entries = &group.groups.first().unwrap_or(group).entries;
+            assert_eq!(entries.len(), 2);
+            for entry in entries {
+                assert_eq!(entry.materials.len(), 1);
+                assert_eq!(entry.materials[0].role.as_deref(), Some("Host"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn section_dialogue_reads_its_title_before_the_speakers() -> Result<()> {
+        for styled in [false, true] {
+            let paragraphs = [
+                paragraph(1, "课文跟读", false),
+                paragraph(2, "Section B", true),
+                paragraph(3, "语篇跟读", true),
+                paragraph(4, "Auto-loving girl", styled),
+                paragraph(5, "Host: Welcome! Take a seat.", false),
+                paragraph(6, "Linda: Hello! Thanks.", false),
+            ];
+            let mut segments = Segments::default();
+            let review = parse(&paragraphs, "课文跟读", &mut segments)?.unwrap();
+            let entries = &review.groups[0].groups[0].groups[0].entries;
+            assert_eq!(entries.len(), 3);
+            assert!(entries[0].reading.as_ref().unwrap().standalone_heading);
+            assert_eq!(segments.items.len(), 3);
+            for (i, (text, stem, role)) in [
+                ("Auto-loving girl", "SB语篇1", None),
+                ("Welcome! Take a seat.", "SB语篇2", Some("Host")),
+                ("Hello! Thanks.", "SB语篇3", Some("Linda")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let segment = &segments.items[i];
+                assert_eq!(segment.text, text);
+                assert_eq!(segment.filename_stem.as_deref(), Some(stem));
+                assert_eq!(entries[i].materials.len(), 1);
+                assert_eq!(entries[i].materials[0].segment_id, segment.id);
+                assert_eq!(entries[i].materials[0].role.as_deref(), role);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn section_prose_keeps_its_title_silent_and_splits_sentences() -> Result<()> {
+        for (lines, expected) in [
+            (
+                vec!["Host: Welcome! Take a seat."],
+                vec!["Host: Welcome!", "Take a seat."],
+            ),
+            (
+                vec!["Auto-loving girl", "Welcome! Take a seat."],
+                vec!["Welcome!", "Take a seat."],
+            ),
+            (
+                vec![
+                    "Auto-loving girl",
+                    "Host: Welcome! Take a seat.",
+                    "Host: Thank you.",
+                ],
+                vec!["Host: Welcome!", "Take a seat.", "Host: Thank you."],
+            ),
+        ] {
+            let mut paragraphs = vec![
+                paragraph(1, "课文跟读", false),
+                paragraph(2, "Section B", true),
+                paragraph(3, "语篇跟读", true),
+            ];
+            for (index, line) in lines.iter().enumerate() {
+                paragraphs.push(paragraph(index as u32 + 4, line, false));
+            }
+            let mut segments = Segments::default();
+            let review = parse(&paragraphs, "课文跟读", &mut segments)?.unwrap();
+            let entries = &review.groups[0].groups[0].groups[0].entries;
+            assert_eq!(
+                segments
+                    .items
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(
+                entries
+                    .iter()
+                    .flat_map(|entry| &entry.materials)
+                    .all(|m| m.role.is_none())
+            );
+            if lines[0] == "Auto-loving girl" {
+                assert!(entries[0].materials.is_empty());
+            }
+        }
         Ok(())
     }
 }
