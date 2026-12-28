@@ -961,7 +961,9 @@ enum ResponseFixture {
 fn response_fixture_page(layout: ResponseFixture) -> String {
     let continuous = matches!(layout, ResponseFixture::Continuous);
     let card = |prefix: &str, number: u32, second: bool, audio_target: &str, shown: &str| {
-        let guidance = if second {
+        let guidance = if second && continuous {
+            wuhan::dialogue_guidance(prefix)
+        } else if second {
             format!(
                 r#"<div class="textAudioContent">
 <div><span>题目指导文字</span><div class="rich-text-editor"><div class="editor-content" id="{prefix}-guide" contenteditable="true">Q: 旧问题</div></div></div>
@@ -979,11 +981,17 @@ fn response_fixture_page(layout: ResponseFixture) -> String {
 <div><span>原文播放次数(次)</span><input id="{prefix}-plays"></div>"#
             )
         };
-        let prompt = if second { "旧题干" } else { "" };
+        let prompt = match (second, continuous, number) {
+            (true, true, 16) => "Q:What does the boy use his laptop to do?",
+            (true, true, 17) => "",
+            (true, true, _) => "Q: 模板示例",
+            (true, false, _) => "旧题干",
+            _ => "",
+        };
         format!(
             r#"<div class="rightMiddleContent" id="{prefix}">
-<div>小题 {number}(录音题)</div>{guidance}
-{listening}
+{listening}{guidance}
+<div class="optionBack"><div>小题 {number}(录音题)</div>
 <div><span>题干</span><div class="rich-text-editor"><div class="editor-content" id="{prefix}-prompt" contenteditable="true">{prompt}</div></div></div>
 <div><span>答案1</span><input id="{prefix}-a1"><button onclick="this.parentElement.remove()">删除</button></div>
 <div><span>答案2</span><input id="{prefix}-a2"><button onclick="this.parentElement.remove()">删除</button></div>
@@ -994,7 +1002,7 @@ fn response_fixture_page(layout: ResponseFixture) -> String {
 <div class="contentImgBorder"><input type="file" accept="image/png" onchange="this.nextElementSibling.src=window.URL.createObjectURL(this.files[0])"><img width="40" height="24"></div>
 <div><span>分数</span><input id="{prefix}-score"></div>
 <div><span>答题时长(秒)</span><input id="{prefix}-time"></div>
-</div>"#
+</div></div>"#
         )
     };
     let mut outline = String::from(r#"<div class="partName">二、听后应答</div>"#);

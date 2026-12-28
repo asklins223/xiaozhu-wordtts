@@ -67,13 +67,19 @@ pub(super) fn paper_content(
     )
 }
 
+pub(super) enum PaperMatch {
+    Unique,
+    ById,
+    NotFound,
+}
+
 pub(super) fn paper_list_match(
     page: &mut Page<'_>,
     admin_url: &str,
     name: &str,
     id: &str,
     timeout: Duration,
-) -> Result<bool> {
+) -> Result<PaperMatch> {
     wait_for_response(
         page,
         admin_url,
@@ -81,16 +87,19 @@ pub(super) fn paper_list_match(
         |path| path == PAPER_LIST,
         timeout,
         |uri, body| {
-            if !name_query_matches(uri, name)?
-                || !list_contains(body, name, id, PAPER_TITLES, PAPER_IDS)
-            {
+            if !name_query_matches(uri, name)? {
                 return Ok(None);
             }
-            let unique = matches!(
-                lookup_result(body, name, PAPER_TITLES, PAPER_IDS),
-                Some(EntryLookup::Found { record_id: Some(record) }) if record == id
-            );
-            Ok(Some(unique))
+            Ok(match lookup_result(body, name, PAPER_TITLES, PAPER_IDS) {
+                Some(EntryLookup::NotFound) => Some(PaperMatch::NotFound),
+                Some(EntryLookup::Found {
+                    record_id: Some(record),
+                }) if record == id => Some(PaperMatch::Unique),
+                _ if list_contains(body, name, id, PAPER_TITLES, PAPER_IDS) => {
+                    Some(PaperMatch::ById)
+                }
+                _ => None,
+            })
         },
     )
 }

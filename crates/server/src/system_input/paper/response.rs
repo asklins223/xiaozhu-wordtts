@@ -1,7 +1,8 @@
 //! 听后应答复用录入：武汉新题型按第一、第二节，单独专项按单一面板。
 //!
 //! 两节可能合并显示，也可能分别加载。每题在自己的题目页内定位听力材料。
-//! 看图题可能用“题目指导文字”承载问句和音频，第二节的屏幕问题只写文字。
+//! 看图题可能用“题目指导文字”承载问句和音频。第二节的屏幕问题只写文字，
+//! 由本小题的题干或带 Q: 的独立指导文字承载，保留中文操作提示及其音频。
 //! 单独听后应答（无分节）由 `standalone` 子模块处理。
 
 use std::sync::LazyLock;
@@ -141,6 +142,7 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                 page.eval(&format!("!!({scope})"))?.as_bool() == Some(true),
                 "第{number}题无法定位题目页"
             );
+            let prompt = question_prompt(page, entry, *second, &card, &scope, &number)?;
             verify_card(
                 page,
                 entry,
@@ -148,7 +150,7 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                 KIND,
                 false,
                 &number,
-                &card_stem(entry, *second),
+                prompt.stem(),
                 None,
             )
             .with_context(|| format!("第 {number} 题"))?;
@@ -163,13 +165,11 @@ pub(super) fn verify(page: &mut Page<'_>, job: &Job, group: &ReviewGroup) -> Res
                     "保存后的第{number}题缺少配图"
                 );
             }
-            if *second {
-                let guidance = guidance_scope(page, &scope, Guidance::ScreenQuestion)?
-                    .with_context(|| format!("第{number}题无法唯一定位屏幕问题（Q:）指导文字"))?;
+            if let QuestionPrompt::Guidance { scope, text } = prompt {
                 expect_text(
                     page,
-                    &labeled_editor_in_scope(&guidance, "题目指导文字"),
-                    &screen_question(&entry.prompt),
+                    &labeled_editor_in_scope(&scope, "题目指导文字"),
+                    &text,
                     "屏幕问题",
                 )
                 .with_context(|| format!("第 {number} 题"))?;
@@ -485,8 +485,8 @@ fn preflight(page: &mut Page<'_>, job: &Job, panels: &[Panel<'_>]) -> Result<()>
             if let Err(error) = listening_fields(page, job, entry, &scope, &number) {
                 problems.push(error.to_string());
             }
-            if *second && guidance_scope(page, &scope, Guidance::ScreenQuestion)?.is_none() {
-                problems.push(format!("第{number}题无法唯一定位屏幕问题（Q:）指导文字"));
+            if let Err(error) = question_prompt(page, entry, *second, &card, &scope, &number) {
+                problems.push(error.to_string());
             }
         }
     }
@@ -549,15 +549,18 @@ fn fill_question(
         page.eval(&format!("!!({scope})"))?.as_bool() == Some(true),
         "第{number}题无法定位题目页"
     );
+    let prompt = question_prompt(page, entry, second, &card, &scope, &number)?;
     visit_listening(page, Some(store), job, entry, &scope, &number)?;
     for label in ["题干音频", "答案解析音频"] {
         let region = audio_region(&card, label);
         audio_clear_existing(page, &region, &format!("第{number}题“{label}”"))?;
     }
-    if second {
-        fill_screen_question(page, entry, &scope, &number)?;
+    if let QuestionPrompt::Guidance { scope, text } = &prompt {
+        fill_editor_in_scope(page, scope, "题目指导文字", text)?;
+        let audio = audio_region(scope, "题目指导文字音频");
+        audio_clear_existing(page, &audio, &format!("第{number}题“题目指导文字音频”"))?;
     }
-    fill_editor_in_scope(page, &card, "题干", &card_stem(entry, second))?;
+    fill_editor_in_scope(page, &card, "题干", prompt.stem())?;
     fill_answer_fields(page, entry, &card, &number)?;
     fill_figure_fields(page, store, job, &entry.figure_ids, &scope, &number, false)?;
     fill_score_fields(page, entry, &card, entry.answer_seconds)
@@ -697,23 +700,45 @@ fn listening_fields(
     }))
 }
 
-fn fill_screen_question(
+enum QuestionPrompt {
+    Stem(String),
+    Guidance { scope: String, text: String },
+}
+
+impl QuestionPrompt {
+    fn stem(&self) -> &str {
+        match self {
+            Self::Stem(text) => text,
+            Self::Guidance { .. } => "",
+        }
+    }
+}
+
+fn question_prompt(
     page: &mut Page<'_>,
     entry: &ReviewEntry,
+    second: bool,
+    card: &str,
     scope: &str,
     number: &str,
-) -> Result<()> {
-    ensure!(!entry.prompt.trim().is_empty(), "第{number}题缺少屏幕问题");
-    let guidance = guidance_scope(page, scope, Guidance::ScreenQuestion)?
+) -> Result<QuestionPrompt> {
+    if !second {
+        return Ok(QuestionPrompt::Stem(card_stem(entry)));
+    }
+    let text =
+        screen_question(&entry.prompt).with_context(|| format!("第{number}题缺少屏幕问题"))?;
+    let editor = labeled_editor_in_scope(card, "题干");
+    ensure!(
+        page.eval(&format!("!!({editor})"))?.as_bool() == Some(true),
+        "第{number}题无法唯一定位本题的题干编辑器"
+    );
+    // 题干可能留空或带模板示例。只有明确的独立 Q: 指导语才占用指导文字栏。
+    let guidance = guidance_scope(page, scope, Guidance::ScreenQuestion)
         .with_context(|| format!("第{number}题无法唯一定位屏幕问题（Q:）指导文字"))?;
-    fill_editor_in_scope(
-        page,
-        &guidance,
-        "题目指导文字",
-        &screen_question(&entry.prompt),
-    )?;
-    let audio = audio_region(&guidance, "题目指导文字音频");
-    audio_clear_existing(page, &audio, &format!("第{number}题“题目指导文字音频”"))
+    Ok(match guidance {
+        Some(scope) => QuestionPrompt::Guidance { scope, text },
+        None => QuestionPrompt::Stem(text),
+    })
 }
 
 enum Guidance<'a> {
@@ -737,19 +762,27 @@ fn guidance_scope(
     let expression = format!(
         r#"(() => {{
             const scope = ({scope});
-            if (!scope) return null;
+            if (!scope) return [];
             const norm = value => String(value || '').trim().replace(/\s+/g, ' ');
-            const matches = Array.from(scope.querySelectorAll('.textAudioContent')).filter(el => {{
+            return Array.from(scope.querySelectorAll('.textAudioContent')).filter(el => {{
                 if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return false;
                 const editor = ({editor});
                 if (!editor || !el.contains(editor)) return false;
                 const text = editor.innerText.trim();
                 return {matches};
             }});
-            return matches.length === 1 ? matches[0] : null;
         }})()"#
     );
-    Ok((page.eval(&format!("!!({expression})"))?.as_bool() == Some(true)).then_some(expression))
+    let count = page
+        .eval(&format!("({expression}).length"))?
+        .as_u64()
+        .context("无法读取题目指导文字数量")?;
+    if matches!(guidance, Guidance::ScreenQuestion) {
+        ensure!(count <= 1, "本题有多处 Q: 指导文字");
+    }
+    Ok((count == 1).then(|| format!(
+        "(() => {{ const rows = ({expression}); return rows.length === 1 ? rows[0] : null; }})()"
+    )))
 }
 
 fn question_scope(card: &str) -> String {
@@ -762,16 +795,13 @@ fn number(entry: &ReviewEntry, index: usize) -> String {
     entry.number.unwrap_or(index as u16 + 1).to_string()
 }
 
-fn card_stem(entry: &ReviewEntry, second: bool) -> String {
-    if second {
-        return String::new();
-    }
+fn card_stem(entry: &ReviewEntry) -> String {
     entry
         .response_stem()
         .unwrap_or_else(|| platform_text(&entry.prompt).into_owned())
 }
 
-fn screen_question(prompt: &str) -> String {
+fn screen_question(prompt: &str) -> Option<String> {
     let cleaned = platform_text(prompt);
     let trimmed = cleaned.trim();
     let clean = ['：', ':']
@@ -779,7 +809,7 @@ fn screen_question(prompt: &str) -> String {
         .filter_map(|colon| trimmed.split_once(*colon))
         .find(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("q"))
         .map_or(trimmed, |(_, rest)| rest.trim());
-    format!("Q: {clean}")
+    (!clean.is_empty()).then(|| format!("Q: {clean}"))
 }
 
 struct Outline {
@@ -864,10 +894,11 @@ mod tests {
 
     #[test]
     fn screen_question_replaces_existing_prefix() {
-        assert_eq!(screen_question("Q: Hello."), "Q: Hello.");
-        assert_eq!(screen_question("Q：Hello."), "Q: Hello.");
-        assert_eq!(screen_question("q :  Hello. "), "Q: Hello.");
-        assert_eq!(screen_question("Hello."), "Q: Hello.");
+        for prompt in ["Q: Hello.", "Q：Hello.", "q :  Hello. ", "Hello."] {
+            assert_eq!(screen_question(prompt).as_deref(), Some("Q: Hello."));
+        }
+        assert_eq!(screen_question("Q： "), None);
+        assert_eq!(screen_question("  "), None);
     }
 
     #[test]
@@ -918,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn response_stem_joins_options_except_in_the_second_section() {
+    fn response_stem_joins_options() {
         let entry = ReviewEntry {
             prompt: "Can you help me?".into(),
             options: ["Yes, I do.", "No problem.", "That's right."]
@@ -932,10 +963,6 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        assert_eq!(
-            card_stem(&entry, false),
-            "★Yes, I do. ★No problem. ★That's right."
-        );
-        assert_eq!(card_stem(&entry, true), "");
+        assert_eq!(card_stem(&entry), "★Yes, I do. ★No problem. ★That's right.");
     }
 }

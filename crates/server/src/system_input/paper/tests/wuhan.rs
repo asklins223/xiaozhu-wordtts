@@ -234,6 +234,17 @@ fn wuhan_response_scoring_and_table_retelling_map() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn dialogue_guidance(prefix: &str) -> String {
+    format!(
+        r#"<div class="textAudioContent">
+<div><span>题目指导文字音频</span><div class="examAudioContent">
+<span class="showNameContent">{prefix}.wav</span>
+<div class="deleteBtn"><img width="20" height="20" onclick="this.closest('.examAudioContent').remove()"></div></div></div>
+<div><span>题目指导文字</span><div class="editor-content" id="{prefix}-guide" contenteditable="true">请根据屏幕上的问题作答。</div></div>
+<div><span>题目指导文字播放次数(次)</span><input value="1"></div></div>"#
+    )
+}
+
 pub(super) fn picture_guidance() -> String {
     [
         ("intro", "听下面一个句子。"),
@@ -308,8 +319,41 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
             "{error:#}"
         );
         page.eval(r#"document.querySelector('#picture > div:last-child').insertAdjacentHTML('beforeend', '<input value="2">')"#)?;
+        page.eval(
+            r#"(() => {
+                document.getElementById('s2c1-prompt').contentEditable = 'false';
+                const row = document.getElementById('s2c2-prompt').closest('.rich-text-editor');
+                row.after(row.cloneNode(true));
+                const guide = document.querySelector('#s2c5 .textAudioContent');
+                const copy = guide.cloneNode(true);
+                copy.querySelector('.editor-content').innerText = 'Q: 示例';
+                guide.after(copy, copy.cloneNode(true));
+            })()"#,
+        )?;
+        let error = fill_group(&mut page, &store, &job, group, ChoiceLayout::Inline)
+            .expect_err("题干缺失或问句位置重复时应在上传前停止");
+        let message = format!("{error:#}");
+        for expected in [
+            "第16题无法唯一定位本题的题干",
+            "第17题无法唯一定位本题的题干",
+            "第20题无法唯一定位屏幕问题",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(
+            page.eval("document.getElementById('s1c1-audio').files.length")?,
+            json!(0)
+        );
+        page.eval(
+            r#"(() => {
+                document.getElementById('s2c1-prompt').contentEditable = 'true';
+                document.querySelector('#s2c2 .rich-text-editor + .rich-text-editor').remove();
+                document.querySelectorAll('#s2c5 .textAudioContent + .textAudioContent').forEach(el => el.remove());
+            })()"#,
+        )?;
         fill_group(&mut page, &store, &job, group, ChoiceLayout::Inline)?;
         verify_saved_groups(&mut page, &job, group, ChoiceLayout::Inline)?;
+        check_dialogue_cards(&mut page, &job, group)?;
         let guidance = page.eval(
             r#"Array.from(document.querySelectorAll('#s1c5 .textAudioContent'), row => [
             row.querySelector('.editor-content').innerText,
@@ -412,4 +456,44 @@ fn wuhan_response_fills_all_ten_cards_and_verifies_scoring() -> Result<()> {
     stop.store(true, Ordering::Relaxed);
     fixture.join().unwrap()?;
     result
+}
+
+fn check_dialogue_cards(
+    page: &mut crate::browser::Page<'_>,
+    job: &Job,
+    group: &ReviewGroup,
+) -> Result<()> {
+    let actual = page.eval(
+        r#"Array.from(document.querySelectorAll('.rightMiddleContent[id^="s2c"]'), card => [
+            card.querySelector('.optionBack .editor-content').innerText,
+            card.querySelector('.textAudioContent .editor-content').innerText,
+            card.querySelector('.textAudioContent .showNameContent')?.innerText,
+            card.querySelector('.textAudioContent input').value,
+            card.querySelector('input[type="file"]').files[0]?.name
+        ])"#,
+    )?;
+    for (index, entry) in group.groups[1].entries.iter().enumerate() {
+        assert_eq!(entry.number, Some(16 + index as u16));
+        assert_eq!(
+            actual[index],
+            json!([
+                format!("Q: {}", entry.prompt),
+                "请根据屏幕上的问题作答。",
+                format!("s2c{}.wav", index + 1),
+                "1",
+                format!("{:04}.mp3", entry.materials[0].segment_id)
+            ])
+        );
+    }
+    let editor = "document.getElementById('s2c1-prompt')";
+    page.fill_expression(editor, actual[1][0].as_str().unwrap())?;
+    let error = verify_saved_groups(page, job, group, ChoiceLayout::Inline)
+        .expect_err("第16题串到第17题的问句时不能确认成功");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("第 16 题") && message.contains("题干"),
+        "{message}"
+    );
+    page.fill_expression(editor, actual[0][0].as_str().unwrap())?;
+    Ok(())
 }

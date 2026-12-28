@@ -506,7 +506,7 @@ fn preflight(
 ) -> Result<bool> {
     let name = plan.searchable_name(unit).context("缺少平台检索名称")?;
     let names = lookup_names(plan, unit, &name);
-    let result = readback::lookup_names_at(page, url, plan.kind, &names)?;
+    let result = readback::lookup_names_at(page, url, plan.kind, &names, None)?;
     crate::automation::workflow::platform_checked(store, job, &unit.id, &result)?;
     let (record, message) = match result {
         EntryLookup::NotFound => return Ok(true),
@@ -584,7 +584,13 @@ pub(super) fn lookup(
         .searchable_name(&unit.unit)
         .ok_or_else(|| ServiceError::invalid("缺少平台检索名称"))?;
     let names = lookup_names(&state.plan, &unit.unit, &name);
-    readback::lookup(store, state.plan.kind, &names).map_err(|error| {
+    readback::lookup(
+        store,
+        state.plan.kind,
+        &names,
+        unit.observed_record_id.as_deref(),
+    )
+    .map_err(|error| {
         eprintln!("平台名称查询失败：{error:#}");
         ServiceError::invalid("无法取得平台查询结果，请检查登录状态后重试")
     })

@@ -12,13 +12,18 @@ use crate::store::Store;
 // 回读阶段内容早已提交，超时不能再说“未提交新的录入内容”。
 const READY_TIMEOUT: &str = "等待页面就绪超时，录入内容可能已保存，请在平台核对";
 
-pub(super) fn lookup(store: &Store, kind: EntryKind, names: &[&str]) -> Result<EntryLookup> {
+pub(super) fn lookup(
+    store: &Store,
+    kind: EntryKind,
+    names: &[&str],
+    known_id: Option<&str>,
+) -> Result<EntryLookup> {
     let url = match kind {
         EntryKind::Paper => super::paper::PAPER_LIST,
         EntryKind::Textbook => super::textbook::TEXTBOOK_LIST,
     };
     let mut browser = Browser::open(&store.root.join("browser-profile"), url)?;
-    let result = lookup_names_at(&mut browser.page(), url, kind, names);
+    let result = lookup_names_at(&mut browser.page(), url, kind, names, known_id);
     let _ = browser.close();
     result
 }
@@ -28,6 +33,7 @@ pub(super) fn lookup_names_at(
     url: &str,
     kind: EntryKind,
     names: &[&str],
+    known_id: Option<&str>,
 ) -> Result<EntryLookup> {
     let mut found = None;
     for name in names {
@@ -44,11 +50,42 @@ pub(super) fn lookup_names_at(
             uncertain => return Ok(uncertain),
         }
     }
+    if found.is_none()
+        && let (EntryKind::Paper, [name], Some(id)) = (kind, names, known_id)
+        && let Some(compact) = compact_unit_name(name)
+    {
+        return lookup_compact_paper(page, url, &compact, id);
+    }
     Ok(
         found.map_or(EntryLookup::NotFound, |id| EntryLookup::Found {
             record_id: Some(id),
         }),
     )
+}
+
+// 原任务的「人教九上-U-8-3」在乐学中可能已命名为「人教九上-U8-3」。
+fn compact_unit_name(name: &str) -> Option<String> {
+    let (prefix, suffix) = name.rsplit_once("-U-")?;
+    let unit = suffix.split('-').next()?;
+    if prefix.is_empty() || unit.is_empty() || !unit.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{prefix}-U{suffix}"))
+}
+
+// 仅在原名查无结果、任务已记录编号时补查。保留多条或不完整结果的核对状态。
+fn lookup_compact_paper(
+    page: &mut Page<'_>,
+    url: &str,
+    compact: &str,
+    id: &str,
+) -> Result<EntryLookup> {
+    Ok(match lookup_at(page, url, EntryKind::Paper, compact)? {
+        EntryLookup::Found {
+            record_id: Some(record),
+        } if record != id => EntryLookup::NotFound,
+        result => result,
+    })
 }
 
 fn lookup_at(page: &mut Page<'_>, url: &str, kind: EntryKind, name: &str) -> Result<EntryLookup> {
@@ -314,9 +351,24 @@ pub(super) fn open_paper(
     super::pacing::before_read(page)?;
     page.clear_events();
     page.click_text("查询")?;
-    let unique = feedback::paper_list_match(page, url, name, saved_id, timeout)
+    let matched = feedback::paper_list_match(page, url, name, saved_id, timeout)
         .with_context(|| format!("试卷列表未回读到平台编号 {saved_id}"))?;
-    let edit = record_edit_button(&[name], saved_id, unique)?;
+    let edit = match matched {
+        feedback::PaperMatch::NotFound => {
+            let compact = compact_unit_name(name)
+                .with_context(|| format!("试卷列表未回读到平台编号 {saved_id}"))?;
+            ensure!(
+                matches!(
+                    lookup_compact_paper(page, url, &compact, saved_id)?,
+                    EntryLookup::Found { record_id: Some(_) }
+                ),
+                "试卷列表未唯一匹配平台编号 {saved_id}"
+            );
+            record_edit_button(&[&compact], saved_id, true)?
+        }
+        feedback::PaperMatch::Unique => record_edit_button(&[name], saved_id, true)?,
+        feedback::PaperMatch::ById => record_edit_button(&[name], saved_id, false)?,
+    };
     wait_for(
         page,
         &format!("!!({edit})"),
@@ -461,6 +513,26 @@ mod tests {
     };
 
     #[test]
+    fn compact_name_only_joins_the_numeric_unit() {
+        assert_eq!(
+            compact_unit_name("人教九上-U-8-3").as_deref(),
+            Some("人教九上-U8-3")
+        );
+        assert_eq!(
+            compact_unit_name("人教八上-U-10").as_deref(),
+            Some("人教八上-U10")
+        );
+        for title in [
+            "人教九上-U8-3",
+            "人教九上-U-综合-3",
+            "人教九上-U--3",
+            "人教九上-8-3",
+        ] {
+            assert_eq!(compact_unit_name(title), None);
+        }
+    }
+
+    #[test]
     #[ignore = "requires an installed Chromium browser"]
     fn platform_lookup_searches_by_name_without_opening_an_editor() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -488,17 +560,21 @@ mod tests {
                     }
                     let (mime, body) = if request.starts_with("GET /admin-api/system/paper/page") {
                         let request_uri: Option<tungstenite::http::Uri> = request.split_whitespace().nth(1).and_then(|uri| uri.parse().ok());
-                        let title = ["检查稿", "联查 · 草稿甲", "联查 · 草稿乙"]
+                        let title = ["检查稿", "联查 · 草稿甲", "联查 · 草稿乙", "人教九上-U8-3"]
                             .into_iter().enumerate().find(|(_, title)| request_uri.as_ref().is_some_and(|uri| feedback::name_query_matches(uri, title).unwrap_or(false)));
                         let rows: Vec<_> = title.into_iter().map(|(index, title)| serde_json::json!({"id":23+index,"title":title})).collect();
                         ("application/json; charset=utf-8", serde_json::json!({"code":200,"data":{"total":rows.len(),"list":rows}}).to_string())
+                    } else if request.starts_with("GET /admin-api/system/paper/content/get?paperId=26") {
+                        ("application/json; charset=utf-8", r#"{"code":200,"data":null}"#.to_owned())
                     } else {
                         ("text/html; charset=utf-8", r#"<!doctype html>
                           <input placeholder="请输入试卷名称">
                           <button onclick="fetch('/new',{method:'POST'})">新增试卷</button>
                           <button onclick="fetch('/edit',{method:'POST'})">编辑</button>
+                          <div class="el-table__row" id="unit" hidden><span>人教九上-U8-3</span>
+                          <button onclick="fetch('/admin-api/system/paper/content/get?paperId=26');document.body.append('第二步：录入试卷内容')">编辑</button></div>
                           <div class="tipContent" style="position:fixed;inset:0;background:#fff">页码最小值为 1 <button onclick="this.parentElement.remove()">确定</button></div>
-                          <button onclick="fetch('/admin-api/system/paper/page?title='+encodeURIComponent(document.querySelector('input').value))">查询</button>"#.to_owned())
+                          <button onclick="const name=document.querySelector('input').value;document.querySelector('#unit').hidden=name!=='人教九上-U8-3';fetch('/admin-api/system/paper/page?title='+encodeURIComponent(name))">查询</button>"#.to_owned())
                     };
                     let _ = write!(
                         stream,
@@ -531,6 +607,31 @@ mod tests {
                     "只读查询未匹配平台编号"
                 );
                 verify_whole_batch_preflight(&mut page, &url, directory.path())?;
+                let paper = "人教九上-U-8-3";
+                for known in [None, Some("99")] {
+                    assert_eq!(
+                        lookup_names_at(&mut page, &url, EntryKind::Paper, &[paper], known)?,
+                        EntryLookup::NotFound,
+                    );
+                }
+                assert_eq!(
+                    lookup_names_at(&mut page, &url, EntryKind::Paper, &[paper], Some("26"))?,
+                    EntryLookup::Found {
+                        record_id: Some("26".into())
+                    }
+                );
+                assert_eq!(
+                    page.eval(&format!("document.body.innerText.includes({editor})"))?,
+                    false
+                );
+                assert!(open_paper(
+                    &mut page,
+                    &url,
+                    paper,
+                    "26",
+                    None,
+                    Duration::from_secs(5)
+                )?);
                 browser.close()?;
                 Ok(())
             })();

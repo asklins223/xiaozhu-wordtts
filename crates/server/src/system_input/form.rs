@@ -11,6 +11,27 @@ const DOM: &str = r#"
         && getComputedStyle(el).visibility === 'visible';
 "#;
 
+/// 题干缺失时不能越过题卡，借用外层的听力原文或指导文字编辑器。
+pub(super) fn labeled_editor_in_scope(scope: &str, label: &str) -> String {
+    format!(
+        r#"(() => {{
+            {DOM}
+            const scope = ({scope});
+            if (!scope) return null;
+            const labels = Array.from(scope.querySelectorAll('*')).filter(el =>
+                !el.children.length && el.textContent.trim() === {label:?}
+                && !el.closest('.editor-content') && visible(el));
+            if (labels.length !== 1) return null;
+            for (let row = labels[0].parentElement; row; row = row.parentElement) {{
+                const editors = Array.from(row.querySelectorAll('.editor-content[contenteditable="true"]')).filter(visible);
+                if (editors.length) return editors.length === 1 ? editors[0] : null;
+                if (row === scope) break;
+            }}
+            return null;
+        }})()"#
+    )
+}
+
 fn search_input(field: &str) -> String {
     format!(
         r#"(() => {{

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use super::form::labeled_editor_in_scope;
 use super::pacing::{self, Beat};
 use super::{hash_bytes, now};
 use regex::Regex;
@@ -1186,12 +1187,6 @@ fn answer_rows_expression(scope: &str) -> String {
 fn labeled_editor(label: &str, occurrence: usize) -> String {
     format!(
         "(() => {{ const labels = Array.from(document.querySelectorAll('*')).filter(el => el.children.length === 0 && el.getBoundingClientRect().width > 0 && el.textContent.trim() === {label:?}); const editors = labels.map(labelEl => {{ let node = labelEl; for (let i = 0; i < 7 && node; i++, node = node.parentElement) {{ const editor = node.querySelector?.('.editor-content[contenteditable=\"true\"]'); if (editor && editor.getBoundingClientRect().width > 0) return editor; }} return null; }}).filter(Boolean); return editors[{occurrence}] || null; }})()"
-    )
-}
-
-fn labeled_editor_in_scope(scope: &str, label: &str) -> String {
-    format!(
-        "(() => {{ const scope = ({scope}); if (!scope) return null; const labels = Array.from(scope.querySelectorAll('*')).filter(el => el.children.length === 0 && el.textContent.trim() === {label:?}); for (const labelEl of labels) {{ let node = labelEl; for (let i = 0; i < 7 && node; i++, node = node.parentElement) {{ const editor = node.querySelector?.('.editor-content[contenteditable=\"true\"]'); if (editor && editor.getBoundingClientRect().width > 0) return editor; }} }} return null; }})()"
     )
 }
 

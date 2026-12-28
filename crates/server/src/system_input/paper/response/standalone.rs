@@ -150,7 +150,7 @@ fn fill_question(
         let region = audio_region(&card, label);
         audio_clear_existing(page, &region, &format!("第{number}题“{label}”"))?;
     }
-    fill_editor_in_scope(page, &card, "题干", &card_stem(entry, false))?;
+    fill_editor_in_scope(page, &card, "题干", &card_stem(entry))?;
     fill_answer_fields(page, entry, &card, &number)?;
     fill_score_fields(page, entry, &card, entry.answer_seconds)
 }
@@ -219,7 +219,7 @@ fn verify_question(
         KIND,
         false,
         &number,
-        &card_stem(entry, false),
+        &card_stem(entry),
         None,
     )?;
     if let Some(material) = entry
